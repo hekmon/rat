@@ -177,14 +177,27 @@ the common path, but it gives an upload and a download two different ways to say
 meets an obstacle. Confirmed on 2026-11-25 over mutual TLS, on the real pair: ready comes back
 before ratd read any byte of the body, and 8 MiB sent after it arrive whole.
 
-## To confirm
+## Confirmed
 
-No design question is left open. One fact is still to check on the real pair, rat and ratd over
-TLS (the other, an upload answered before its body is sent, is confirmed: see The link):
+No design question is left open, and the two facts the design leans on were checked on the real
+stack, over TLS: an upload answered before its body is sent (see The link), and a side touching a
+connection whose other end is gone getting an error in a bounded time, with no timeout and no
+heartbeat of ours: a portal waits to be used or closed, and a side needs to know the other is
+gone only when it has something to do with it, which is when the connection tells.
 
-- that a side touching a connection whose other end is gone gets an error in a bounded time. No
-  timeout and no heartbeat of ours: a portal waits to be used or closed, and a side needs to know
-  the other is gone only when it has something to do with it, which is when the connection tells.
+Measured on 2026-11-26 on Linux 7.0 with Go 1.27, a connection set up as ratd and its clients
+set theirs up, every packet between the two sides then dropped, neither a close nor a reset
+reaching either, as when a machine loses power:
+
+| What the side was doing | Told after | By |
+|---|---|---|
+| waiting in a read, nothing in flight: ratd reading the body of an upload, or serving a download no command writes (its request ends); rat reading a download or the answer of an upload | 150 to 170 s | the keepalive probes Go sets on every connection, listened on or dialed (150 s on ratd's side, 165 s on a client's) |
+| writing, data in flight: ratd sending a download a command writes, rat sending an upload | 16 min | the system giving up retransmitting (`net.ipv4.tcp_retries2`, 15 by default) |
+
+A side touching nothing is told nothing, which is Q15: ratd holding an upload no command reads.
+Meanwhile a command writing into a pipe waits on a full pipe, then gets a broken pipe; rat tells
+a transfer that moves nothing, and a `cancel` cuts it at once. Not measured on macOS, where
+dropping packets takes root: the probes are Go's there too, the retransmissions the system's.
 
 Measured on 2026-11-25, on macOS and Linux, over TLS, for Q15: the context of a request ends
 when its client leaves only if something reads its body; asked about the socket without reading
