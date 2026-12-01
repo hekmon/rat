@@ -305,6 +305,8 @@ type transferTest struct {
 	addr          string
 	// bundle is the bundle of the ratd, for a test to be another client of it
 	bundle string
+	// stopRatd stops ratd before the test ends, ratd itself (startRatdTransfers) only
+	stopRatd func()
 }
 
 // startTransfers starts a fake ratd serving MCP and the transfers, and rat offering them with a
@@ -440,9 +442,9 @@ func shortWait(t *testing.T, wait time.Duration) {
 // writing in place), in_place telling what each choice costs (room for a second copy, or a file
 // partly written) and warning against writing into the file uploaded itself, their paths
 // required; both telling their portals (remote_pipe), upload_file how to stop one midway (the
-// command reading first, then cancel); download_file its local pipes too (local_pipe), the command
-// reading one in the background of the shell, and how to stop one midway; and a transfers
-// directory that is not one fails the start.
+// command reading first, then cancel); both their local pipes too (local_pipe), the command at one
+// in the background of the shell, download_file how to stop one midway, upload_file the
+// permissions a new file gets from one; and a transfers directory that is not one fails the start.
 func TestTransferTools(t *testing.T) {
 	bundle := newBundle(t)
 	addr := fakeRatd(t, bundle, newMCPServer().handler, nil)
@@ -514,8 +516,12 @@ func TestTransferTools(t *testing.T) {
 	}
 	if tool := tools[uploadTool]; tool != nil && (!strings.Contains(tool.Description, "With remote_pipe, the "+
 		"destination is a portal rather than a file") || !strings.Contains(tool.Description, "stop the command reading "+
-		"first, then cancel")) {
-		t.Errorf("expected upload_file telling its portals, and how to stop one midway, got %q", tool.Description)
+		"first, then cancel") || !strings.Contains(tool.Description, "With local_pipe, the source is a portal rather "+
+		"than a file") || !strings.Contains(tool.Description, "start the command writing into it in the background of "+
+		"your shell, which otherwise waits on it") || !strings.Contains(tool.Description, "a new one gets the "+
+		"permissions of the pipe, 0600 minus the umask")) {
+		t.Errorf("expected upload_file telling its portals, how to stop one midway, a command at a local pipe in the "+
+			"background, and the permissions a new file gets from a local pipe, got %q", tool.Description)
 	}
 	if !strings.Contains(p.logs.String(), "transfers="+dir) {
 		t.Errorf("expected the transfers directory logged:\n%s", p.logs)

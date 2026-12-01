@@ -10,21 +10,31 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // fakeRatd serves handler over TLS as a ratd would, until the test ends, and returns its address
 // and a client of it built as HTTPClient builds one: from the default transport, waiting for the
-// go-ahead of a server however long before sending a body.
+// go-ahead of a server however long before sending a body, its connections watched.
 func fakeRatd(t *testing.T, handler http.HandlerFunc) (string, *http.Client) {
+	t.Helper()
+	server, transport := fakeRatdTransport(t, handler)
+	watchConnections(transport)
+	return server, &http.Client{Transport: transport}
+}
+
+// fakeRatdTransport is fakeRatd returning the transport of its client, before its connections are
+// watched: for a test of a client HTTPClient did not build.
+func fakeRatdTransport(t *testing.T, handler http.HandlerFunc) (string, *http.Transport) {
 	t.Helper()
 	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	transport.ExpectContinueTimeout = goAheadWait
-	return srv.Listener.Addr().String(), &http.Client{Transport: transport}
+	return srv.Listener.Addr().String(), transport
 }
 
 // hangUp closes the connection of the request w answers, with no answer: the connection lost.
@@ -598,4 +608,427 @@ func TestUploadCancelled(t *testing.T) {
 				up, err)
 		}
 	})
+}
+
+// testStream is a stream to upload, what a command writes into a pipe: the reader of an io.Pipe,
+// which the test writes into, recording its reads and its close, and whether a read came before
+// the go-ahead its goAhead records.
+type testStream struct {
+	r *io.PipeReader
+	// ahead tells goAhead was called, and how many times
+	ahead atomic.Int32
+	// mu guards the fields below
+	mu        sync.Mutex
+	reads     int
+	readEarly bool
+	closed    bool
+}
+
+// newTestStream returns a stream to upload, and the writer of its pipe.
+func newTestStream() (*testStream, *io.PipeWriter) {
+	r, w := io.Pipe()
+	return &testStream{r: r}, w
+}
+
+func (s *testStream) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	s.reads++
+	s.readEarly = s.readEarly || s.ahead.Load() == 0
+	s.mu.Unlock()
+	return s.r.Read(p)
+}
+
+func (s *testStream) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return s.r.Close()
+}
+
+// goAhead is the goAhead of an upload of s.
+func (s *testStream) goAhead() {
+	s.ahead.Add(1)
+}
+
+// state returns the reads of s, whether one came before the go-ahead, and whether s was closed.
+func (s *testStream) state() (reads int, early, closed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads, s.readEarly, s.closed
+}
+
+// uploadOutcome is what an upload returned.
+type uploadOutcome struct {
+	up  *Uploaded
+	err error
+}
+
+// startStream uploads s to path in the background, with ctx and cancel, and returns its outcome
+// once it returned.
+func startStream(ctx context.Context, cancel <-chan struct{}, client *http.Client, server string, s *testStream,
+	path string) <-chan uploadOutcome {
+	done := make(chan uploadOutcome, 1)
+	go func() {
+		up, err := UploadStream(ctx, cancel, client, server, s, 0o600, path, UploadOptions{}, s.goAhead)
+		done <- uploadOutcome{up, err}
+	}()
+	return done
+}
+
+// outcomeSoon returns the outcome of an upload, failing the test unless it comes within a bound.
+func outcomeSoon(t *testing.T, done <-chan uploadOutcome) uploadOutcome {
+	t.Helper()
+	select {
+	case o := <-done:
+		return o
+	case <-time.After(10 * time.Second):
+		t.Fatal("the upload did not return")
+		return uploadOutcome{}
+	}
+}
+
+// writeAll writes data into w, then closes it with end (its end of stream when nil), in the
+// background, the returned channel telling the error of the writes.
+func writeAll(w *io.PipeWriter, data []byte, end error) <-chan error {
+	written := make(chan error, 1)
+	go func() {
+		_, err := w.Write(data)
+		_ = w.CloseWithError(end)
+		written <- err
+	}()
+	return written
+}
+
+// TestUploadStream guards an upload of a stream as ratd expects it: the request of a file upload,
+// the permission bits given, the stream whole once its source ended, Sent telling its bytes; goAhead
+// called once, once ratd went ahead (its first read of the body), and before any read of the
+// stream; the stream closed once the upload returned. An empty stream is an empty file.
+func TestUploadStream(t *testing.T) {
+	content := bytes.Repeat([]byte("stream\n"), 200_000)
+	var aheadAtFirstRead atomic.Int32
+	var current atomic.Pointer[testStream]
+	server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+		path, _ := DecodePath(r.Header.Get(HeaderPath))
+		if r.Method != http.MethodPost || r.URL.Path != UploadPath || len(r.TransferEncoding) != 1 ||
+			r.TransferEncoding[0] != "chunked" || r.Header.Get(HeaderMode) != "0600" ||
+			r.Header.Get(HeaderOverwrite) != "true" && path == "/x" {
+			t.Errorf("unexpected request: %s %s, %v, %v", r.Method, r.URL.Path, r.TransferEncoding, r.Header)
+		}
+		// slow to go ahead: a goAhead called before would show
+		time.Sleep(50 * time.Millisecond)
+		aheadAtFirstRead.Store(current.Load().ahead.Load())
+		body, err := io.ReadAll(r.Body)
+		expected := content
+		if path == "/empty" {
+			expected = nil
+		}
+		if err != nil || !bytes.Equal(body, expected) {
+			t.Errorf("%s: expected the stream whole, got %d bytes, %v", path, len(body), err)
+		}
+		w.Header().Set(HeaderMode, "0600")
+		w.WriteHeader(http.StatusCreated)
+	})
+	for _, tc := range []struct {
+		path string
+		data []byte
+	}{
+		{"/x", content},
+		{"/empty", nil},
+	} {
+		s, w := newTestStream()
+		current.Store(s)
+		written := writeAll(w, tc.data, nil)
+		done := make(chan uploadOutcome, 1)
+		go func() {
+			up, err := UploadStream(context.Background(), nil, client, server, s, 0o600, tc.path,
+				UploadOptions{Overwrite: tc.path == "/x"}, s.goAhead)
+			done <- uploadOutcome{up, err}
+		}()
+		o := outcomeSoon(t, done)
+		if o.err != nil || *o.up != (Uploaded{Mode: 0o600, ModeTold: true, Sent: int64(len(tc.data))}) {
+			t.Errorf("%s: expected the file created, got %+v, %v", tc.path, o.up, o.err)
+		}
+		if err := <-written; err != nil {
+			t.Errorf("%s: expected the stream taken whole, got %v", tc.path, err)
+		}
+		reads, early, closed := s.state()
+		if aheadAtFirstRead.Load() != 0 || s.ahead.Load() != 1 || early || reads == 0 || !closed {
+			t.Errorf("%s: expected goAhead once, after ratd went ahead and before any read of the stream, then the "+
+				"stream closed: goAhead before ratd read %d, calls %d, reads %d, a read before %v, closed %v", tc.path,
+				aheadAtFirstRead.Load(), s.ahead.Load(), reads, early, closed)
+		}
+	}
+}
+
+// TestUploadStreamRefused guards a refusal of ratd from the headers alone, before its go-ahead: a
+// Refusal with its sentence, goAhead never called, the stream never read, and closed.
+func TestUploadStreamRefused(t *testing.T) {
+	server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(HeaderVersion, "v1")
+		http.Error(w, "/x exists: set overwrite to replace it.", http.StatusPreconditionFailed)
+	})
+	s, _ := newTestStream()
+	o := outcomeSoon(t, startStream(context.Background(), nil, client, server, s, "/x"))
+	var refused *Refusal
+	if !errors.As(o.err, &refused) || refused.Text != "/x exists: set overwrite to replace it." {
+		t.Errorf("expected the refusal of ratd, got %v", o.err)
+	}
+	if reads, _, closed := s.state(); s.ahead.Load() != 0 || reads != 0 || !closed {
+		t.Errorf("expected no goAhead, the stream never read, and closed: goAhead %d, reads %d, closed %v",
+			s.ahead.Load(), reads, closed)
+	}
+}
+
+// TestUploadStreamFailing guards a stream whose source fails (its writer closing it with an error):
+// the body ends with that error instead of its end, ratd seeing it cut, and UploadStream fails with
+// a TransferError of kind ErrRead, its reason that error.
+func TestUploadStreamFailing(t *testing.T) {
+	cut := make(chan error, 1)
+	server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.Copy(io.Discard, r.Body)
+		cut <- err
+	})
+	s, w := newTestStream()
+	failing := errors.New("the pipe failed")
+	writeAll(w, bytes.Repeat([]byte("x"), 64<<10), failing)
+	o := outcomeSoon(t, startStream(context.Background(), nil, client, server, s, "/x"))
+	var failed *TransferError
+	if !errors.Is(o.err, ErrRead) || !errors.As(o.err, &failed) || failed.Reason != failing {
+		t.Errorf("expected ErrRead, its reason the error of the stream, got %v", o.err)
+	}
+	select {
+	case err := <-cut:
+		if err == nil {
+			t.Error("expected ratd to see the body cut")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ratd never saw the end of the body")
+	}
+}
+
+// TestUploadStreamCancelled guards the two signals on a stream. A cancel while a read of the stream
+// waits for its writer returns at once, context.Canceled rather than the error of that read, the
+// stream closed (its writer told so), ratd seeing the body cut; ctx ending then returns at once
+// too, its cause, the stream closed. Once the stream ended whole, a cancel waits for the answer of
+// ratd and returns it, while ctx cuts it, returning its cause.
+func TestUploadStreamCancelled(t *testing.T) {
+	t.Run("while a read waits", func(t *testing.T) {
+		reading, cut := make(chan struct{}), make(chan error, 1)
+		server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+			close(reading)
+			_, err := io.Copy(io.Discard, r.Body)
+			cut <- err
+		})
+		s, w := newTestStream()
+		cancel := make(chan struct{})
+		done := startStream(context.Background(), cancel, client, server, s, "/x")
+		returnedSoon(t, "the go-ahead", reading)
+		waitFor(t, "a read of the stream", func() bool { reads, _, _ := s.state(); return reads > 0 })
+		close(cancel)
+		if o := outcomeSoon(t, done); !errors.Is(o.err, context.Canceled) {
+			t.Errorf("expected the upload canceled, got %v", o.err)
+		}
+		if _, _, closed := s.state(); !closed {
+			t.Error("expected the stream closed")
+		}
+		if _, err := w.Write([]byte("late")); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("expected the writer of the stream told it closed, got %v", err)
+		}
+		select {
+		case err := <-cut:
+			if err == nil {
+				t.Error("expected ratd to see the body cut")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("ratd never saw the end of the body")
+		}
+	})
+	t.Run("stopped while a read waits", func(t *testing.T) {
+		reading := make(chan struct{})
+		server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+			close(reading)
+			_, _ = io.Copy(io.Discard, r.Body)
+		})
+		s, w := newTestStream()
+		ctx, stop := context.WithCancelCause(context.Background())
+		defer stop(nil)
+		done := startStream(ctx, nil, client, server, s, "/x")
+		returnedSoon(t, "the go-ahead", reading)
+		waitFor(t, "a read of the stream", func() bool { reads, _, _ := s.state(); return reads > 0 })
+		stopping := errors.New("client stopping")
+		stop(stopping)
+		if o := outcomeSoon(t, done); !errors.Is(o.err, stopping) {
+			t.Errorf("expected the upload stopped, the cause of its context, got %v", o.err)
+		}
+		if _, err := w.Write([]byte("late")); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("expected the writer of the stream told it closed, got %v", err)
+		}
+	})
+	t.Run("once whole", func(t *testing.T) {
+		received, answer := make(chan struct{}), make(chan struct{})
+		server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(received)
+			select {
+			case <-answer:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set(HeaderMode, "0600")
+			w.WriteHeader(http.StatusCreated)
+		})
+		s, w := newTestStream()
+		writeAll(w, []byte("whole"), nil)
+		cancel := make(chan struct{})
+		done := startStream(context.Background(), cancel, client, server, s, "/x")
+		returnedSoon(t, "the stream received", received)
+		close(cancel)
+		select {
+		case o := <-done:
+			t.Fatalf("canceled once whole: expected the upload to wait for the answer, got %+v, %v", o.up, o.err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		close(answer)
+		if o := outcomeSoon(t, done); o.err != nil || o.up.Sent != 5 {
+			t.Errorf("expected the answer of ratd once the stream was whole, got %+v, %v", o.up, o.err)
+		}
+	})
+	t.Run("stopped once whole", func(t *testing.T) {
+		received := make(chan struct{})
+		server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(received)
+			<-r.Context().Done()
+		})
+		s, w := newTestStream()
+		writeAll(w, []byte("whole"), nil)
+		ctx, stop := context.WithCancelCause(context.Background())
+		defer stop(nil)
+		done := startStream(ctx, nil, client, server, s, "/x")
+		returnedSoon(t, "the stream received", received)
+		stopping := errors.New("client stopping")
+		stop(stopping)
+		if o := outcomeSoon(t, done); !errors.Is(o.err, stopping) {
+			t.Errorf("expected the upload stopped, the cause of its context, got %v", o.err)
+		}
+	})
+}
+
+// TestUploadStreamCut guards a stream whose connection is lost: once ratd gave its go-ahead, before
+// the end of the stream, a TransferError of kind ErrCut, the stream closed, its writer told; once
+// the stream was whole, of kind ErrAnswerLost.
+func TestUploadStreamCut(t *testing.T) {
+	server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+		path, _ := DecodePath(r.Header.Get(HeaderPath))
+		if path == "/whole" {
+			_, _ = io.Copy(io.Discard, r.Body)
+		} else {
+			_, _ = io.ReadFull(r.Body, make([]byte, 1024))
+		}
+		hangUp(t, w)
+	})
+	s, w := newTestStream()
+	// more than the buffers of a connection hold, written until the stream is closed
+	written := make(chan error, 1)
+	go func() {
+		chunk := make([]byte, 64<<10)
+		for range 1024 {
+			if _, err := w.Write(chunk); err != nil {
+				written <- err
+				return
+			}
+		}
+		written <- w.Close()
+	}()
+	if o := outcomeSoon(t, startStream(context.Background(), nil, client, server, s, "/go-ahead")); !errors.Is(o.err, ErrCut) {
+		t.Errorf("cut once ratd went ahead: expected ErrCut, got %v", o.err)
+	}
+	select {
+	case err := <-written:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("expected the writer of the stream told it closed, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writer of the stream was never told")
+	}
+	s, w = newTestStream()
+	writeAll(w, []byte("whole"), nil)
+	if o := outcomeSoon(t, startStream(context.Background(), nil, client, server, s, "/whole")); !errors.Is(o.err, ErrAnswerLost) {
+		t.Errorf("lost once whole: expected ErrAnswerLost, got %v", o.err)
+	}
+}
+
+// TestUploadStreamConnectionLost guards the connection of a stream lost once ratd went ahead while
+// nobody writes into it, a read of the stream waiting. With a client whose connections are watched,
+// as those of HTTPClient are, the upload returns at once, of kind ErrCut, the stream closed, its
+// writer told at its next write. With another client, net/http holds the upload for as long as
+// that read waits, which is why the connections are watched: it returns only once the writer
+// writes. Should that part fail, net/http no longer holding the upload, the watch has no reason
+// left.
+func TestUploadStreamConnectionLost(t *testing.T) {
+	// start starts an upload of a stream to a ratd giving its go-ahead, then closing the connection
+	// once a read of the stream waits
+	start := func(t *testing.T, watched bool) (*io.PipeWriter, *testStream, <-chan uploadOutcome) {
+		hang := make(chan struct{})
+		server, transport := fakeRatdTransport(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusContinue)
+			<-hang
+			hangUp(t, w)
+		})
+		// before the fake stops, which waits for its handler
+		release := sync.OnceFunc(func() { close(hang) })
+		t.Cleanup(release)
+		if watched {
+			watchConnections(transport)
+		}
+		s, w := newTestStream()
+		done := startStream(context.Background(), nil, &http.Client{Transport: transport}, server, s, "/dst")
+		waitFor(t, "a read of the stream", func() bool { reads, _, _ := s.state(); return reads == 1 })
+		release()
+		return w, s, done
+	}
+	t.Run("watched", func(t *testing.T) {
+		w, s, done := start(t, true)
+		if o := outcomeSoon(t, done); !errors.Is(o.err, ErrCut) {
+			t.Errorf("expected ErrCut, got %v", o.err)
+		}
+		if _, _, closed := s.state(); !closed {
+			t.Error("expected the stream closed")
+		}
+		if _, err := w.Write([]byte("late")); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("expected the writer of the stream told it closed, got %v", err)
+		}
+	})
+	t.Run("another client", func(t *testing.T) {
+		w, _, done := start(t, false)
+		select {
+		case o := <-done:
+			t.Fatalf("expected the upload held until the read of its stream returns, it returned %v", o.err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		go func() { _, _ = w.Write([]byte("late")) }()
+		if o := outcomeSoon(t, done); !errors.Is(o.err, ErrCut) {
+			t.Errorf("expected ErrCut once the writer wrote, got %v", o.err)
+		}
+	})
+}
+
+// returnedSoon fails the test unless done is closed within a bound.
+func returnedSoon(t *testing.T, what string, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s: never came", what)
+	}
+}
+
+// waitFor fails the test unless condition comes true within a bound.
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !condition(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: never came", what)
+		}
+	}
 }

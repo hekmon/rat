@@ -83,9 +83,10 @@ func buildRatd(t *testing.T) string {
 var servingLine = regexp.MustCompile(`msg=serving .*address=(\S+)`)
 
 // startRealRatd runs binary, ratd, for the tenant of bundle on a loopback port, with home as its
-// home, until the test ends, and returns its address. It is stopped as systemd stops it (SIGTERM),
-// and must then exit, cleanly; its logs are told if the test failed.
-func startRealRatd(t *testing.T, binary, bundle, home string) string {
+// home, until the test ends, and returns its address, and stop, which stops it before that, once.
+// It is stopped as systemd stops it (SIGTERM), and must then exit, cleanly; its logs are told if
+// the test failed.
+func startRealRatd(t *testing.T, binary, bundle, home string) (addr string, stop func()) {
 	t.Helper()
 	logs := &logBuffer{}
 	cmd := exec.Command(binary, "--bundle", mtls.ServerDir(bundle), "--listen", "127.0.0.1:0")
@@ -96,7 +97,7 @@ func startRealRatd(t *testing.T, binary, bundle, home string) string {
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() {
+	stop = sync.OnceFunc(func() {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case err := <-exited:
@@ -107,6 +108,9 @@ func startRealRatd(t *testing.T, binary, bundle, home string) string {
 			_ = cmd.Process.Kill()
 			t.Error("ratd did not stop")
 		}
+	})
+	t.Cleanup(func() {
+		stop()
 		if t.Failed() {
 			t.Logf("the logs of ratd:\n%s", logs)
 		}
@@ -116,7 +120,7 @@ func startRealRatd(t *testing.T, binary, bundle, home string) string {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		if m := servingLine.FindStringSubmatch(logs.String()); m != nil {
-			return m[1]
+			return m[1], stop
 		}
 		select {
 		case err := <-exited:
@@ -155,10 +159,10 @@ func startRatdTransfers(t *testing.T, tenant string) *transferTest {
 	if _, err := mtls.Generate(bundle, tenant, []string{"alice"}); err != nil {
 		t.Fatal(err)
 	}
-	addr := startRealRatd(t, buildRatd(t), bundle, home)
+	addr, stop := startRealRatd(t, buildRatd(t), bundle, home)
 	p := startRatTransfers(t, bundle, addr, slog.LevelInfo, local)
 	return &transferTest{rat: p, session: connectHarness(t, p, ""), local: local, remote: remote, addr: addr,
-		bundle: bundle}
+		bundle: bundle, stopRatd: stop}
 }
 
 // TestRealRatdRoundTrip guards rat's transfers against ratd itself: a file uploaded, then
@@ -479,7 +483,7 @@ func TestRealRatdEmptiesInPlaceAsFake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ratdAddr := startRealRatd(t, buildRatd(t), ratdBundle, home)
+	ratdAddr, _ := startRealRatd(t, buildRatd(t), ratdBundle, home)
 	for _, tc := range []struct {
 		after int64
 		want  string

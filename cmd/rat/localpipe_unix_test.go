@@ -110,7 +110,6 @@ func returnsSoon(t *testing.T, what string, done <-chan struct{}) {
 // left in the transfers directory (P10).
 func TestRealRatdLocalPipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-localpipe")
-	shortWait(t, 300*time.Millisecond)
 	remote := filepath.Join(tt.remote, "src.bin")
 	content := randomFile(t, remote, 4<<20, 0o644)
 	pipe := filepath.Join(tt.local, "out.pipe")
@@ -120,6 +119,9 @@ func TestRealRatdLocalPipe(t *testing.T) {
 		"command in the background of your shell, which otherwise waits on it (for example: tar -x < "+pipe+" &), "+
 		"then call download_file again with the same paths to follow it, or with cancel to close it.")
 	expectFIFO(t, pipe)
+	// shortened once ready was told alone: an opening slower than the short wait (the first request
+	// to a ratd just started, a loaded machine) would be told still opening
+	shortWait(t, 300*time.Millisecond)
 	tt.expect(t, downloadTool, args, false, "The portal from "+remote+" to out.pipe is open, and nothing came through "+
 		"yet. Call download_file again with the same paths to keep following it, or with cancel to close it.")
 	read, _ := readPipe(t, pipe, 0, nil)
@@ -334,6 +336,32 @@ func TestRealRatdLocalPipeRemovedByOther(t *testing.T) {
 	}
 }
 
+// TestRealRatdLocalPipeNotThePipe guards a file put at the path of the pipe before its pump opened
+// it: what the pump opens is not the pipe made, so nothing is written into it, the file found left
+// as it is, not rat's to delete, and the answer telling so, an error.
+func TestRealRatdLocalPipeNotThePipe(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipenot")
+	tr := inProcess(t, tt, tt.local)
+	open := replacePipeAtOpening(t, "not the pipe")
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 1<<20, 0o644)
+	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	j := onlyJob(t, tr)
+	open()
+	returnsSoon(t, "the download", j.done)
+	text, isError := callTold(t, tr, context.Background(), downloadTool, args)
+	if !isError || !strings.HasPrefix(text, "out.pipe is no longer the pipe of the portal: something took its place "+
+		"before a command opened it, left as it is. Nothing was written.") {
+		t.Errorf("expected the pipe told replaced, got %v: %q", isError, text)
+	}
+	if found, err := os.ReadFile(filepath.Join(tt.local, "out.pipe")); err != nil || string(found) != "not the pipe" {
+		t.Errorf("expected the file found left as it is, got %q, %v", found, err)
+	}
+}
+
 // localPipeFake starts a fake ratd whose downloads are served by download, and returns in-process
 // transfers of alice for it.
 func localPipeFake(t *testing.T, download http.HandlerFunc) *transfers {
@@ -499,7 +527,6 @@ func TestLocalPipeShort(t *testing.T) {
 // connection ended before any command opened the pipe, the portal is still told ready, nothing read
 // of the body; a command arriving gets all of it, then the end of its input, and the portal is done.
 func TestLocalPipeWholeBeforeCommand(t *testing.T) {
-	shortWait(t, 300*time.Millisecond)
 	content := bytes.Repeat([]byte("0123456789"), 1000)
 	served := make(chan struct{})
 	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
@@ -512,6 +539,7 @@ func TestLocalPipeWholeBeforeCommand(t *testing.T) {
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
 		t.Fatalf("expected the portal ready, got %q", text)
 	}
+	shortWait(t, 300*time.Millisecond)
 	<-served
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal from "+
 		"/remote/src.bin to out.pipe is open, and nothing came through yet.") {
@@ -533,7 +561,6 @@ func TestLocalPipeWholeBeforeCommand(t *testing.T) {
 // portal is still told ready, the cut unseen; a command arriving gets the beginning that came, then
 // no end of its input, the portal broken.
 func TestLocalPipeCutBeforeCommand(t *testing.T) {
-	shortWait(t, 300*time.Millisecond)
 	const size, sent = 20 << 10, 10 << 10
 	content := bytes.Repeat([]byte("y"), sent)
 	served := make(chan struct{})
@@ -548,6 +575,7 @@ func TestLocalPipeCutBeforeCommand(t *testing.T) {
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
 		t.Fatalf("expected the portal ready, got %q", text)
 	}
+	shortWait(t, 300*time.Millisecond)
 	<-served
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal from "+
 		"/remote/src.bin to out.pipe is open, and nothing came through yet.") {

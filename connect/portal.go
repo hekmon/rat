@@ -6,8 +6,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-
-	"github.com/hekmon/rat/internal/stamp"
 )
 
 // A portal is a transfer with a pipe at one end where a file transfer has a file: one request of a
@@ -106,7 +104,7 @@ func StartPipeUpload(ctx context.Context, client *http.Client, server string, sr
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("upload of %s: not a regular file", info.Name())
 	}
-	body := &uploadBody{src: src, opened: stamp.Of(info), size: info.Size()}
+	body := fileBody(src, info)
 	// Cut by ctx alone, once it failed the body with its cause: the upload then tells why (a cancel,
 	// a stop), rather than a connection lost. There is no cancel apart, as Upload has: a portal
 	// closed always closes, whatever was sent.

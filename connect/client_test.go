@@ -3,10 +3,13 @@ package connect
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -340,5 +343,110 @@ func TestHTTPClientExpired(t *testing.T) {
 	}
 	if !errors.Is(err, mtls.ErrValidity) || !strings.Contains(err.Error(), "the certificate of t expired on") {
 		t.Errorf("ratd expired since the handshake: expected mtls.ErrValidity, got %v", err)
+	}
+}
+
+// TestConnectionClosed guards how an upload finds the watch of its connection: under the TLS layer
+// of ratd, and the one more of a proxy reached over TLS; told closed once, by any of its layers; and
+// none found, never told closed, for a connection that is not watched.
+func TestConnectionClosed(t *testing.T) {
+	here, there := net.Pipe()
+	defer there.Close()
+	if closed := connectionClosed(tls.Client(here, &tls.Config{})); closed != nil {
+		t.Error("expected no watch found for a connection that is not watched")
+	}
+	watched := &watchedConn{Conn: here, closed: make(chan struct{})}
+	if closed := connectionClosed(tls.Client(watched, &tls.Config{})); closed != watched.closed {
+		t.Error("expected the watch found under the TLS layer of ratd")
+	}
+	throughProxy := tls.Client(tls.Client(watched, &tls.Config{}), &tls.Config{})
+	closed := connectionClosed(throughProxy)
+	if closed != watched.closed {
+		t.Fatal("expected the watch found under the TLS layers of ratd and of a proxy")
+	}
+	select {
+	case <-closed:
+		t.Fatal("told closed before it was")
+	default:
+	}
+	_ = throughProxy.Close()
+	select {
+	case <-closed:
+	default:
+		t.Error("expected the connection told closed once its outer layer was")
+	}
+	// closed again, by another layer: once
+	_ = watched.Close()
+}
+
+// TestHTTPClientWatchesConnections guards that the connections of the client tell an upload when
+// they are closed: a stream nobody writes into, its connection lost once ratd went ahead, is told
+// cut at once, rather than once somebody writes (see TestUploadStreamConnectionLost).
+func TestHTTPClientWatchesConnections(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	if _, err := mtls.Generate(bundle, "t", []string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	serverSide, err := mtls.Load(mtls.ServerDir(bundle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := mtls.ServerConfig(serverSide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hang := make(chan struct{})
+	ratd := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusContinue)
+		<-hang
+		hangUp(t, w)
+	}))
+	ratd.TLS = config
+	ratd.StartTLS()
+	defer ratd.Close()
+	// before the fake stops, which waits for its handler
+	release := sync.OnceFunc(func() { close(hang) })
+	defer release()
+	alice, err := mtls.Load(mtls.ClientDir(bundle, "alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := HTTPClient(alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newTestStream()
+	done := startStream(context.Background(), nil, client, ratd.Listener.Addr().String(), s, "/dst")
+	waitFor(t, "a read of the stream", func() bool { reads, _, _ := s.state(); return reads == 1 })
+	release()
+	if o := outcomeSoon(t, done); !errors.Is(o.err, ErrCut) {
+		t.Errorf("expected ErrCut, got %v", o.err)
+	}
+}
+
+// TestWatchConnectionsNoDial guards a transport with no dial function of its own (a default
+// transport replaced by a bare one): it is dialed as net/http dials it, its connections watched
+// all the same.
+func TestWatchConnectionsNoDial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	watchConnections(transport)
+	watched := false
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { watched = connectionClosed(info.Conn) != nil },
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !watched {
+		t.Error("expected the connection of the request watched")
 	}
 }

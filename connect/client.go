@@ -1,10 +1,14 @@
 package connect
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/hekmon/rat/mtls"
@@ -29,7 +33,8 @@ const goAheadWait = time.Duration(math.MaxInt64)
 // configuration on http.DefaultTransport would change a global of the process, and a bare
 // http.Transport loses the defaults (proxy from the environment, dial and handshake timeouts). It
 // has no timeout: callers bound each request. It sends the body of an upload only once ratd gave
-// its go-ahead, however long ratd takes (see goAheadWait).
+// its go-ahead, however long ratd takes (see goAheadWait). Its connections tell when they are
+// closed (see watchedConn), for an upload to see its own lost while its body waits for a writer.
 func HTTPClient(side mtls.Source) (*http.Client, error) {
 	config, err := mtls.ClientConfig(side)
 	if err != nil {
@@ -42,6 +47,7 @@ func HTTPClient(side mtls.Source) (*http.Client, error) {
 	transport := defaultTransport.Clone()
 	transport.TLSClientConfig = config
 	transport.ExpectContinueTimeout = goAheadWait
+	watchConnections(transport)
 	// The trailer of a download (HeaderError) must fit whole in the read buffer of its connection,
 	// 4 KiB by default, beyond which Go fails the body ("suspiciously long trailer"), the download
 	// then told cut: its sentence names a path of up to 4 KiB (PATH_MAX on Linux), twice for a file
@@ -57,6 +63,57 @@ func HTTPClient(side mtls.Source) (*http.Client, error) {
 	// constant use keeping a connection for hours.
 	side.OnWatch(mtls.WatchEvents{Reloaded: func(*mtls.Side, bool) { transport.CloseIdleConnections() }})
 	return &http.Client{Transport: &revocationTransport{side: side, next: transport}}, nil
+}
+
+// watchedConn is a connection telling when it was closed: its Close closes closed. net/http closes
+// a connection as soon as it fails (its peer gone, a reset, the keepalive of a dead link, a request
+// cancelled), but tells so through the request alone, which it returns only once the read of its
+// body under way returned: an upload whose body waits for a writer (see UploadStream) would learn
+// nothing of a ratd gone for as long as nobody writes. Nothing else tells it: httptrace has no hook
+// for a connection closed, and the connection is net/http's to read.
+type watchedConn struct {
+	net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *watchedConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// watchConnections makes every connection transport dials a watchedConn, for connectionClosed to
+// find under the connection of a request.
+func watchConnections(transport *http.Transport) {
+	dial := transport.DialContext
+	if dial == nil {
+		// a default transport replaced by one without it: dialed as net/http then does
+		dial = new(net.Dialer).DialContext
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &watchedConn{Conn: conn, closed: make(chan struct{})}, nil
+	}
+}
+
+// connectionClosed returns the channel closed once conn was, the connection of a request as
+// httptrace tells it: the one of the watchedConn under its TLS layers, that of ratd, and one more
+// for a proxy reached over TLS. It returns nil, which never closes, for a connection that is not
+// watched: one of a client HTTPClient did not build.
+func connectionClosed(conn net.Conn) <-chan struct{} {
+	for {
+		switch c := conn.(type) {
+		case *watchedConn:
+			return c.closed
+		case *tls.Conn:
+			conn = c.NetConn()
+		default:
+			return nil
+		}
+	}
 }
 
 // Proxy returns the proxy the client of HTTPClient reaches the ratd at server (HOST:PORT) through,

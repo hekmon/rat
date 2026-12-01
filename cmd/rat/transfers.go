@@ -87,6 +87,7 @@ type uploadInput struct {
 	InPlace    bool   `json:"in_place,omitempty" jsonschema:"false, the default, copies into a new file put in place of the old one once whole: never partly written, but the disk must hold both meanwhile. true, with overwrite, writes into the file itself: no room needed for a second copy, nor write permission on its directory (the file's own decides), the file keeping its hard links, owner and attributes; but a copy cut or canceled leaves it partly written, harmless for a file nothing uses until it is uploaded whole. A missing file is created as usual. Never into the very file you upload, when the terminals run on your machine: emptied as it is read, it would be lost"`
 	Cancel     bool   `json:"cancel,omitempty" jsonschema:"true stops the transfer of these paths under way, leaving the destination as it was (written in place, partly written), unless too late"`
 	RemotePipe bool   `json:"remote_pipe,omitempty" jsonschema:"true makes remote_path a named pipe, created on the machine of the terminals where nothing exists yet, and copies your file into it for a command of yours to read: see the description"`
+	LocalPipe  bool   `json:"local_pipe,omitempty" jsonschema:"true makes local_path a named pipe, created on your machine where nothing exists yet, and copies what a command of yours writes into it to the remote file: see the description"`
 }
 
 // downloadInput is the input of download_file.
@@ -155,7 +156,8 @@ type transferRequest struct {
 	// (connect.DownloadOptions), the destination of an upload (connect.StartPipeUpload)
 	remotePipe bool
 	// localPipe makes the local end a pipe rat makes, a portal: the destination of a download of a
-	// remote file (see runDownloadIntoPipe)
+	// remote file (see runDownloadIntoPipe), the source of an upload into a remote file (see
+	// runUploadFromPipe)
 	localPipe bool
 }
 
@@ -260,9 +262,10 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 		input                             reflect.Type
 	}{
 		{uploadTool, "Copy a file from your filesystem to the machine of the terminals, by path.", "your file",
-			" (written in place, partly written)", uploadPortalDescription, reflect.TypeFor[uploadInput]()},
+			" (written in place, partly written)", uploadPortalDescription + uploadLocalPipeDescription,
+			reflect.TypeFor[uploadInput]()},
 		{downloadTool, "Copy a file from the machine of the terminals to your filesystem, by path.", "the remote file",
-			"", downloadPortalDescription + localPipeDescription, reflect.TypeFor[downloadInput]()},
+			"", downloadPortalDescription + downloadLocalPipeDescription, reflect.TypeFor[downloadInput]()},
 	} {
 		schema, err := jsonschema.ForType(tool.input, &jsonschema.ForOptions{})
 		if err != nil {
@@ -370,7 +373,7 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 		var in uploadInput
 		err = json.Unmarshal(arguments, &in)
 		q.local, q.remote, q.overwrite, q.cancel = in.LocalPath, in.RemotePath, in.Overwrite, in.Cancel
-		q.inPlace, q.remotePipe = in.InPlace, in.RemotePipe
+		q.inPlace, q.remotePipe, q.localPipe = in.InPlace, in.RemotePipe, in.LocalPipe
 	} else {
 		var in downloadInput
 		err = json.Unmarshal(arguments, &in)
@@ -395,8 +398,9 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 			q.local, t.dir)
 	case q.localPipe && noLocalPipes != "":
 		return q, noLocalPipes
-	// the destination naming a directory, which cleaning would turn into the name of a file
-	case !q.upload() && q.localPipe && connect.NamesDirectory(filepath.ToSlash(q.local)):
+	// the local path naming a directory, a pipe to make or the destination of a download, which
+	// cleaning would turn into the name of a file
+	case q.localPipe && connect.NamesDirectory(filepath.ToSlash(q.local)):
 		return q, fmt.Sprintf("local_path %q names a directory: give the name of the pipe to make in it.", q.local)
 	case !q.upload() && connect.NamesDirectory(filepath.ToSlash(q.local)):
 		return q, fmt.Sprintf("local_path %q names a directory: give the name of the file to write in it.", q.local)
@@ -410,8 +414,9 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 			"nothing may exist. Call upload_file again without them."
 	case q.localPipe && q.remotePipe:
 		return q, "local_pipe and remote_pipe can not be used together: one end of the copy must be a file."
-	case q.localPipe && q.overwrite:
-		// P1: an option of a file, where it would apply to a pipe made where nothing is
+	case !q.upload() && q.localPipe && q.overwrite:
+		// P1: an option of a file, where it would apply to a pipe made where nothing is; those of an
+		// upload from a local pipe are the remote file's (P7)
 		return q, "overwrite means nothing with local_pipe: rat makes the pipe at local_path, where nothing may " +
 			"exist. Call download_file again without it."
 	}
@@ -995,6 +1000,8 @@ func (t *transfers) run(ctx context.Context, j *job) {
 	switch {
 	case refused != "":
 		text, isError = refused, true
+	case j.request.upload() && j.request.localPipe:
+		text, isError, canceled = t.runUploadFromPipe(ctx, j)
 	case j.request.upload():
 		text, isError, canceled = t.runUpload(ctx, j, source)
 	default:
@@ -1302,19 +1309,8 @@ func (t *transfers) runUpload(ctx context.Context, j *job, source *os.File) (str
 	if err != nil {
 		return t.failureText(j, err)
 	}
-	// How the file was replaced, told by the answer itself rather than left to the call: a call
-	// joining the job may have asked otherwise (see join), and the two keep different things of the
-	// file replaced (its hard links, owner and attributes, kept written in place only). Told from
-	// the answer of ratd, not from what the job asked: asked in place, ratd puts a new file in
-	// place of one appearing at a path it found empty.
-	how := "created"
-	switch {
-	case up.InPlace:
-		how = "written in place"
-	case up.Replaced:
-		how = "replaced by a new file"
-	}
-	text := fmt.Sprintf("Uploaded %s to %s (%s): %s.", j.request.local, j.request.remote, sizeText(up.Sent), how)
+	text := fmt.Sprintf("Uploaded %s to %s (%s): %s.", j.request.local, j.request.remote, sizeText(up.Sent),
+		uploadedHow(up))
 	// told only from a mode ratd told: an answer without one is the file written all the same
 	if modesTold && up.ModeTold && up.Replaced && up.Mode != info.Mode().Perm() {
 		text += fmt.Sprintf(" It kept its permissions (%s), not those of your file (%s): change them in a terminal "+
@@ -1354,12 +1350,29 @@ func (t *transfers) runUploadPipe(ctx context.Context, j *job, source *os.File) 
 		j.request.remote, sizeText(j.moved.Load())), false, false
 }
 
+// uploadedHow tells how ratd wrote the file of an upload, from its answer up: created, replaced by
+// a new file, or written in place. Told by the answer itself rather than left to the call: a call
+// joining the job may have asked otherwise (see join), and the two keep different things of the
+// file replaced (its hard links, owner and attributes, kept written in place only). Told from the
+// answer of ratd, not from what the job asked: asked in place, ratd puts a new file in place of one
+// appearing at a path it found empty.
+func uploadedHow(up *connect.Uploaded) string {
+	switch {
+	case up.InPlace:
+		return "written in place"
+	case up.Replaced:
+		return "replaced by a new file"
+	}
+	return "created"
+}
+
 // sentText tells the bytes of the file of j, an upload, read and sent, of its size.
 func sentText(j *job) string {
 	return sizeText(j.moved.Load()) + " of " + sizeText(j.size.Load())
 }
 
-// countedWriter counts the bytes written to the file a download of its job writes.
+// countedWriter counts the bytes written by its job: to the file a download writes, or into the
+// body of an upload from a local pipe (see runUploadFromPipe), the bytes the upload took.
 type countedWriter struct {
 	w   io.Writer
 	job *job
@@ -1617,10 +1630,10 @@ func (t *transfers) progressText(j *job, before int64) string {
 	// tells the end of the body, under its lock, which the bytes read do not show (a link stalled on
 	// the last chunk, an empty file waiting for the go-ahead). The cancel offered may then come too
 	// late, which its call tells, with how the transfer ended.
-	if j.request.localPipe {
+	if j.request.localPipe && !j.request.upload() {
 		return localPipeProgressText(j, before)
 	}
-	if j.request.remotePipe {
+	if j.request.portal() {
 		return portalProgressText(j, before)
 	}
 	text := fmt.Sprintf("Still copying %s to %s: %s", j.request.source(), j.request.destination(), sizeText(moved))
@@ -1648,28 +1661,29 @@ func (t *transfers) progressText(j *job, before int64) string {
 // portalProgressText tells the progress of the portal of j, still under way after a wait, before
 // being the bytes it had moved as the wait began: that nothing came through yet, rat not knowing
 // whether a command is at the pipe; or the bytes moved and the rate, a pipe having no size, nor
-// time left.
+// time left (Q8). Its source is a pipe, remote or local (an upload from a local pipe, whose bytes
+// are those rat read from it), but for an upload into a remote pipe (see uploadPortalProgressText).
 func portalProgressText(j *job, before int64) string {
 	moved := j.moved.Load()
 	follow := fmt.Sprintf("Call %s again with the same paths to keep following it, or with cancel to close it.",
 		j.request.tool)
-	if j.request.upload() {
+	if j.request.upload() && j.request.remotePipe {
 		return uploadPortalProgressText(j, before, follow)
 	}
+	source, destination := j.request.source(), j.request.destination()
 	switch {
 	case !isReady(j):
-		return fmt.Sprintf("Still opening the portal from %s to %s. %s", j.request.remote, j.request.local, follow)
+		return fmt.Sprintf("Still opening the portal from %s to %s. %s", source, destination, follow)
 	case moved == 0:
-		return fmt.Sprintf("The portal from %s to %s is open, and nothing came through yet. %s", j.request.remote,
-			j.request.local, follow)
+		return fmt.Sprintf("The portal from %s to %s is open, and nothing came through yet. %s", source, destination,
+			follow)
 	case moved == before:
 		return fmt.Sprintf("Still copying what is written into %s to %s: %s, and nothing moved in the last %d seconds. "+
-			"%s", j.request.remote, j.request.local, sizeText(moved), int(transferWait.Round(time.Second).Seconds()),
-			follow)
+			"%s", source, destination, sizeText(moved), int(transferWait.Round(time.Second).Seconds()), follow)
 	}
 	return fmt.Sprintf("Still copying what is written into %s to %s: %s, %s/s. The copy goes on while you do "+
-		"something else: call %s again with the same paths for the rest, or with cancel to close it.",
-		j.request.remote, j.request.local, sizeText(moved), sizeText(int64(j.rate(time.Now()))), j.request.tool)
+		"something else: call %s again with the same paths for the rest, or with cancel to close it.", source,
+		destination, sizeText(moved), sizeText(int64(j.rate(time.Now()))), j.request.tool)
 }
 
 // uploadPortalProgressText tells the progress of the portal of j, an upload, as portalProgressText

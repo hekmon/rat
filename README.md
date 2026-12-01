@@ -206,7 +206,7 @@ transfers](MANUAL.md#file-transfers)):
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `upload_file` | `local_path`, `remote_path`, `overwrite` (optional, false), `in_place` (optional, false), `cancel` (optional, false), `remote_pipe` (optional, false) | Copies a file of the transfers directory to the machine of ratd, its content never entering the context of the agent: any size, binary included; with `remote_pipe`, into a named pipe ratd makes at `remote_path`, for a command to read. |
+| `upload_file` | `local_path`, `remote_path`, `overwrite` (optional, false), `in_place` (optional, false), `cancel` (optional, false), `remote_pipe` (optional, false), `local_pipe` (optional, false) | Copies a file of the transfers directory to the machine of ratd, its content never entering the context of the agent: any size, binary included; with `remote_pipe`, into a named pipe ratd makes at `remote_path`, for a command to read; with `local_pipe`, what a command writes into a named pipe rat makes at `local_path` (not on Windows). |
 | `download_file` | `remote_path`, `local_path`, `overwrite` (optional, false), `cancel` (optional, false), `remote_pipe` (optional, false), `local_pipe` (optional, false) | Copies a file of the machine of ratd into the transfers directory, its content never entering the context of the agent; with `remote_pipe`, what a command writes into a named pipe ratd makes at `remote_path`; with `local_pipe`, into a named pipe rat makes at `local_path`, for a command to read (not on Windows). |
 
 A transfer call waits 50 seconds at most: a longer copy goes on, the call telling its progress,

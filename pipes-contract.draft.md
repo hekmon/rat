@@ -3,8 +3,8 @@
 Draft of 2026-11-24, from the design settled that day, every line of it agreed, written before
 the code, which is checked against it. The portals with a remote pipe exist since 2026-11-25
 (`remote_pipe`); of those with a local pipe (`local_pipe`), a download of a remote file into a
-local pipe exists since 2026-12-01, while an upload from a local pipe, and a pipe into a pipe, do
-not yet: what is said of them below is still ahead of the code. Its final place is
+local pipe and an upload from a local pipe into a remote file exist since 2026-12-01, while a pipe
+into a pipe does not yet: what is said of it below is still ahead of the code. Its final place is
 `cmd/ratd/README.md`, next to "What a transfer promises", once they all exist.
 
 A portal is a transfer with a pipe at one end, or at both, where a file transfer has files. It is
@@ -70,7 +70,7 @@ aside, which tells that ratd's side is not known.
 | Ready | it opened | starts its commands, calls again with the same paths |
 | Done | its source ended and all of it was delivered | reads the exit statuses of its commands |
 | Stopped | the command reading left before the end of the source; the command writing got a broken pipe | reads why in its terminal |
-| Cut, nothing held | the link lost or the source failing, the destination a file: the file untouched, a command writing got a broken pipe | fixes the cause, opens again |
+| Cut, nothing held | the link lost or the source failing, the destination a file: the file untouched, a command still writing got a broken pipe. A command that had closed its end, all it wrote taken, saw nothing of what failed after it: ratd failing to write the file, untouched, or its answer lost, the file then written or not, as for a file upload | fixes the cause, opens again; the answer lost, checks the file first |
 | Broken | the same, the destination a pipe: its command waits | stops that command in its terminal, then calls with `cancel` |
 | Closed | `cancel` was asked | stops a command still reading, and does not trust what it made of a stream that was not whole |
 | Refused | it could not open | fixes the cause; nothing was left |
@@ -219,6 +219,8 @@ reaching either, as when a machine loses power:
 | writing, data in flight: ratd sending a download a command writes, rat sending an upload | 16 min | the system giving up retransmitting (`net.ipv4.tcp_retries2`, 15 by default) |
 
 A side touching nothing is told nothing, which is Q15: ratd holding an upload no command reads.
+rat holding an upload from a local pipe no command writes into is not one: it waits for the answer
+of ratd meanwhile, the first row, and was told after 168 s (measured on 2026-12-01).
 Meanwhile a command writing into a pipe waits on a full pipe, then gets a broken pipe; rat tells
 a transfer that moves nothing, and a `cancel` cuts it at once. Not measured on macOS, where
 dropping packets takes root: the probes are Go's there too, the retransmissions the system's.

@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -90,28 +91,92 @@ func Upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("upload of %s: not a regular file", info.Name())
 	}
-	body := &uploadBody{src: src, opened: stamp.Of(info), size: info.Size()}
+	return upload(ctx, cancel, client, server, fileBody(src, info), info.Mode(), path, options, nil)
+}
+
+// UploadStream copies src, a stream with no size (what a command writes into a pipe), to path on
+// the machine of the ratd at server, as [Upload] copies a file: the same request, the same
+// outcomes and errors, the same two signals with the same meaning, mode being the permission bits
+// sent, those a new file gets minus the umask of ratd. The end of src (io.EOF) is the end of the
+// stream, which makes it whole: there is no size to check it against, nor a stamp, a stream
+// having neither. Any other error of a read of src fails the body, UploadStream failing with a
+// [TransferError] of kind [ErrRead], its reason that error; ratd then writes nothing, or leaves a
+// file written in place partly written.
+//
+// goAhead, unless nil, is called once ratd gave its go-ahead, before any byte of src is read: src
+// is not read before it, nor at all when ratd refuses the upload from its headers, client waiting
+// for that go-ahead as [HTTPClient] does (one sending the body without it reads src at once, and
+// never calls goAhead). It is called from the transport, and must return at once.
+//
+// src is closed by UploadStream, by the time it returns, whatever the outcome; and, when cancel or
+// ctx cuts the upload, as soon as the body was failed with the cause, so that a read of src under
+// way returns: net/http returns from a request only once the read of its body under way returns,
+// which a stream waiting for its writer would otherwise hold for as long as nobody writes. A read of
+// src under way must therefore return once src is closed (as one of an io.Pipe does); UploadStream
+// then returns the cause of the cut, [context.Canceled] for a cancel, never the error of that read.
+//
+// The connection lost is seen the same way, nobody writing into src: with a client of [HTTPClient],
+// whose connections tell when they are closed, src is closed as soon as the one of the upload is,
+// and UploadStream returns as it does for any connection lost ([ErrCut], [ErrAnswerLost]). With
+// another client, it is seen only once the read of src under way returns: once its writer writes,
+// or ends.
+func UploadStream(ctx context.Context, cancel <-chan struct{}, client *http.Client, server string, src io.ReadCloser,
+	mode fs.FileMode, path string, options UploadOptions, goAhead func()) (*Uploaded, error) {
+	body := &uploadBody{src: src, size: -1, closer: src}
+	return upload(ctx, cancel, client, server, body, mode, path, options, goAhead)
+}
+
+// upload runs the upload of body to path, mode being the permission bits sent, as Upload and
+// UploadStream tell it, calling goAhead, unless nil, once ratd gave its go-ahead. The source of
+// body is closed (see uploadBody.closeSource) once a cancel or ctx failed it, and on return.
+func upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, server string, body *uploadBody,
+	mode fs.FileMode, path string, options UploadOptions, goAhead func()) (*Uploaded, error) {
+	defer body.closeSource()
 	// The request is cut at once by ctx, whatever was sent, and by cancel unless the file was sent
 	// whole (see uploadBody.cancel): a write blocked on a stalled connection never sees a cancel in
 	// the body. It is cut by these alone, once they failed the body with why, rather than by ctx
-	// itself: Upload then tells why (a cancel, a stop), rather than a connection lost.
+	// itself: Upload then tells why (a cancel, a stop), rather than a connection lost. The source is
+	// closed in between, for a read of it waiting to return, the request not returning before it.
 	requestCtx, cut := context.WithCancel(context.WithoutCancel(ctx))
 	defer cut()
 	stop := context.AfterFunc(ctx, func() {
 		body.cancel(context.Cause(ctx), true)
+		body.closeSource()
 		cut()
 	})
 	defer stop()
 	stopCancel := afterClosed(cancel, func() {
 		if body.cancel(context.Canceled, false) {
+			body.closeSource()
 			cut()
 		}
 	})
 	defer stopCancel()
-	// the go-ahead of ratd (100): the connection lost after it cuts the transfer ratd answered
+	// the go-ahead of ratd (100): the connection lost after it cuts the transfer ratd answered. net/http
+	// calls the trace before it writes any byte of the body, so goAhead comes before the first read.
 	var answered atomic.Bool
 	traced := httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
-		Got100Continue: func() { answered.Store(true) },
+		// The connection closed under the upload (see watchedConn) fails its body and closes its
+		// source, as a cut by ctx or cancel does, for a read of a stream waiting for its writer to
+		// return, and the request with it. One connection is watched, net/http trying no other: the
+		// body of an upload can not be sent twice. The watch ends with the request, cut by then.
+		GotConn: func(info httptrace.GotConnInfo) {
+			closed := connectionClosed(info.Conn)
+			go func() {
+				select {
+				case <-closed:
+					body.cancel(errConnectionClosed, false)
+					body.closeSource()
+				case <-requestCtx.Done():
+				}
+			}()
+		},
+		Got100Continue: func() {
+			answered.Store(true)
+			if goAhead != nil {
+				goAhead()
+			}
+		},
 	})
 	req, err := http.NewRequestWithContext(traced, http.MethodPost, transferURL(server, UploadPath), body)
 	if err != nil {
@@ -122,14 +187,16 @@ func Upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 	req.Header.Set("Content-Type", OctetStream)
 	req.Header.Set("Expect", "100-continue")
 	req.Header.Set(HeaderPath, EncodePath(path))
-	req.Header.Set(HeaderMode, FormatMode(info.Mode()))
+	req.Header.Set(HeaderMode, FormatMode(mode))
 	req.Header.Set(HeaderOverwrite, strconv.FormatBool(options.Overwrite))
 	req.Header.Set(HeaderInPlace, strconv.FormatBool(options.InPlace))
 	resp, err := client.Do(req)
 	// a stop coming once ratd answered the file written is too late: that answer is returned, the
 	// stop cutting at most the read of its note
 	done := err == nil && (resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent)
-	if failure := body.failure(); failure != nil && !done {
+	// The connection closed is no outcome of its own: what net/http returned tells it below, the
+	// refusal ratd sent before closing, or the error of a connection lost, told by what was sent.
+	if failure := body.failure(); failure != nil && failure != errConnectionClosed && !done {
 		if err == nil {
 			_ = resp.Body.Close()
 		}
@@ -154,7 +221,7 @@ func Upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 	}
 	// the file is written, which its status tells: a mode that can not be read is not a failure,
 	// which a caller would tell as the file not written (canceled, ratd unreachable)
-	mode, modeErr := ParseMode(resp.Header.Get(HeaderMode))
+	written, modeErr := ParseMode(resp.Header.Get(HeaderMode))
 	note := readText(resp.Body)
 	if value := resp.Header.Get(HeaderNote); value != "" {
 		note = DecodeError(value)
@@ -162,9 +229,13 @@ func Upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 	// an answer that can not be read tells nothing, the side of a new file
 	inPlace, _ := ParseInPlace(resp.Header.Get(HeaderInPlace))
 	replaced := resp.StatusCode == http.StatusNoContent
-	return &Uploaded{Replaced: replaced, InPlace: replaced && inPlace, Mode: mode, ModeTold: modeErr == nil,
+	return &Uploaded{Replaced: replaced, InPlace: replaced && inPlace, Mode: written, ModeTold: modeErr == nil,
 		Sent: body.read(), Note: note}, nil
 }
+
+// errConnectionClosed fails the body of an upload whose connection was closed under it (see
+// watchedConn), and is the reason of the cut then told, unless net/http tells its own first.
+var errConnectionClosed = errors.New("the connection was closed")
 
 // afterClosed calls f in a goroutine of its own once c is closed, unless stop is called first: a
 // nil c never closes.
@@ -183,55 +254,74 @@ func afterClosed(c <-chan struct{}, f func()) (stop func()) {
 	return func() { close(stopped) }
 }
 
-// uploadBody is the body of an upload: src, read to its end, whose end is told only if the file
-// is as it was when opened, and the upload not cancelled. Otherwise the body ends with the error
-// telling why, and ratd, seeing it cut, writes nothing, or leaves a file written in place partly
-// written. Once its end is told, the whole file is sent: a cancel cuts the upload no more, its
-// context still does (see Upload).
+// uploadBody is the body of an upload: src, read to its end, whose end is told only if atEnd
+// finds nothing wrong (a file as it was when opened), and the upload not cancelled. Otherwise the
+// body ends with the error telling why, and ratd, seeing it cut, writes nothing, or leaves a file
+// written in place partly written. Once its end is told, the whole file is sent: a cancel cuts the
+// upload no more, its context still does (see Upload).
 type uploadBody struct {
-	src    fs.File
-	opened stamp.Stamp
-	// size is the size of src when opened: read past it, src grew
+	src io.Reader
+	// atEnd, unless nil, looks at src once read to its end, and returns why its end is not to be
+	// told: nil for a stream, which has nothing to look at
+	atEnd func() error
+	// size is the size of src when opened: read past it, src grew; none for a stream (negative)
 	size int64
+	// closer, unless nil, is closed by closeSource, once: the source of a stream, which the upload
+	// closes (see UploadStream); a file is its caller's to close
+	closer    io.Closer
+	closeOnce sync.Once
 	// mu guards the fields below
 	mu sync.Mutex
 	// n counts the bytes read from src
 	n int64
 	// ended tells the end of the file was told: the whole file is sent
 	ended bool
-	// err is why the body failed: the file changed or could not be read, or the upload was
-	// cancelled
+	// err is why the body failed: the file changed or could not be read, the upload was cancelled,
+	// or its connection closed under it (errConnectionClosed)
 	err error
+}
+
+// fileBody returns the body of an upload of src, a regular file looked at as info when opened: its
+// end told only if it is still as it was then (see package stamp), and never read past its size.
+func fileBody(src fs.File, info fs.FileInfo) *uploadBody {
+	opened := stamp.Of(info)
+	return &uploadBody{src: src, size: info.Size(), atEnd: func() error {
+		// a look failing is a read failing, rather than a change the file may not have
+		now, err := src.Stat()
+		switch {
+		case err != nil:
+			return &TransferError{Kind: ErrRead, Reason: err}
+		case !stamp.Of(now).Equal(opened):
+			return ErrChanged
+		}
+		return nil
+	}}
 }
 
 func (b *uploadBody) Read(p []byte) (int, error) {
 	if err := b.failure(); err != nil {
 		return 0, err
 	}
-	// Not under the lock: a read may block (a slow disk), and a cancel must not wait for it.
+	// Not under the lock: a read may block (a slow disk, a stream waiting for its writer), and a
+	// cancel must not wait for it.
 	n, err := b.src.Read(p)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.n += int64(n)
 	switch {
 	case b.err != nil:
-		// cancelled while reading
+		// cancelled while reading: the error of the read, a source closed among them, is not why
 		return 0, b.err
-	case b.n > b.size:
+	case b.size >= 0 && b.n > b.size:
 		// grown: changed, told at once rather than once it stops growing, which a file written
 		// faster than the link never does
 		b.err = ErrChanged
 		return 0, b.err
 	case err == io.EOF:
-		// a look failing is a read failing, rather than a change the file may not have
-		info, statErr := b.src.Stat()
-		switch {
-		case statErr != nil:
-			b.err = &TransferError{Kind: ErrRead, Reason: statErr}
-			return 0, b.err
-		case !stamp.Of(info).Equal(b.opened):
-			b.err = ErrChanged
-			return 0, b.err
+		if b.atEnd != nil {
+			if b.err = b.atEnd(); b.err != nil {
+				return 0, b.err
+			}
 		}
 		b.ended = true
 		return n, io.EOF
@@ -240,6 +330,13 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 		return 0, b.err
 	}
 	return n, nil
+}
+
+// closeSource closes the source of b if it is its to close (closer), once.
+func (b *uploadBody) closeSource() {
+	if b.closer != nil {
+		b.closeOnce.Do(func() { _ = b.closer.Close() })
+	}
 }
 
 // cancel fails the upload with err, and tells whether it did: unless the whole file was sent,
