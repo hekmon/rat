@@ -96,6 +96,7 @@ type downloadInput struct {
 	Overwrite  bool   `json:"overwrite,omitempty" jsonschema:"true replaces an existing file; false, the default, refuses it"`
 	Cancel     bool   `json:"cancel,omitempty" jsonschema:"true stops the transfer of these paths under way, leaving the destination as it was, unless too late"`
 	RemotePipe bool   `json:"remote_pipe,omitempty" jsonschema:"true makes remote_path a named pipe, created on the machine of the terminals where nothing exists yet, and copies what a command of yours writes into it: see the description"`
+	LocalPipe  bool   `json:"local_pipe,omitempty" jsonschema:"true makes local_path a named pipe, created on your machine where nothing exists yet, and copies the remote file into it for a command of yours to read: see the description"`
 }
 
 // transferDescription tells what both tools do, after their first sentence: dir is the transfers
@@ -153,6 +154,14 @@ type transferRequest struct {
 	// remotePipe makes the remote end a pipe ratd makes, a portal: the source of a download
 	// (connect.DownloadOptions), the destination of an upload (connect.StartPipeUpload)
 	remotePipe bool
+	// localPipe makes the local end a pipe rat makes, a portal: the destination of a download of a
+	// remote file (see runDownloadIntoPipe)
+	localPipe bool
+}
+
+// portal tells whether the request opens a portal, a pipe at one of its ends.
+func (q transferRequest) portal() bool {
+	return q.remotePipe || q.localPipe
 }
 
 // upload tells whether the request copies a file to the machine of ratd.
@@ -253,7 +262,7 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 		{uploadTool, "Copy a file from your filesystem to the machine of the terminals, by path.", "your file",
 			" (written in place, partly written)", uploadPortalDescription, reflect.TypeFor[uploadInput]()},
 		{downloadTool, "Copy a file from the machine of the terminals to your filesystem, by path.", "the remote file",
-			"", downloadPortalDescription, reflect.TypeFor[downloadInput]()},
+			"", downloadPortalDescription + localPipeDescription, reflect.TypeFor[downloadInput]()},
 	} {
 		schema, err := jsonschema.ForType(tool.input, &jsonschema.ForOptions{})
 		if err != nil {
@@ -366,7 +375,7 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 		var in downloadInput
 		err = json.Unmarshal(arguments, &in)
 		q.local, q.remote, q.overwrite, q.cancel = in.LocalPath, in.RemotePath, in.Overwrite, in.Cancel
-		q.remotePipe = in.RemotePipe
+		q.remotePipe, q.localPipe = in.RemotePipe, in.LocalPipe
 	}
 	within, underDir := "", false
 	if q.local != "" {
@@ -384,7 +393,11 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 	case !underDir:
 		return q, fmt.Sprintf("local_path %q is not within %s: give a path within it, relative to it or absolute.",
 			q.local, t.dir)
+	case q.localPipe && noLocalPipes != "":
+		return q, noLocalPipes
 	// the destination naming a directory, which cleaning would turn into the name of a file
+	case !q.upload() && q.localPipe && connect.NamesDirectory(filepath.ToSlash(q.local)):
+		return q, fmt.Sprintf("local_path %q names a directory: give the name of the pipe to make in it.", q.local)
 	case !q.upload() && connect.NamesDirectory(filepath.ToSlash(q.local)):
 		return q, fmt.Sprintf("local_path %q names a directory: give the name of the file to write in it.", q.local)
 	case q.remotePipe && connect.NamesDirectory(q.remote):
@@ -395,6 +408,12 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 		// what they choose for a file replaced, a pipe made where nothing is has no use for
 		return q, "overwrite and in_place mean nothing with remote_pipe: rat makes the pipe at remote_path, where " +
 			"nothing may exist. Call upload_file again without them."
+	case q.localPipe && q.remotePipe:
+		return q, "local_pipe and remote_pipe can not be used together: one end of the copy must be a file."
+	case q.localPipe && q.overwrite:
+		// P1: an option of a file, where it would apply to a pipe made where nothing is
+		return q, "overwrite means nothing with local_pipe: rat makes the pipe at local_path, where nothing may " +
+			"exist. Call download_file again without it."
 	}
 	q.local, q.remote = filepath.Clean(within), cleanRemote(q.remote)
 	return q, ""
@@ -461,7 +480,7 @@ func (t *transfers) join(q transferRequest) (j *job, refused string, ended *job)
 	}
 	ctx, cancel := context.WithCancel(t.ctx)
 	j = &job{request: q, started: time.Now(), cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
-		closeAsked: make(chan struct{})}
+		closeAsked: make(chan struct{}), broken: make(chan struct{})}
 	t.jobs[q.key()] = j
 	t.running.Add(1)
 	go t.run(ctx, j)
@@ -517,6 +536,10 @@ var uploadLooked = func(string) {}
 // symbolic link at the end of the local path is refused, as ratd refuses one at the end of the
 // remote path.
 func (t *transfers) prepare(q transferRequest) (*os.File, string) {
+	if q.localPipe {
+		// the pipe is made where nothing is, or nothing is made: no look before it (see makePipe)
+		return nil, ""
+	}
 	info, err := os.Lstat(t.fullPath(q.local))
 	if q.upload() {
 		if err != nil {
@@ -621,25 +644,35 @@ func sentence(err error) string {
 // next call tells how the job ended. Rejected: looking at ctx here before forgetting, a cancel
 // coming right after the look losing the outcome.
 //
-// A portal (remote_pipe) is answered as soon as it is ready, unless that was told already: the call
-// returns without waiting for a command, which the agent starts once told. Ready is marked told by
-// told, as an outcome is forgotten: a ready answer dropped is told by the next call. A portal ended
-// before its ready was told tells its outcome instead.
+// A portal (remote_pipe, local_pipe) is answered as soon as it is ready, unless that was told
+// already: the call returns without waiting for a command, which the agent starts once told. Ready
+// is marked told by told, as an outcome is forgotten: a ready answer dropped is told by the next
+// call. A portal ended before its ready was told tells its outcome instead. A portal broken (see
+// job.broken) has not ended: every call is told it broken, an error, and the job is kept until a
+// cancel closes it.
 func (t *transfers) await(ctx context.Context, j *job, called time.Time) (text string, isError bool, told func()) {
+	j.syncMoved()
 	before := j.moved.Load()
 	timer := time.NewTimer(transferWait)
 	defer timer.Stop()
 	var ready <-chan struct{}
 	// not of a portal whose close was asked: it is being closed, whatever the call asking it was told
-	closing := j.request.remotePipe && j.cancelWasAsked()
-	if j.request.remotePipe && !j.readyWasTold() && !closing {
+	closing := j.request.portal() && j.cancelWasAsked()
+	if j.request.portal() && !j.readyWasTold() && !closing {
 		ready = j.ready
 	}
 	select {
 	case <-j.done:
-	case <-ready:
+	case <-j.broken:
 		if !j.hasEnded() {
-			return readyText(j), false, j.tellReady
+			return j.brokenText, true, func() {}
+		}
+	case <-ready:
+		if isBroken(j) && !j.hasEnded() {
+			return j.brokenText, true, func() {}
+		}
+		if !j.hasEnded() {
+			return t.readyText(j), false, j.tellReady
 		}
 		<-j.done
 	case <-timer.C:
@@ -655,9 +688,13 @@ func (t *transfers) await(ctx context.Context, j *job, called time.Time) (text s
 	return j.text + endedAgo(j, called), j.isError, t.forgetting(j)
 }
 
-// readyText tells the portal of j open: its pipe made on the machine of the terminals, nothing
-// flowed, the command at it, writing or reading, the agent's to start.
-func readyText(j *job) string {
+// readyText tells the portal of j open: its pipe made on the machine of the terminals, or on the
+// side of rat (see localPipeReadyText), nothing flowed, the command at it, writing or reading, the
+// agent's to start.
+func (t *transfers) readyText(j *job) string {
+	if j.request.localPipe {
+		return t.localPipeReadyText(j)
+	}
 	if j.request.upload() {
 		return fmt.Sprintf("The portal is open: %[1]s is a pipe on the machine of the terminals, and what a command "+
 			"reads from it is %[2]s. Start that command in a terminal (for example: tar -x < %[1]s), then call %[3]s "+
@@ -746,7 +783,7 @@ func (t *transfers) cancel(ctx context.Context, q transferRequest, called time.T
 	told = t.forgetting(j)
 	ago := endedAgo(j, called)
 	switch {
-	case j.canceled, j.refused, j.request.remotePipe && (!isReady(j) || j.isError):
+	case j.canceled, j.refused, j.request.portal() && (!isReady(j) || j.isError):
 		// stopped; refused by its local side before any request; a portal that never opened,
 		// refused or failing: nothing ran for the cancel to come too late for; or a portal that
 		// failed before the cancel, a cut not told yet among them, whose text tells to cancel again
@@ -778,6 +815,15 @@ type job struct {
 	// cancelAsked tells a cancel was asked; placing that a download is being put in place, too
 	// late to cancel
 	cancelAsked, placing bool
+	// broken is closed once the portal of the job is broken, brokenText set before: its link cut or
+	// its source failing, the end of its destination pipe kept open (P5), the job not ended. The job
+	// is the holder of that end until a cancel closes it or rat stops (see runDownloadIntoPipe).
+	// Never closed but for a local pipe.
+	broken     chan struct{}
+	brokenText string
+	// moving, when set (before ready is closed), brings moved up to the bytes written into a local
+	// pipe, which the pump counts (see syncMoved)
+	moving func()
 	// gaveUp tells the job was cut for an opening ratd did not answer in time, a cancel asked
 	// (see giveUpOpening): the portal may have become ready at that instant
 	gaveUp atomic.Bool
@@ -903,6 +949,24 @@ func (j *job) cancelWasAsked() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.cancelAsked
+}
+
+// syncMoved brings the bytes moved of j up to date, for a portal whose pump counts them itself: a
+// local pipe (see moving).
+func (j *job) syncMoved() {
+	if isReady(j) && j.moving != nil {
+		j.moving()
+	}
+}
+
+// isBroken tells whether the portal of j is broken (see job.broken).
+func isBroken(j *job) bool {
+	select {
+	case <-j.broken:
+		return true
+	default:
+		return false
+	}
 }
 
 // hasEnded tells whether j ended, its outcome set.
@@ -1318,6 +1382,9 @@ func (w countedWriter) Write(p []byte) (int, error) {
 // nothing having flowed. A failure in between closes the download, cutting the link, which ratd
 // takes as the end of the portal, deleting its pipe.
 func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool) {
+	if j.request.localPipe {
+		return t.runDownloadIntoPipe(ctx, j)
+	}
 	local := j.request.local
 	download, err := connect.StartDownload(ctx, t.client, t.server, j.request.remote,
 		connect.DownloadOptions{Pipe: j.request.remotePipe})
@@ -1550,6 +1617,9 @@ func (t *transfers) progressText(j *job, before int64) string {
 	// tells the end of the body, under its lock, which the bytes read do not show (a link stalled on
 	// the last chunk, an empty file waiting for the go-ahead). The cancel offered may then come too
 	// late, which its call tells, with how the transfer ended.
+	if j.request.localPipe {
+		return localPipeProgressText(j, before)
+	}
 	if j.request.remotePipe {
 		return portalProgressText(j, before)
 	}

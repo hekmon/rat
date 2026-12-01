@@ -10,8 +10,8 @@ import (
 )
 
 // Download is a download under way, from [StartDownload]: the file as ratd opened it, or the
-// pipe of a portal ratd made, whose bytes are still to be read ([Download.WriteTo]). It must be
-// closed.
+// pipe of a portal ratd made, whose bytes are still to be read, written to a writer
+// ([Download.WriteTo]) or read ([Download.Read]), one or the other. It must be closed.
 type Download struct {
 	// Pipe tells the remote end is the pipe of a portal ([DownloadOptions]): what a command writes
 	// into it, of no size known.
@@ -26,6 +26,13 @@ type Download struct {
 	// pipe, which has no size.
 	Size int64
 	resp *http.Response
+	// body is the body of resp, keeping the error the connection failed with, told apart from how
+	// the stream ended (see Read)
+	body *readErrors
+	// received counts the bytes read of the body; ended is the error Read returned at the end of
+	// the stream, io.EOF or how it failed, returned again by every Read after it
+	received int64
+	ended    error
 }
 
 // DownloadOptions are what a download reads: the zero value reads a file.
@@ -75,7 +82,7 @@ func StartDownload(ctx context.Context, client *http.Client, server, path string
 		return nil, refusal(resp)
 	}
 	if options.Pipe {
-		return &Download{Pipe: true, Mode: 0o600, Size: -1, resp: resp}, nil
+		return &Download{Pipe: true, Mode: 0o600, Size: -1, resp: resp, body: &readErrors{r: resp.Body}}, nil
 	}
 	mode, err := ParseMode(resp.Header.Get(HeaderMode))
 	if err != nil {
@@ -87,7 +94,7 @@ func StartDownload(ctx context.Context, client *http.Client, server, path string
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("%w %s %q: expected a size in bytes", ErrHeader, HeaderSize, resp.Header.Get(HeaderSize))
 	}
-	return &Download{Mode: mode, Size: size, resp: resp}, nil
+	return &Download{Mode: mode, Size: size, resp: resp, body: &readErrors{r: resp.Body}}, nil
 }
 
 // WriteTo writes the file to w, and returns the bytes written, failing unless they are the whole
@@ -101,22 +108,50 @@ func StartDownload(ctx context.Context, client *http.Client, server, path string
 // fails as above: a portal closed (a cancel) or ratd stopping is told in the trailer, a
 // [Refusal], unless the connection is cut first, a [TransferError] of kind [ErrCut].
 func (d *Download) WriteTo(w io.Writer) (int64, error) {
-	body := &readErrors{r: d.resp.Body}
-	n, err := io.Copy(w, body)
-	switch {
-	case body.err != nil:
-		return n, &TransferError{Kind: ErrCut, Reason: innermost(body.err)}
-	case err != nil:
-		return n, err
+	// Read alone: io.Copy given d itself would call this WriteTo back
+	n, err := io.Copy(w, struct{ io.Reader }{d})
+	if d.body.err != nil {
+		// the connection failing is told first, whatever a write did with the bytes it brought
+		return n, d.ended
 	}
+	return n, err
+}
+
+// Read reads the file into p, as an io.Reader, ending as WriteTo does: io.EOF once the whole file
+// came as ratd opened it, from a pipe once the command writing closed it; otherwise the errors
+// WriteTo fails with, a [TransferError] of kind [ErrCut] for a body cut short or shorter than the
+// size told, a [Refusal] (status 200) for the trailer telling a failure. Every Read after the end
+// returns the same error again. It lets a caller take the file at its own pace (a reader of a pipe,
+// reading only once a command opened it), where WriteTo takes it as it comes.
+func (d *Download) Read(p []byte) (int, error) {
+	if d.ended != nil {
+		return 0, d.ended
+	}
+	n, err := d.body.Read(p)
+	d.received += int64(n)
+	switch {
+	case err == io.EOF:
+		err = d.end()
+	case err != nil:
+		err = &TransferError{Kind: ErrCut, Reason: innermost(err)}
+	}
+	if err != nil {
+		d.ended = err
+	}
+	return n, err
+}
+
+// end returns how the body, read to its end, ended: io.EOF when whole, without a trailer telling a
+// failure, and of the size told for a file.
+func (d *Download) end() error {
 	// the trailer is read with the end of the body
 	if text := d.resp.Trailer.Get(HeaderError); text != "" {
-		return n, &Refusal{Status: d.resp.StatusCode, Text: DecodeError(text)}
+		return &Refusal{Status: d.resp.StatusCode, Text: DecodeError(text)}
 	}
-	if !d.Pipe && n != d.Size {
-		return n, &TransferError{Kind: ErrCut, Reason: fmt.Errorf("%d bytes received of %d", n, d.Size)}
+	if !d.Pipe && d.received != d.Size {
+		return &TransferError{Kind: ErrCut, Reason: fmt.Errorf("%d bytes received of %d", d.received, d.Size)}
 	}
-	return n, nil
+	return io.EOF
 }
 
 // Close ends the download, cutting it if its body was not read whole.

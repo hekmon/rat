@@ -440,7 +440,9 @@ func shortWait(t *testing.T, wait time.Duration) {
 // writing in place), in_place telling what each choice costs (room for a second copy, or a file
 // partly written) and warning against writing into the file uploaded itself, their paths
 // required; both telling their portals (remote_pipe), upload_file how to stop one midway (the
-// command reading first, then cancel); and a transfers directory that is not one fails the start.
+// command reading first, then cancel); download_file its local pipes too (local_pipe), the command
+// reading one in the background of the shell, and how to stop one midway; and a transfers
+// directory that is not one fails the start.
 func TestTransferTools(t *testing.T) {
 	bundle := newBundle(t)
 	addr := fakeRatd(t, bundle, newMCPServer().handler, nil)
@@ -503,9 +505,12 @@ func TestTransferTools(t *testing.T) {
 			t.Errorf("%s: expected what a cancel leaves told, got %q", name, tool.Description)
 		}
 	}
-	if tool := tools[downloadTool]; tool != nil && !strings.Contains(tool.Description, "With remote_pipe, the source is "+
-		"a portal rather than a file") {
-		t.Errorf("expected download_file telling its portals, got %q", tool.Description)
+	if tool := tools[downloadTool]; tool != nil && (!strings.Contains(tool.Description, "With remote_pipe, the source "+
+		"is a portal rather than a file") || !strings.Contains(tool.Description, "With local_pipe, the destination is a "+
+		"portal rather than a file") || !strings.Contains(tool.Description, "in the background of your shell, which "+
+		"otherwise waits on it") || !strings.Contains(tool.Description, "stop the command reading first, then cancel")) {
+		t.Errorf("expected download_file telling its portals, a command at a local pipe in the background, and how "+
+			"to stop one midway, got %q", tool.Description)
 	}
 	if tool := tools[uploadTool]; tool != nil && (!strings.Contains(tool.Description, "With remote_pipe, the "+
 		"destination is a portal rather than a file") || !strings.Contains(tool.Description, "stop the command reading "+

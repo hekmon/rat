@@ -1,0 +1,595 @@
+//go:build unix
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hekmon/rat/connect"
+	"golang.org/x/sys/unix"
+)
+
+// The tests of download_file into a local pipe (local_pipe): against ratd itself for what it does by
+// itself, against a fake ratd for what a test must provoke (a cut, a trailer, a short body, an
+// opening not answered), as ratd_unix_test.go tells. The command reading the pipe is the test, as a
+// command in a shell would read it: blocking (readPipe), or, to tell whether its input ended, without
+// blocking (pipeCommand).
+
+// pipeCommand is a command reading a pipe, opened without blocking: a read tells data, the end of
+// its input (0, no writer left), or that it waits (EAGAIN, a writer holding the pipe), which a
+// blocking reader can tell only by waiting. Opening it needs no writer, so it lets the pump of a
+// portal in at once.
+type pipeCommand struct {
+	fd int
+}
+
+// openCommand opens the pipe at path for reading, without blocking, until the test ends.
+func openCommand(t *testing.T, path string) *pipeCommand {
+	t.Helper()
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &pipeCommand{fd: fd}
+	t.Cleanup(func() { _ = unix.Close(c.fd) })
+	return c
+}
+
+// readN reads n bytes, waiting for them within a bound: a read finding the pipe empty, or no
+// writer yet (the pump not past its open), is tried again.
+func (c *pipeCommand) readN(t *testing.T, n int) []byte {
+	t.Helper()
+	data := make([]byte, 0, n)
+	buf := make([]byte, 64<<10)
+	for deadline := time.Now().Add(20 * time.Second); len(data) < n; {
+		got, err := unix.Read(c.fd, buf[:min(len(buf), n-len(data))])
+		switch {
+		case got > 0:
+			data = append(data, buf[:got]...)
+			continue
+		case err != nil && !errors.Is(err, unix.EAGAIN):
+			t.Fatalf("reading the pipe: %v", err)
+		case time.Now().After(deadline):
+			t.Fatalf("expected %d bytes from the pipe, got %d", n, len(data))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return data
+}
+
+// state reads the pipe once: "waiting" while a writer holds it and nothing is in it, "end" once
+// its input ended, "data" otherwise.
+func (c *pipeCommand) state() string {
+	n, err := unix.Read(c.fd, make([]byte, 1))
+	switch {
+	case n == 0 && err == nil:
+		return "end"
+	case errors.Is(err, unix.EAGAIN):
+		return "waiting"
+	}
+	return "data"
+}
+
+// expectNothingLeft fails the test unless dir, a transfers directory, holds nothing.
+func expectNothingLeft(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("expected nothing left in %s, got %v, %v", dir, entries, err)
+	}
+}
+
+// returnsSoon fails the test unless done is closed within a bound: what a stop or a close never
+// waits on (P12).
+func returnsSoon(t *testing.T, what string, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+	}
+}
+
+// TestRealRatdLocalPipe guards a download of a remote file into a local pipe through rat against
+// ratd: the first call answers ready before any command exists, once, naming the full path of the
+// pipe (P2, Q14), the pipe made; the same paths again tell nothing came through yet, not ready
+// again; a command reading the pipe then gets the file exact and in order, larger than a pipe holds,
+// then the end of its input, and the call tells it delivered (P3, P4, Q4), the pipe deleted, nothing
+// left in the transfers directory (P10).
+func TestRealRatdLocalPipe(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipe")
+	shortWait(t, 300*time.Millisecond)
+	remote := filepath.Join(tt.remote, "src.bin")
+	content := randomFile(t, remote, 4<<20, 0o644)
+	pipe := filepath.Join(tt.local, "out.pipe")
+	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
+	tt.expect(t, downloadTool, args, false, "The portal is open: "+pipe+" is a pipe on your machine, and what a "+
+		"command reads from it is "+remote+", from the machine of the terminals; nothing has flowed yet. Start that "+
+		"command in the background of your shell, which otherwise waits on it (for example: tar -x < "+pipe+" &), "+
+		"then call download_file again with the same paths to follow it, or with cancel to close it.")
+	expectFIFO(t, pipe)
+	tt.expect(t, downloadTool, args, false, "The portal from "+remote+" to out.pipe is open, and nothing came through "+
+		"yet. Call download_file again with the same paths to keep following it, or with cancel to close it.")
+	read, _ := readPipe(t, pipe, 0, nil)
+	shortWait(t, 20*time.Second)
+	tt.expect(t, downloadTool, args, false, "Delivered "+remote+" into out.pipe (4 MiB): all of it was written into "+
+		"the pipe, and the command reading it saw the end of its input; the pipe is deleted. Its exit status tells "+
+		"what it made of it.")
+	if data := received(t, read); !bytes.Equal(data, content) {
+		t.Errorf("expected the file whole and in order, got %d bytes", len(data))
+	}
+	expectNoPipe(t, pipe)
+	expectNothingLeft(t, tt.local)
+}
+
+// TestRealRatdLocalPipeRefused guards the openings refused, leaving everything as it was (P1, P2):
+// something at the local path (a file, a directory, a pipe, which a rat killed would leave, Q9,
+// kept); its directory missing, none created; overwrite, an option of a file; remote_pipe with it;
+// a path naming a directory by its form; and the remote file missing, refused by ratd once the pipe
+// was made, which is then removed.
+func TestRealRatdLocalPipeRefused(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipeno")
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 64<<10, 0o644)
+	file := randomFile(t, filepath.Join(tt.local, "file.bin"), 10, 0o644)
+	if err := os.Mkdir(filepath.Join(tt.local, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(tt.local, "left.pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exists := " exists: rat makes the pipe of a portal itself, at a path where nothing is, and touched nothing " +
+		"there. A pipe left there by a rat that was killed is removed by hand."
+	for _, tc := range []struct {
+		what, local string
+		more        map[string]any
+		text        string
+	}{
+		{"a file there", "file.bin", nil, "file.bin" + exists},
+		{"a directory there", "dir", nil, "dir" + exists},
+		{"a pipe there", "left.pipe", nil, "left.pipe" + exists},
+		{"its directory missing", "missing/out.pipe", nil, "Making the pipe missing/out.pipe failed: no such file or " +
+			"directory. Its directory must exist: none is made for a pipe."},
+		{"overwrite", "out.pipe", map[string]any{"overwrite": true}, "overwrite means nothing with local_pipe: rat " +
+			"makes the pipe at local_path, where nothing may exist. Call download_file again without it."},
+		{"remote_pipe", "out.pipe", map[string]any{"remote_pipe": true}, "local_pipe and remote_pipe can not be used " +
+			"together: one end of the copy must be a file."},
+		{"a directory by its form", "sub/", nil, `local_path "sub/" names a directory: give the name of the pipe to ` +
+			"make in it."},
+	} {
+		args := map[string]any{"remote_path": remote, "local_path": tc.local, "local_pipe": true}
+		for k, v := range tc.more {
+			args[k] = v
+		}
+		if text, isError := tt.call(t, downloadTool, args); !isError || text != tc.text {
+			t.Errorf("%s: expected the refusal %q, got %v: %q", tc.what, tc.text, isError, text)
+		}
+	}
+	expectContent(t, filepath.Join(tt.local, "file.bin"), file, 0o644)
+	if info, err := os.Lstat(filepath.Join(tt.local, "dir")); err != nil || !info.IsDir() {
+		t.Errorf("expected the directory kept, got %v, %v", info, err)
+	}
+	expectFIFO(t, filepath.Join(tt.local, "left.pipe"))
+	for _, name := range []string{"missing", "out.pipe", "sub"} {
+		if _, err := os.Lstat(filepath.Join(tt.local, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("expected nothing made at %s, got %v", name, err)
+		}
+	}
+	missing := filepath.Join(tt.remote, "missing.bin")
+	text := tt.expect(t, downloadTool, map[string]any{"remote_path": missing, "local_path": "out.pipe",
+		"local_pipe": true}, true, "")
+	if !strings.Contains(text, missing) || !strings.HasSuffix(text, " The pipe made at out.pipe is deleted: nothing is "+
+		"left.") {
+		t.Errorf("expected ratd's refusal, the pipe made deleted, got %q", text)
+	}
+	if _, err := os.Lstat(filepath.Join(tt.local, "out.pipe")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected the pipe made removed, got %v", err)
+	}
+}
+
+// TestRealRatdLocalPipeCancelUnused guards a cancel before any command opened the pipe (P8, P9): the
+// answer tells no command had opened it, the pipe is deleted, and a command arriving after is told
+// there is no such file.
+func TestRealRatdLocalPipeCancelUnused(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipecancel")
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 1<<20, 0o644)
+	pipe := filepath.Join(tt.local, "out.pipe")
+	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
+	tt.expect(t, downloadTool, args, false, "The portal is open: ")
+	args["cancel"] = true
+	tt.expect(t, downloadTool, args, false, "Closed the portal from "+remote+" to out.pipe: the pipe is deleted. No "+
+		"command had opened it.")
+	if _, err := os.Open(pipe); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected a command arriving after told there is no such file, got %v", err)
+	}
+	expectNothingLeft(t, tt.local)
+}
+
+// TestRealRatdLocalPipeCancelStalled guards a cancel while a command read part of the file and
+// stalled (Q2, P3, P11): the answer tells the stream not whole, after the bytes written into the
+// pipe; the command, reading on, gets what the pipe still held, then the end of its input, all of
+// it a beginning of the file, as many bytes as the job counted written.
+func TestRealRatdLocalPipeCancelStalled(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipestall")
+	tr := inProcess(t, tt, tt.local)
+	remote := filepath.Join(tt.remote, "src.bin")
+	content := randomFile(t, remote, 8<<20, 0o644)
+	pipe := filepath.Join(tt.local, "out.pipe")
+	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	j := onlyJob(t, tr)
+	more := make(chan struct{})
+	read, firstRead := readPipe(t, pipe, 64<<10, more)
+	<-firstRead
+	args["cancel"] = true
+	text, isError := callTold(t, tr, context.Background(), downloadTool, args)
+	close(more)
+	data := received(t, read)
+	if isError || !strings.HasPrefix(text, "Closed the portal from "+remote+" to out.pipe: the pipe is deleted. A "+
+		"command still reading it saw the end of its input after "+sizeText(int64(len(data)))+" of 8 MiB, which is "+
+		"not the whole stream: stop it if it still runs, and do not trust what it made of them.") {
+		t.Errorf("expected the close told, with the %d bytes the command got, got %v: %q", len(data), isError, text)
+	}
+	if moved := j.moved.Load(); moved != int64(len(data)) {
+		t.Errorf("expected the bytes told written (%d) to be those the command got (%d)", moved, len(data))
+	}
+	if len(data) >= len(content) || !bytes.Equal(data, content[:len(data)]) {
+		t.Errorf("expected a beginning of the file, got %d bytes", len(data))
+	}
+	expectNoPipe(t, pipe)
+	expectNothingLeft(t, tt.local)
+}
+
+// TestRealRatdLocalPipeStopped guards the command reading leaving before the end: the call tells it
+// stopped, after the bytes written, to read why in its shell, the pipe deleted.
+func TestRealRatdLocalPipeStopped(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipestop")
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 8<<20, 0o644)
+	pipe := filepath.Join(tt.local, "out.pipe")
+	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
+	tt.expect(t, downloadTool, args, false, "The portal is open: ")
+	r, err := os.Open(pipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	text := tt.expect(t, downloadTool, args, true, "The command reading out.pipe left before the end of the stream, "+
+		"after ")
+	// the job may have ended before the call, which then tells how long ago
+	if !strings.Contains(text, " of 8 MiB were written into the pipe: read why in its shell. The pipe is deleted.") {
+		t.Errorf("expected the command told leaving, got %q", text)
+	}
+	expectNoPipe(t, pipe)
+}
+
+// TestRealRatdLocalPipeRatStops guards rat stopping (Q5, P10, P12) with a portal ready and unused,
+// and another a command read part of and stalled at: the stop returns at once, never waiting on a
+// command, both pipes deleted, and the command reading sees the end of its input.
+func TestRealRatdLocalPipeRatStops(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpipestops")
+	tr := inProcess(t, tt, tt.local)
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 8<<20, 0o644)
+	for _, local := range []string{"unused.pipe", "read.pipe"} {
+		args := map[string]any{"remote_path": remote, "local_path": local, "local_pipe": true}
+		if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+			t.Fatalf("expected the portal ready, got %q", text)
+		}
+	}
+	more := make(chan struct{})
+	read, firstRead := readPipe(t, filepath.Join(tt.local, "read.pipe"), 64<<10, more)
+	<-firstRead
+	stopped := make(chan struct{})
+	go func() { tr.close(); close(stopped) }()
+	returnsSoon(t, "rat stopping", stopped)
+	close(more)
+	received(t, read)
+	expectNothingLeft(t, tt.local)
+}
+
+// TestRealRatdLocalPipeRemovedByOther guards a pipe removed by someone else before any command (Q16):
+// the cancel answers at once all the same, the job never waiting for a command that can not come.
+func TestRealRatdLocalPipeRemovedByOther(t *testing.T) {
+	tt := startRatdTransfers(t, "test-rat-localpiperm")
+	tr := inProcess(t, tt, tt.local)
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 1<<20, 0o644)
+	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	if err := os.Remove(filepath.Join(tt.local, "out.pipe")); err != nil {
+		t.Fatal(err)
+	}
+	args["cancel"] = true
+	answered := make(chan struct{})
+	var text string
+	go func() {
+		text, _ = callTold(t, tr, context.Background(), downloadTool, args)
+		close(answered)
+	}()
+	returnsSoon(t, "the cancel", answered)
+	if !strings.HasPrefix(text, "Closed the portal from "+remote+" to out.pipe: the pipe is deleted. No command had "+
+		"opened it.") {
+		t.Errorf("expected the portal told closed, got %q", text)
+	}
+}
+
+// localPipeFake starts a fake ratd whose downloads are served by download, and returns in-process
+// transfers of alice for it.
+func localPipeFake(t *testing.T, download http.HandlerFunc) *transfers {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+connect.DownloadPath, download)
+	return eofFake(t, mux, func() {})
+}
+
+// fileHeaders writes the headers of a download of a file of size, as ratd answers them.
+func fileHeaders(w http.ResponseWriter, size int) {
+	w.Header().Set(connect.HeaderVersion, "test")
+	w.Header().Set(connect.HeaderMode, "0644")
+	w.Header().Set(connect.HeaderSize, strconv.Itoa(size))
+	w.Header().Set("Trailer", connect.HeaderError)
+	w.WriteHeader(http.StatusOK)
+}
+
+// expectBroken checks the portal into the local pipe of tr at local broken, told by a call with
+// args, an error, after written of size bytes, with cause: the pipe deleted by then (P9), while the
+// command still waits, having seen no end of its input (P5).
+func expectBroken(t *testing.T, tr *transfers, args map[string]any, c *pipeCommand, written, size int64, cause string) {
+	t.Helper()
+	want := "The portal from /remote/src.bin to out.pipe is broken after " + sizeText(written) + " of " +
+		sizeText(size) + " were written into the pipe. " + cause + " The pipe is deleted, but a command reading it " +
+		"still waits, having seen no end of its input: stop it in its shell, then call download_file again with " +
+		"cancel to close the portal."
+	if text, isError := callTold(t, tr, context.Background(), downloadTool, args); !isError || text != want {
+		t.Fatalf("expected the portal told broken, got %v: %q, expected %q", isError, text, want)
+	}
+	if _, err := os.Lstat(filepath.Join(tr.dir, "out.pipe")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected the name of the pipe gone once broken, got %v", err)
+	}
+	if state := c.state(); state != "waiting" {
+		t.Errorf("expected the command reading to wait, having seen no end, got %s", state)
+	}
+}
+
+// expectClosedAfterBroken cancels the broken portal of tr, told closed with the cut before it, the
+// command seeing the end of its input after written bytes, what the pipe held then.
+func expectClosedAfterBroken(t *testing.T, tr *transfers, args map[string]any, c *pipeCommand, written, size int64,
+	cause, after string) {
+	t.Helper()
+	cancelArgs := map[string]any{"cancel": true}
+	for k, v := range args {
+		cancelArgs[k] = v
+	}
+	want := "The portal from /remote/src.bin to out.pipe was broken after " + sizeText(written) + " of " +
+		sizeText(size) + " were written into the pipe. " + cause + " Closed it, as asked: the pipe is deleted. A " +
+		"command still reading it saw the end of its input after " + after
+	if text, isError := callTold(t, tr, context.Background(), downloadTool, cancelArgs); isError ||
+		!strings.HasPrefix(text, want) {
+		t.Errorf("expected the cut and the close told, got %v: %q, expected %q", isError, text, want)
+	}
+	waitUntil(t, "the end of the input of the command", func() bool { return c.state() == "end" })
+	expectNothingLeft(t, tr.dir)
+}
+
+// TestLocalPipeCut guards the link cut once the command got K bytes (P5, P8, P9): the call tells the
+// portal broken, with the cause and K, the name gone at once, the command seeing no end; the same
+// paths again tell it broken again; another source to that local path is refused, the portal still
+// known by its paths; a cancel then closes it, telling the cut and the close, the command seeing the
+// end of its input after K bytes.
+func TestLocalPipeCut(t *testing.T) {
+	const size, k = 256 << 10, 100 << 10
+	cut := make(chan struct{})
+	content := bytes.Repeat([]byte("x"), size)
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		fileHeaders(w, size)
+		_, _ = w.Write(content[:k])
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-cut:
+		case <-r.Context().Done():
+			return
+		}
+		panic(http.ErrAbortHandler)
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+	if data := c.readN(t, k); !bytes.Equal(data, content[:k]) {
+		t.Fatal("expected the beginning of the file")
+	}
+	if state := c.state(); state != "waiting" {
+		t.Fatalf("expected the command waiting for more, got %s", state)
+	}
+	close(cut)
+	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
+	cause := "The copy was cut: unexpected EOF."
+	expectBroken(t, tr, args, c, k, size, cause)
+	expectBroken(t, tr, args, c, k, size, cause)
+	other := map[string]any{"remote_path": "/remote/other.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, isError := callTold(t, tr, context.Background(), downloadTool, other); !isError || text != "A transfer to "+
+		"out.pipe from /remote/src.bin is under way: wait for it with its paths, or stop it with cancel." {
+		t.Errorf("expected another source refused, the portal under way, got %v: %q", isError, text)
+	}
+	expectClosedAfterBroken(t, tr, args, c, k, size, cause, "100 KiB of 256 KiB, which is not the whole stream")
+}
+
+// TestLocalPipeTrailer guards ratd telling in its trailer that the file changed while it read it,
+// all of its bytes written into the pipe (P5): broken, with ratd's sentence, not done, the command
+// seeing no end; the cancel then ends its input after all of the file, which ratd never told
+// complete.
+func TestLocalPipeTrailer(t *testing.T) {
+	const size = 64 << 10
+	finish := make(chan struct{})
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		fileHeaders(w, size)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), size))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set(connect.HeaderError, connect.EncodeError("/remote/src.bin changed while it was read."))
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+	c.readN(t, size)
+	close(finish)
+	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
+	cause := "/remote/src.bin changed while it was read."
+	expectBroken(t, tr, args, c, size, size, cause)
+	expectClosedAfterBroken(t, tr, args, c, size, size, cause, "all 64 KiB of the file, before ratd told it "+
+		"complete: check what it made of it.")
+}
+
+// TestLocalPipeShort guards a body ending cleanly with fewer bytes than the size ratd told: broken,
+// not done (P3: done only once all of it was delivered), the command seeing no end.
+func TestLocalPipeShort(t *testing.T) {
+	const size, sent = 1000, 500
+	finish := make(chan struct{})
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		fileHeaders(w, size)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), sent))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+		}
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+	c.readN(t, sent)
+	close(finish)
+	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
+	cause := "The copy was cut: 500 bytes received of 1000."
+	expectBroken(t, tr, args, c, sent, size, cause)
+	expectClosedAfterBroken(t, tr, args, c, sent, size, cause, "500 B of 1000 B, which is not the whole stream")
+}
+
+// TestLocalPipeWholeBeforeCommand guards Q22, a stream received whole: the file sent and the
+// connection ended before any command opened the pipe, the portal is still told ready, nothing read
+// of the body; a command arriving gets all of it, then the end of its input, and the portal is done.
+func TestLocalPipeWholeBeforeCommand(t *testing.T) {
+	shortWait(t, 300*time.Millisecond)
+	content := bytes.Repeat([]byte("0123456789"), 1000)
+	served := make(chan struct{})
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		defer close(served)
+		w.Header().Set("Connection", "close")
+		fileHeaders(w, len(content))
+		_, _ = w.Write(content)
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	<-served
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal from "+
+		"/remote/src.bin to out.pipe is open, and nothing came through yet.") {
+		t.Errorf("expected the portal still open, nothing read, got %q", text)
+	}
+	read, _ := readPipe(t, filepath.Join(tr.dir, "out.pipe"), 0, nil)
+	if data := received(t, read); !bytes.Equal(data, content) {
+		t.Errorf("expected the file whole, got %d bytes", len(data))
+	}
+	shortWait(t, 20*time.Second)
+	if text, isError := callTold(t, tr, context.Background(), downloadTool, args); isError ||
+		!strings.HasPrefix(text, "Delivered /remote/src.bin into out.pipe (9.8 KiB): all of it was written") {
+		t.Errorf("expected the portal done, got %v: %q", isError, text)
+	}
+	expectNothingLeft(t, tr.dir)
+}
+
+// TestLocalPipeCutBeforeCommand guards Q22, a stream cut before any command opened the pipe: the
+// portal is still told ready, the cut unseen; a command arriving gets the beginning that came, then
+// no end of its input, the portal broken.
+func TestLocalPipeCutBeforeCommand(t *testing.T) {
+	shortWait(t, 300*time.Millisecond)
+	const size, sent = 20 << 10, 10 << 10
+	content := bytes.Repeat([]byte("y"), sent)
+	served := make(chan struct{})
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		defer close(served)
+		fileHeaders(w, size)
+		_, _ = w.Write(content)
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	<-served
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal from "+
+		"/remote/src.bin to out.pipe is open, and nothing came through yet.") {
+		t.Errorf("expected the portal still open, the cut unseen, got %q", text)
+	}
+	c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+	if data := c.readN(t, sent); !bytes.Equal(data, content) {
+		t.Fatal("expected the beginning that came")
+	}
+	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
+	cause := "The copy was cut: unexpected EOF."
+	expectBroken(t, tr, args, c, sent, size, cause)
+	expectClosedAfterBroken(t, tr, args, c, sent, size, cause, "10 KiB of 20 KiB, which is not the whole stream")
+}
+
+// TestLocalPipeCancelOpening guards a cancel asked while ratd does not answer the opening: the
+// request is cut at once, nothing being held on ratd's side for a file, the answer telling the
+// portal closed before ratd answered, the pipe deleted.
+func TestLocalPipeCancelOpening(t *testing.T) {
+	asked, cut := make(chan struct{}), make(chan struct{})
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		close(asked)
+		<-r.Context().Done()
+		close(cut)
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	dropped(t, tr, downloadTool, args)
+	returnsSoon(t, "the request of the opening", asked)
+	expectFIFO(t, filepath.Join(tr.dir, "out.pipe"))
+	args["cancel"] = true
+	answered := make(chan struct{})
+	var text string
+	var isError bool
+	go func() {
+		text, isError = callTold(t, tr, context.Background(), downloadTool, args)
+		close(answered)
+	}()
+	returnsSoon(t, "the cancel", answered)
+	if isError || text != "Closed the portal from /remote/src.bin to out.pipe before ratd answered its opening: the "+
+		"pipe is deleted. No command had opened it." {
+		t.Errorf("expected the opening closed, got %v: %q", isError, text)
+	}
+	returnsSoon(t, "the cut of the request", cut)
+	expectNothingLeft(t, tr.dir)
+}
