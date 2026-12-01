@@ -615,11 +615,11 @@ message tells an outcome the agent may act upon, such as nothing to close.
 `write_file` and `read_file` move content through the context of a model: what it writes, what
 it must read. A file an agent only moves (a binary, an archive, a build output) has no place
 there: binary content does not fit a JSON string, and a large file fills the context for nothing.
-MCP gives a server no way to reach the files of its client, so a copy by path takes a program on
-each machine: ratd here, and rat on the machine of the harness, for its tools `upload_file` and
-`download_file`. Their bytes travel over two endpoints of ratd next to `/mcp`, behind the same
-client checks, never through MCP: `/mcp` stays MCP only. The contract is declared in package
-`connect`, with both sides of it:
+MCP gives a server no way to reach the files of its client (an extension is drafted: see MCP's
+file uploads below), so a copy by path takes a program on each machine: ratd here, and rat on the
+machine of the harness, for its tools `upload_file` and `download_file`. Their bytes travel over
+two endpoints of ratd next to `/mcp`, behind the same client checks, never through MCP: `/mcp`
+stays MCP only. The contract is declared in package `connect`, with both sides of it:
 
 - **`POST /upload`**: the body is the file, written at the path `Rat-Path` names. `Rat-Mode`
   holds its permission bits, `Rat-Overwrite` whether an existing file may be replaced (false when
@@ -653,6 +653,38 @@ POST rather than PUT: the target of a request is its URL, and `/upload` writes w
 where a header says, which is what POST means; PUT would claim to replace `/upload` itself. The
 headers of rat are prefixed `Rat-`: `Rat-Overwrite` rather than WebDAV's `Overwrite`, whose
 absence means overwrite, the opposite of ours.
+
+**MCP's file uploads.** MCP drafts an answer of its own: the extension
+`io.modelcontextprotocol/files`, for the revisions of the protocol from 2026-07-28 on, read here
+on 2026-12-01. It is experimental: not part of the specification, not proposed as a SEP yet, and
+announced to change. Its principle is the one of the transfers: a file transferred out of band
+enters neither the context of a model nor a JSON-RPC message (a small one may travel inline, in
+the tool call). The client calls the tool with the metadata of the file; the server answers
+`upload_required`, with HTTP targets (PUT, or POST) and an opaque `requestState`; the client sends
+the bytes to a target, then calls again, echoing `requestState`. Downloads are drafted as well,
+in a shape its working group has not reviewed.
+
+The transfers stay as they are, for what the draft is today:
+
+- **Nothing to build on.** A reference implementation is announced, with a TypeScript SDK, and no
+  client is named.
+- **Nothing more for a transfer.** Chunked and resumable uploads are future work, a digest is
+  optional, and after an unknown outcome a client must not call again by itself: where the
+  transfers stand already, which resume nothing, retry nothing, and carry no digest (see How a
+  transfer keeps them).
+- **The host chooses the file.** It binds a file to an argument on the selection of the user, or
+  under its approval policy for what a model supplies, and a file has no path there. An agent of
+  rat names a path, under the transfers directory, and nobody is asked.
+- **No way in for a client certificate**, the only one ratd has. The headers of a target may carry
+  neither `Authorization` nor `Cookie`; a target without credentials must be presented no client
+  certificate, and one with credentials gets the `Authorization` of the MCP requests and no other.
+- **No stream.** A file declares its size, and no more bytes are sent: nothing for a portal.
+
+What would change it: the extension stable, shipped by clients, and letting a client certificate
+through. ratd could then serve it on its two endpoints, and `upload_file` and `download_file`
+would be of no use to a client reaching ratd directly, rat adding only what needs the machine of
+the harness. A client behind rat speaks stdio, where the draft accepts no other target than a full
+URL without credentials, which ratd does not serve: rat would still have a part there.
 
 ### Portals
 
