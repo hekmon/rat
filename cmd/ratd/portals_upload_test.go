@@ -175,7 +175,7 @@ func (pt *portalTest) waitOpened(t *testing.T, path string) {
 	t.Helper()
 	eventually(t, "ratd opening its end of the pipe", func() bool {
 		p := pt.portalAt(path)
-		return p != nil && p.opened.Load()
+		return p != nil && p.pipe.Opened()
 	})
 }
 
@@ -202,7 +202,7 @@ func (pt *portalTest) portalAt(path string) *portal {
 	return pt.r.d.portals.open[path]
 }
 
-// pumpAt tells whether the pump of an upload is in at, a call its stack shows: .(*portal).writePipe(,
+// pumpAt tells whether the pump of an upload is in at, a call its stack shows: .(*Pipe).writePipe(,
 // a write of the pipe, or its wait for room; net/http.(*body).Read, a read of the body.
 func pumpAt(at string) bool {
 	buf := make([]byte, 1<<20)
@@ -221,8 +221,8 @@ func (pt *portalTest) waitWriteBlocked(t *testing.T, path string) {
 	last := int64(-1)
 	eventually(t, "the pump waiting in a write of the pipe", func() bool {
 		p := pt.portalAt(path)
-		moved := p.moved.Load()
-		blocked := pumpAt(".(*portal).writePipe(") && moved == last
+		moved := p.pipe.Moved()
+		blocked := pumpAt(".(*Pipe).writePipe(") && moved == last
 		last = moved
 		return blocked
 	})
@@ -578,7 +578,7 @@ func TestPortalUploadClose(t *testing.T) {
 				len(r.got), commonPrefix(r.got, content))
 		}
 		// exactly, beyond the rounding of the sentence
-		if moved := p.moved.Load(); moved != int64(len(r.got)) {
+		if moved := p.pipe.Moved(); moved != int64(len(r.got)) {
 			t.Errorf("expected the bytes the command saw counted exactly, got %d of %d read", moved, len(r.got))
 		}
 		expectTrailer(t, resp, expected)

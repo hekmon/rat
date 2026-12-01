@@ -8,14 +8,13 @@ import (
 	"net/http"
 	"os"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/hekmon/rat/connect"
+	"github.com/hekmon/rat/internal/pipe"
 	"github.com/hekmon/rat/internal/version"
 	"github.com/hekmon/rat/mtls"
-	"golang.org/x/sys/unix"
 )
 
 // A portal is a transfer with a named pipe at its remote end, where a file transfer has a file
@@ -27,12 +26,12 @@ import (
 //
 // One request is the portal, served by downloadPipe for a download, where a command writes into
 // the pipe and what it writes is the body, and by uploadPipe for an upload, where the body is what
-// ratd writes into the pipe for a command to read. Either way the portal waits in the plain
-// blocking open of its end, which returns once a command opens the other one: until then nothing
-// flows, nothing is read, and no byte is written into a pipe nobody reads (rejected: taking its
-// end at once, then looking for a command, which loses the end of a stream). The pump then copies
-// what comes, until the end of the source, the portal closing by itself: the command writing
-// closed its end, or the body of the upload ended, all of it written into the pipe.
+// ratd writes into the pipe for a command to read. The pipe itself, made, pumped and left, is
+// package pipe's, which holds its mechanics and the pitfalls behind them. Either way the portal
+// waits in the plain blocking open of its end, which returns once a command opens the other one:
+// until then nothing flows, nothing is read, and no byte is written into a pipe nobody reads. The
+// pump then copies what comes, until the end of the source, the portal closing by itself: the
+// command writing closed its end, or the body of the upload ended, all of it written into the pipe.
 //
 // Three events end it otherwise, while it waits in the open or while it copies: the link lost (the
 // client gone, or a write or a read of the body failing), a close asked (DELETE, which a cancel
@@ -53,23 +52,10 @@ import (
 // small enough for the buffers of the connection, is read whole, the command served all of it and
 // then the end of its input, as a portal done, which the client, gone, is not told.
 //
-// Leaving the wait of a download takes the other end of the pipe, opened by ratd itself
-// (otherEnd): open for reading and writing without blocking, one descriptor holding both ends, it
-// releases an open waiting for the other side, whichever of the two ran first, with no race on
-// whether the open had begun, and a byte written on it releases a read waiting for data, a byte
-// never copied, the pump looking at closing, set before, after every read. An upload needs it only
-// for its open: past it, its pump writes into the pipe without blocking, waiting for room a
-// bounded time, and leaves by itself once closing is set (see writePipe), nothing read out of the
-// pipe, which keeps what the command is to read next. Closing the file of the pump would not do:
-// on macOS, where Go keeps a FIFO out of its poller (kqueue misses the close of its last writer),
-// a read or a write waiting holds the descriptor, and Close returns while it waits on (measured on
-// macOS with Go 1.27, as poll(2) missing the close of the writer is); Linux releases it, but one
-// mechanism serves both. The other end is opened by the name of the pipe, once checked to be the
-// pipe ratd made: a name deleted by someone else (rm in a terminal), or another file in its place,
-// can not be reached. The pump is then left to end by itself (abandon), closing its own end once
-// its command closes or reads, the request returning meanwhile: a stop is never delayed, at the
-// price of a goroutine and a descriptor left while that command holds the pipe, or forever for an
-// open that waits for a command at a pipe nobody can name any more.
+// Leaving the wait of a download, or of an upload in the open of its end, takes the other end of
+// the pipe (pipe.Pipe.OtherEnd), which releases it: closing the end of the pump would not do on
+// macOS (see package pipe). A pipe whose other end can not be reached is left to its command, its
+// pump abandoned (pipe.Pipe.Abandon), the request returning meanwhile: a stop is never delayed.
 
 // portals are the portals open, by path: a close finds one by its path and session, and a pipe
 // made where a portal still holds a path (its own pipe deleted by someone else, or a portal held)
@@ -162,36 +148,22 @@ func (ps *portals) release() {
 type portal struct {
 	way           direction
 	path, session string
-	// made is the pipe as ratd made it, told apart from what may take its path later
-	made fs.FileInfo
-	// unpin lets go of what keeps made the pipe of the portal alone, once it packed up (see pinPipe)
-	unpin func()
+	// pipe is the pipe of the portal at path, made by openPortal; its counters (Opened and Moved)
+	// tell what the command saw, or will see before the end of its input, for the answer to a close
+	pipe *pipe.Pipe
 	// closeAsked is closed once a close is asked (askClose)
 	closeAsked chan struct{}
 	askOnce    sync.Once
-	// packed is closed once the portal packed up, the facts below final
+	// packed is closed once the portal packed up, ending and the counters of pipe final
 	packed chan struct{}
-	// opened tells a command opened the pipe; moved counts the bytes copied, read from the pipe or
-	// written into it: what the command saw, or will see before the end of its input, for the
-	// answer to a close
-	opened atomic.Bool
-	moved  atomic.Int64
 	// ending is how the portal ended, once packed
 	ending portalEnding
-	// mu guards abandoned and the body, which the pump reads or writes under it
-	mu sync.Mutex
-	// closing tells the portal packs up: from then on the pump touches neither the body nor what
-	// it reads, nor writes into the pipe. Set under mu, for the pump to look at it with the body;
-	// looked at without it by a write of an upload waiting for room (see writePipe).
-	closing atomic.Bool
-	// abandoned tells the request no longer waits for the pump, which closes its own end
-	abandoned bool
 }
 
 // newPortal returns a portal of way at path for session, not registered yet.
 func newPortal(way direction, path, session string) *portal {
-	return &portal{way: way, path: path, session: session, closeAsked: make(chan struct{}),
-		packed: make(chan struct{}), unpin: func() {}, ending: endedOtherwise}
+	return &portal{way: way, path: path, session: session, pipe: pipe.New(path), closeAsked: make(chan struct{}),
+		packed: make(chan struct{}), ending: endedOtherwise}
 }
 
 // portalEnding is how a portal ended.
@@ -211,27 +183,13 @@ const (
 
 // finish ends p, packed up: what pinned its pipe is let go, and those waiting for it are told.
 func (p *portal) finish() {
-	p.unpin()
+	p.pipe.Unpin()
 	close(p.packed)
 }
 
 // askClose asks p to close; closeText tells, once it packed up, what its command saw.
 func (p *portal) askClose() {
 	p.askOnce.Do(func() { close(p.closeAsked) })
-}
-
-// pumpEnd is how the pump of a portal ended: the end it opened, nil if none, and why. linkErr is
-// the body failing, a write of a download or a read of an upload, the link lost; otherwise
-// pipeErr is the open of the pipe or an operation on it failing (a read, or a write, a broken pipe
-// telling the command reading left), nil at the end of the source; left tells it left because the
-// portal closes.
-type pumpEnd struct {
-	file    *os.File
-	pipeErr error
-	linkErr error
-	left    bool
-	// notMade tells the open found another file than the pipe ratd made at its path
-	notMade bool
 }
 
 // endsClosing is called with the path of a portal as its ends are about to be closed, once the
@@ -243,229 +201,33 @@ var endsClosing = func(string) {}
 // for tests, which hold it there, the portal then closing before the open begins.
 var pumpOpening = func(string) {}
 
-// openEnd opens the end of p for flag, blocking, as a command opening the pipe: it returns once a
-// command opens the other end. What it opened is then checked to be the pipe ratd made: a file or
-// a link someone else put at its path meanwhile is not the portal's, and is left untouched, opening
-// a file changing nothing of it. Another pipe put there is opened as any command would open it, the
-// one thing that reaches it: a command waiting at its other end is let in, and sees it closed at
-// once. It returns the end opened, or how the pump ends.
-func (p *portal) openEnd(flag int) (*os.File, *pumpEnd) {
+// pump runs the pump of the pipe of p, a download (see pipe.Pipe.Pump), calling pumpOpening first,
+// at the instant it is about to open its end.
+func (p *portal) pump(body io.Writer, flush func() error, ended chan<- pipe.End) {
 	pumpOpening(p.path)
-	file, err := os.OpenFile(p.path, flag, 0)
-	if err != nil {
-		return nil, &pumpEnd{pipeErr: err}
-	}
-	// what was opened may not be the pipe made (deleted, another file put there)
-	if info, err := file.Stat(); err != nil || !os.SameFile(info, p.made) {
-		return nil, &pumpEnd{file: file, pipeErr: err, notMade: err == nil}
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closing.Load() {
-		return nil, &pumpEnd{file: file, left: true}
-	}
-	p.opened.Store(true)
-	return file, nil
+	p.pipe.Pump(body, flush, ended)
 }
 
-// pump opens the end of p, a download, waiting for a command to open the other, then copies what
-// comes into body, flushed as it comes, a small write sent at once, and hands how it ended to the
-// request (hand). Every read is followed by a look at closing, under the lock the body is written
-// under: once the portal closes, nothing more is written, and the byte otherEnd wrote to release a
-// read is never copied.
-func (p *portal) pump(body io.Writer, flush func() error, ended chan<- pumpEnd) {
-	file, failed := p.openEnd(os.O_RDONLY)
-	if failed != nil {
-		p.hand(ended, *failed)
-		return
-	}
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := file.Read(buf)
-		p.mu.Lock()
-		if p.closing.Load() {
-			p.mu.Unlock()
-			p.hand(ended, pumpEnd{file: file, left: true})
-			return
-		}
-		if n > 0 {
-			_, writeErr := body.Write(buf[:n])
-			if writeErr == nil {
-				writeErr = flush()
-			}
-			if writeErr != nil {
-				p.mu.Unlock()
-				p.hand(ended, pumpEnd{file: file, linkErr: writeErr})
-				return
-			}
-			p.moved.Add(int64(n))
-		}
-		p.mu.Unlock()
-		switch {
-		case errors.Is(err, io.EOF):
-			p.hand(ended, pumpEnd{file: file})
-			return
-		case err != nil:
-			p.hand(ended, pumpEnd{file: file, pipeErr: err})
-			return
-		}
-	}
-}
-
-// pumpInto opens the end of p, an upload, waiting for a command to open the other, then copies
-// body into the pipe, and hands how it ended to the request (hand). The body is read under the
-// lock, with a look at closing before each read, and written into the pipe out of it, a write
-// waiting for room as long as the command reads slowly (see writePipe): once the portal closes,
-// the body is read no more, a close taking the lock once out of a read (see stopBodyRead), and
-// nothing more is written into the pipe. The body is read only once a command opened the pipe:
-// until then, it waits, sent by the client as far as the connection holds it.
-func (p *portal) pumpInto(body io.Reader, ended chan<- pumpEnd) {
-	file, failed := p.openEnd(os.O_WRONLY)
-	if failed != nil {
-		p.hand(ended, *failed)
-		return
-	}
-	raw, err := file.SyscallConn()
-	if err == nil {
-		controlErr := raw.Control(func(fd uintptr) { err = unix.SetNonblock(int(fd), true) })
-		if err == nil {
-			err = controlErr
-		}
-	}
-	if err != nil {
-		p.hand(ended, pumpEnd{file: file, pipeErr: &fs.PathError{Op: "write", Path: p.path, Err: err}})
-		return
-	}
-	buf := make([]byte, 32<<10)
-	for {
-		p.mu.Lock()
-		if p.closing.Load() {
-			p.mu.Unlock()
-			p.hand(ended, pumpEnd{file: file, left: true})
-			return
-		}
-		n, err := body.Read(buf)
-		p.mu.Unlock()
-		if n > 0 {
-			left, writeErr := p.writePipe(raw, buf[:n])
-			switch {
-			case writeErr != nil:
-				p.hand(ended, pumpEnd{file: file, pipeErr: writeErr})
-				return
-			case left:
-				p.hand(ended, pumpEnd{file: file, left: true})
-				return
-			}
-		}
-		switch {
-		case errors.Is(err, io.EOF):
-			p.hand(ended, pumpEnd{file: file})
-			return
-		case err != nil:
-			p.hand(ended, pumpEnd{file: file, linkErr: err})
-			return
-		}
-	}
-}
-
-// roomWait bounds a wait of an upload for room in its pipe: the pump looks at closing that often
-// at least while the command reading does not read.
-const roomWait = 20 * time.Millisecond
-
-// writePipe writes data into the pipe of p, an upload, through raw, its end, non-blocking, counting
-// the bytes written (moved), and returns once all of it was, or once the portal closes, left then
-// true, or with the error of a write. The pipe full, it waits for room, roomWait at most before
-// looking at closing again: a close never has to release a write, and never touches the pipe. So
-// what the pipe holds when the portal closes is the stream's own, the bytes after those the
-// command read, which it reads then, then the end of its input: a beginning of the stream (P3),
-// counted exactly. Rejected: a blocking write, released by a close reading the pipe through its
-// other end, which took the oldest bytes out of it, those the command was to read next, the write
-// then landing behind them, a hole in the stream; and closing the end under the write, which macOS
-// does not release (see the doc of the portals).
-//
-// The wait is poll(2), measured on 2026-11-25 with a FIFO, its end non-blocking: on Linux it tells
-// room once a write can take some (a page), and the command reading leaving (POLLERR), the next
-// write then failing with a broken pipe; on macOS it tells room once a single byte is free, where
-// a write takes PIPE_BUF bytes (512) or fails, and nothing of the command leaving, the next write
-// failing with a broken pipe all the same. On macOS, then, a wait may return at once with no room
-// for a write: a millisecond is waited before the next one, rather than turning on the spot.
-func (p *portal) writePipe(raw syscall.RawConn, data []byte) (left bool, err error) {
-	roomTold := false
-	for len(data) > 0 {
-		var n int
-		var writeErr error
-		if err := raw.Control(func(fd uintptr) { n, writeErr = unix.Write(int(fd), data) }); err != nil {
-			return false, &fs.PathError{Op: "write", Path: p.path, Err: err}
-		}
-		if n > 0 {
-			p.moved.Add(int64(n))
-			data = data[n:]
-			roomTold = false
-			continue
-		}
-		switch {
-		case writeErr == nil, errors.Is(writeErr, unix.EINTR):
-			continue
-		case !errors.Is(writeErr, unix.EAGAIN):
-			return false, &fs.PathError{Op: "write", Path: p.path, Err: writeErr}
-		case p.closing.Load():
-			return true, nil
-		case roomTold:
-			// macOS: room told for less than a write takes
-			time.Sleep(time.Millisecond)
-		}
-		var ready int
-		_ = raw.Control(func(fd uintptr) {
-			ready, _ = unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}, int(roomWait/time.Millisecond))
-		})
-		roomTold = ready > 0
-	}
-	return false, nil
-}
-
-// hand hands end to the request of p, the pump returning, unless the request abandoned it: the
-// pump then closes its own end, nobody else holding it.
-func (p *portal) hand(ended chan<- pumpEnd, end pumpEnd) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.abandoned {
-		if end.file != nil {
-			_ = end.file.Close()
-		}
-		return
-	}
-	// buffered: the request reads it, or drains it as it abandons the pump
-	ended <- end
-}
-
-// abandon tells the pump of p the request waits for it no more, and returns how it ended if it had
-// already, false otherwise: the pump then closes its own end.
-func (p *portal) abandon(ended chan pumpEnd) (pumpEnd, bool) {
-	p.mu.Lock()
-	p.abandoned = true
-	p.mu.Unlock()
-	select {
-	case end := <-ended:
-		return end, true
-	default:
-		return pumpEnd{}, false
-	}
+// pumpInto runs the pump of the pipe of p, an upload (see pipe.Pipe.PumpInto), calling pumpOpening
+// first, at the instant it is about to open its end. The body is read only once a command opened
+// the pipe: until then, it waits, sent by the client as far as the connection holds it.
+func (p *portal) pumpInto(body io.Reader, ended chan<- pipe.End) {
+	pumpOpening(p.path)
+	p.pipe.PumpInto(body, ended)
 }
 
 // leave packs p, a download, up while its pump waits, in the open of its end, in a read, or in a
 // write of the body, and returns how the pump ended, once it did; or, abandoning a pump it can not
-// reach (see otherEnd), false. The name goes first, then the ends are closed, the end of the pump
-// by the caller. link tells the link is the cause: no trailer will be read, and a write of the
-// body may stay cut.
-func (d *daemon) leave(p *portal, controller *http.ResponseController, ended chan pumpEnd, link bool) (pumpEnd,
+// reach (see pipe.Pipe.OtherEnd), false. The name goes first, then the ends are closed, the end of
+// the pump by the caller. link tells the link is the cause: no trailer will be read, and a write of
+// the body may stay cut.
+func (d *daemon) leave(p *portal, controller *http.ResponseController, ended chan pipe.End, link bool) (pipe.End,
 	bool) {
 	// Out of a write of the body first, which a client not reading holds: the lock is the pump's
 	// while it writes. Once closing is set, the pump writes nothing more, and the deadline is lifted
 	// for the trailer to go, unless ratd stops (see cutOnStop, which may have set it before).
 	_ = controller.SetWriteDeadline(time.Now())
-	p.mu.Lock()
-	p.closing.Store(true)
-	p.mu.Unlock()
+	p.pipe.SetClosing()
 	if !link {
 		_ = controller.SetWriteDeadline(time.Time{})
 		select {
@@ -474,19 +236,17 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 		default:
 		}
 	}
-	other, reached := p.otherEnd()
+	other := p.pipe.OtherEnd()
 	d.removePipe(p)
-	if !reached {
+	if other == nil {
 		d.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 			p.path)
-		return p.abandon(ended)
+		return p.pipe.Abandon(ended)
 	}
-	// A read waiting for data takes this byte, and leaves (see pump); an open, or a pipe full (the
-	// pump not waiting in a read then), leaves it in the pipe, deleted with it.
-	_, _ = unix.Write(other, []byte{0})
+	other.Release()
 	end := <-ended
 	endsClosing(p.path)
-	_ = unix.Close(other)
+	other.Close()
 	return end, true
 }
 
@@ -499,50 +259,23 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 // lock is taken, the pump then possibly in a read: a read cut makes the body fail for good, the
 // connection then closed at once once the handler returns, which may lose the trailer.
 func (d *daemon) stopBodyRead(p *portal, controller *http.ResponseController) {
-	if !p.mu.TryLock() {
+	if p.pipe.TrySetClosing() {
+		return
+	}
+	_ = controller.SetReadDeadline(time.Now())
+	p.pipe.SetClosing()
+	_ = controller.SetReadDeadline(time.Time{})
+	select {
+	case <-d.stopping:
 		_ = controller.SetReadDeadline(time.Now())
-		p.mu.Lock()
-		_ = controller.SetReadDeadline(time.Time{})
-		select {
-		case <-d.stopping:
-			_ = controller.SetReadDeadline(time.Now())
-		default:
-		}
+	default:
 	}
-	p.closing.Store(true)
-	p.mu.Unlock()
-}
-
-// otherEnd opens the other end of the pipe of p, for reading and writing without blocking, and
-// tells whether it reached it: only the pipe ratd made, looked at by its path before it is opened,
-// another pipe put there not being opened even for an instant (it would let a command waiting at
-// it in, then end its input), and checked once opened, the path possibly taken in between.
-func (p *portal) otherEnd() (int, bool) {
-	if info, err := os.Lstat(p.path); err != nil || !os.SameFile(info, p.made) {
-		return -1, false
-	}
-	fd, err := unix.Open(p.path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, false
-	}
-	var opened unix.Stat_t
-	made, ok := p.made.Sys().(*syscall.Stat_t)
-	if unix.Fstat(fd, &opened) != nil || !ok || uint64(opened.Dev) != uint64(made.Dev) ||
-		uint64(opened.Ino) != uint64(made.Ino) {
-		_ = unix.Close(fd)
-		return -1, false
-	}
-	return fd, true
 }
 
 // removePipe deletes the pipe of p, if its path still names it: another file put there is not
 // ratd's to delete.
 func (d *daemon) removePipe(p *portal) {
-	info, err := os.Lstat(p.path)
-	if err != nil || !os.SameFile(info, p.made) {
-		return
-	}
-	if err := os.Remove(p.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := p.pipe.Remove(); err != nil {
 		d.logger.Warn("failed to delete the pipe of a portal", "path", p.path, "error", err)
 	}
 }
@@ -553,10 +286,6 @@ func (d *daemon) removePipe(p *portal) {
 func stoppingText(path string) string {
 	return fmt.Sprintf("ratd is stopping: the portal at %s ends with it, its pipe deleted.", path)
 }
-
-// errPipeTaken is the error of pinPipe finding, at the path of a pipe just made, another file than
-// that pipe.
-var errPipeTaken = errors.New("not the pipe made")
 
 // errPortalClosed is the error of a portal closed as asked.
 var errPortalClosed = errors.New("portal closed as asked")
@@ -594,9 +323,8 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 		r = refuse(w, status, r)
 		return nil, nil, &r
 	}
-	// mkfifo creates the pipe or fails where anything is, atomically: no look before it.
-	if err := unix.Mkfifo(path, 0o600); err != nil {
-		err = &fs.PathError{Op: "mkfifo", Path: path, Err: err}
+	// The pipe is made where nothing is, or nothing is made: no look before it.
+	if err := p.pipe.Make(); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return failed(http.StatusConflict, result{err: err, attrs: attrs, text: fmt.Sprintf("%s exists: a portal "+
 				"makes its pipe itself, at a path where nothing is. If it is the pipe of a portal still open, close it "+
@@ -604,14 +332,9 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 		}
 		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
 	}
-	made, err := os.Lstat(path)
-	if err != nil {
-		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
-	}
-	p.made = made
-	unpin, err := pinPipe(path, made)
+	err := p.pipe.Pin()
 	switch {
-	case errors.Is(err, errPipeTaken):
+	case errors.Is(err, pipe.ErrTaken):
 		// not removed: what is there now is not the pipe made
 		return failed(http.StatusConflict, result{err: err, attrs: attrs, text: fmt.Sprintf("%s was taken by "+
 			"something else as the portal made its pipe there: nothing was opened.", path)})
@@ -621,7 +344,6 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 		d.removePipe(p)
 		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
 	}
-	p.unpin = unpin
 	return p, attrs, nil
 }
 
@@ -658,9 +380,9 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 		d.removePipe(p)
 		return result{outcome: failed, err: d.cutError(err), attrs: append(attrs, "bytes", 0, "opened", false)}
 	}
-	ended := make(chan pumpEnd, 1)
+	ended := make(chan pipe.End, 1)
 	go p.pump(w, controller.Flush, ended)
-	var end pumpEnd
+	var end pipe.End
 	var cause error
 	reached := true
 	select {
@@ -677,11 +399,11 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 	} else {
 		d.removePipe(p)
 	}
-	if reached && end.file != nil {
+	if reached && end.File != nil {
 		endsClosing(p.path)
-		_ = end.file.Close()
+		_ = end.File.Close()
 	}
-	attrs = append(attrs, "bytes", p.moved.Load(), "opened", p.opened.Load())
+	attrs = append(attrs, "bytes", p.pipe.Moved(), "opened", p.pipe.Opened())
 	var failure result
 	switch {
 	case cause == errPortalClosed:
@@ -692,14 +414,14 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 		failure = result{err: cause, text: stoppingText(path)}
 	case cause != nil:
 		return result{outcome: failed, err: d.cutError(cause), attrs: attrs}
-	case end.linkErr != nil:
+	case end.LinkErr != nil:
 		// the client left, or ratd stops (see cutOnStop): nobody reads a trailer
-		return result{outcome: failed, err: d.cutError(end.linkErr), attrs: attrs}
-	case end.notMade:
+		return result{outcome: failed, err: d.cutError(end.LinkErr), attrs: attrs}
+	case end.NotMade:
 		failure = result{err: errors.New("pipe replaced"), text: fmt.Sprintf("%s is no longer the pipe of the portal: "+
 			"something took its place before a command opened it. Nothing was copied.", path)}
-	case end.pipeErr != nil:
-		failure = d.fileFailure(end.pipeErr, "Reading the pipe "+path, read, false)
+	case end.PipeErr != nil:
+		failure = d.fileFailure(end.PipeErr, "Reading the pipe "+path, read, false)
 	default:
 		p.ending = endedWhole
 		return result{attrs: attrs}
@@ -762,9 +484,9 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		d.removePipe(p)
 		return result{outcome: failed, err: d.cutError(err), attrs: append(attrs, "bytes", 0, "opened", false)}
 	}
-	ended := make(chan pumpEnd, 1)
+	ended := make(chan pipe.End, 1)
 	go p.pumpInto(req.Body, ended)
-	var end pumpEnd
+	var end pipe.End
 	var cause error
 	// The context of the request is not looked at: the body unread, net/http does not read the
 	// connection, and sees the client gone only as the pump reads the body, which tells it.
@@ -779,50 +501,51 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	if cause != nil {
 		// closing set, opened is final: the pump sets it only while closing is not
 		d.stopBodyRead(p, controller)
-		opened := p.opened.Load()
-		other := -1
+		opened := p.pipe.Opened()
+		var other *pipe.Other
 		if !opened {
 			// the pump may wait in the open of its end, which only the other end releases
-			other, reached = p.otherEnd()
+			other = p.pipe.OtherEnd()
+			reached = other != nil
 		}
 		d.removePipe(p)
 		if reached {
-			// past the open, the pump leaves within roomWait (see writePipe)
+			// past the open, the pump leaves within pipe.RoomWait (see pipe.Pipe.PumpInto)
 			end = <-ended
 		} else {
 			d.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 				p.path)
-			end, reached = p.abandon(ended)
+			end, reached = p.pipe.Abandon(ended)
 		}
-		if other >= 0 {
+		if other != nil {
 			endsClosing(p.path)
-			_ = unix.Close(other)
+			other.Close()
 		}
 		if cause == errStopping && opened {
 			// Q5: the command reading stops with its terminal, after the door; its input is not
 			// ended before, the end of the pump kept open
 			held = true
-			d.hold(p, end.file)
+			d.hold(p, end.File)
 			w.Header().Set(connect.HeaderError, connect.EncodeError(stoppingText(path)))
-			return result{outcome: failed, err: cause, attrs: append(attrs, "bytes", p.moved.Load(), "opened", true,
+			return result{outcome: failed, err: cause, attrs: append(attrs, "bytes", p.pipe.Moved(), "opened", true,
 				"held", true)}
 		}
-	} else if end.linkErr != nil {
+	} else if end.LinkErr != nil {
 		// The body cut: the client gone, or failing its body on purpose. It is read only once a
 		// command opened the pipe, whose input the end of the pump keeps open (P5).
 		d.removePipe(p)
 		held = true
-		d.hold(p, end.file)
-		return result{outcome: failed, err: d.cutError(end.linkErr), attrs: append(attrs, "bytes", p.moved.Load(),
-			"opened", p.opened.Load(), "held", true)}
+		d.hold(p, end.File)
+		return result{outcome: failed, err: d.cutError(end.LinkErr), attrs: append(attrs, "bytes", p.pipe.Moved(),
+			"opened", p.pipe.Opened(), "held", true)}
 	} else {
 		d.removePipe(p)
 	}
-	if reached && end.file != nil {
+	if reached && end.File != nil {
 		endsClosing(p.path)
-		_ = end.file.Close()
+		_ = end.File.Close()
 	}
-	attrs = append(attrs, "bytes", p.moved.Load(), "opened", p.opened.Load())
+	attrs = append(attrs, "bytes", p.pipe.Moved(), "opened", p.pipe.Opened())
 	var failure result
 	switch {
 	case cause == errPortalClosed:
@@ -833,16 +556,16 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		// same, an answer ending cleanly without one being a portal done, which a client reading it
 		// before the cut would take a stop for.
 		failure = result{err: cause, text: stoppingText(path)}
-	case end.notMade:
+	case end.NotMade:
 		failure = result{err: errors.New("pipe replaced"), text: fmt.Sprintf("%s is no longer the pipe of the portal: "+
 			"something took its place before a command opened it. Nothing was written.", path)}
-	case errors.Is(end.pipeErr, syscall.EPIPE):
+	case errors.Is(end.PipeErr, syscall.EPIPE):
 		p.ending = endedStopped
-		failure = result{err: end.pipeErr, text: fmt.Sprintf("The command reading %s left before the end of the "+
+		failure = result{err: end.PipeErr, text: fmt.Sprintf("The command reading %s left before the end of the "+
 			"stream, after %s were written into the pipe: read why in its terminal. The pipe is deleted.", path,
-			sizeText(int(p.moved.Load())))}
-	case end.pipeErr != nil:
-		failure = d.fileFailure(end.pipeErr, "Writing the pipe "+path, written, false)
+			sizeText(int(p.pipe.Moved())))}
+	case end.PipeErr != nil:
+		failure = d.fileFailure(end.PipeErr, "Writing the pipe "+path, written, false)
 	default:
 		p.ending = endedWhole
 		return result{attrs: attrs}
@@ -870,7 +593,7 @@ func (d *daemon) hold(p *portal, file *os.File) {
 		d.portals.remove(p)
 		p.finish()
 		d.logger.Info("held portal packed up", "path", p.path, "session", p.session, "closed", p.ending == endedClosed,
-			"bytes", p.moved.Load())
+			"bytes", p.pipe.Moved())
 	})
 }
 
@@ -916,8 +639,8 @@ func (d *daemon) closePortal(way direction) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, closeText(p))
-		d.logger.Info("portal close", append(attrs, "outcome", "ok", "closed", true, "bytes", p.moved.Load(),
-			"opened", p.opened.Load())...)
+		d.logger.Info("portal close", append(attrs, "outcome", "ok", "closed", true, "bytes", p.pipe.Moved(),
+			"opened", p.pipe.Opened())...)
 	})
 }
 
@@ -926,7 +649,7 @@ func (d *daemon) closePortal(way direction) http.Handler {
 // saw, a stream that was not whole; or nothing, none having opened it; or that the portal had
 // ended before the close took it, the end of its source or cut, or the command reading left.
 func closeText(p *portal) string {
-	moved := sizeText(int(p.moved.Load()))
+	moved := sizeText(int(p.pipe.Moved()))
 	if p.way == upload {
 		switch {
 		case p.ending == endedWhole:
@@ -938,12 +661,12 @@ func closeText(p *portal) string {
 		case p.ending != endedClosed:
 			return fmt.Sprintf("The portal at %s had ended before the close, cut after %s: the pipe is deleted.", p.path,
 				moved)
-		case !p.opened.Load():
+		case !p.pipe.Opened():
 			return fmt.Sprintf("Closed the portal at %s: the pipe is deleted. No command had opened it.", p.path)
 		default:
 			return fmt.Sprintf("Closed the portal at %s: the pipe is deleted. A command still reading it saw the end of "+
 				"its input after %s, which is not the whole stream: stop it if it still runs, and do not trust what it "+
-				"made of them.", p.path, sizeText(int(p.moved.Load())))
+				"made of them.", p.path, sizeText(int(p.pipe.Moved())))
 		}
 	}
 	switch {
@@ -953,7 +676,7 @@ func closeText(p *portal) string {
 	case p.ending != endedClosed:
 		return fmt.Sprintf("The portal at %s had ended before the close, cut after %s: the pipe is deleted.", p.path,
 			moved)
-	case !p.opened.Load():
+	case !p.pipe.Opened():
 		return fmt.Sprintf("Closed the portal at %s: the pipe is deleted. No command had opened it.", p.path)
 	default:
 		return fmt.Sprintf("Closed the portal at %s after %s: the pipe is deleted, and the command writing into it "+

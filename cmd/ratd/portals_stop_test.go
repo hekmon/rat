@@ -100,11 +100,11 @@ func TestPortalUploadStopTold(t *testing.T) {
 				return d.portals.open[path]
 			}
 			eventually(t, "the pump waiting in the open of its end", func() bool {
-				return pumpAt(".(*portal).openEnd(")
+				return pumpAt(".(*Pipe).openEnd(")
 			})
 			if phase == "copying" {
 				r := openReader(t, path)
-				eventually(t, "ratd opening its end of the pipe", func() bool { return portalAt().opened.Load() })
+				eventually(t, "ratd opening its end of the pipe", func() bool { return portalAt().pipe.Opened() })
 				if _, err := send.Write([]byte("begin")); err != nil {
 					t.Fatal(err)
 				}
