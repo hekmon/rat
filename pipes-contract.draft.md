@@ -45,11 +45,12 @@ limit, a line below and no code, or nothing. A fix adds no promise.
   other, those of the pipe, 0600, minus the umask.
 - **P8. A close packs up.** `cancel` closes the portal of its paths: each side closes its end and
   deletes its pipe. The paths alone name it: it works after a cut, from a rat started again, from
-  another rat of the session (a cut rat has not told yet: Q20). A portal broken is known by its paths until closed, and opening
-  another there is refused meanwhile.
-- **P9. The names go first.** At a close, and at a cut as it sees it (Q15), each side deletes its
-  pipe at once, whatever becomes of a command still at it: a command arriving later is told there is no such
-  file, rather than left waiting at a pipe nobody serves.
+  another rat of the session (a cut rat has not told yet: Q20; a local pipe another rat holds:
+  Q21). A portal broken is known by its paths until closed, and opening another there is refused
+  meanwhile.
+- **P9. The names go first.** At a close, and at a cut as it sees it (Q15, Q22), each side deletes
+  its pipe at once, whatever becomes of a command still at it: a command arriving later is told
+  there is no such file, rather than left waiting at a pipe nobody serves.
 - **P10. Nothing left.** Once a portal closed, by itself or asked, and after a clean stop of rat
   or of ratd: no pipe, no temporary file, no end left open.
 - **P11. Each command is accounted for.** An answer about a portal that ended tells, for each
@@ -97,7 +98,9 @@ aside, which tells that ratd's side is not known.
   and a command that is not the agent's may open it. Not prevented.
 - **Q8. No size, no check.** A source pipe has no size: progress tells bytes, no total and no time
   left, and the change check of a source file (G1) has no meaning for it.
-- **Q9. Killed.** A rat or a ratd killed leaves its pipes behind (L3).
+- **Q9. Killed.** A rat or a ratd killed leaves its pipes behind (L3). One left at a path is
+  refused there as anything else is (P1), and removed by hand: neither deletes a pipe it did not
+  make.
 - **Q10. Windows** (rat only): no local pipe. `local_pipe` is refused there, `remote_pipe` works.
 - **Q11. File systems without pipes** (FAT, some network ones) refuse a portal, as the system
   tells it.
@@ -135,10 +138,30 @@ aside, which tells that ratd's side is not known.
 - **Q20. A cancel finding a cut not told yet.** rat tells an outcome before anything else: a
   `cancel` coming after a cut no call has told yet tells the cut, and that the portal is not
   closed on ratd's side; the same `cancel` again closes it (Q18).
+- **Q21. A close asked by another rat.** The rat holding a local pipe is told by ratd that the
+  portal ended, not who asked: it keeps a command reading waiting, as at a cut (P5), tells what
+  ratd said, and its own `cancel` closes its side.
+- **Q22. A download's cut is seen once a command reads.** rat reads a download into a local pipe
+  only when a command opened that pipe, and the system tells it nothing of a ratd gone meanwhile.
+  Until then the pipe stays and the portal is told ready; a command arriving is given what rat's
+  connection held: all of a stream received whole, with its end; otherwise its beginning, then
+  nothing, the portal broken. `cancel` closes it.
 
 **For the descriptions of the tools**, not promises: a command at a local pipe runs in the
 background of the agent's shell, which otherwise waits on it; to stop a stream midway, stop the
-command reading first, then cancel.
+command reading first, then cancel; an exchange in two directions takes two portals, one each
+way.
+
+## One direction
+
+A portal has a direction, told when it is asked, and a pipe carries one: a named pipe is a single
+queue, and a process holding it both ways reads back what it wrote itself (checked on macOS and
+Linux, 2026-12-01). An exchange in two directions is two portals, one each way, with nothing
+added. Rejected: a portal in two directions over a WebSocket, each side reading and writing its
+pipe as its command chooses. It takes two pipes a side, or a socket, which no `cat` opens;
+finding the direction from what the command does means taking both ends of a pipe at once, which
+How a portal waits rejects; and a WebSocket brings a dependency and a framing of its own without
+lifting Q15, a close travelling behind the data nobody read there too.
 
 ## How a portal waits
 
