@@ -360,6 +360,159 @@ func writingCommandText(j *job, p *pipe.Pipe, reached, closedByCommand bool, wha
 	return fmt.Sprintf("The command writing into it gets a broken pipe at its next write, after %s read from it.", read)
 }
 
+// runUploadPipeToPipe runs j, a pipe into a pipe: what a command writes into a pipe rat makes at
+// its local path is what a command reads from a pipe ratd makes at its remote path. For ratd it is
+// an upload into a pipe whose body is a stream (see connect.StartPipeUploadStream). The order is the
+// contract's:
+//
+//   - The pipe is made first (P1), where nothing may be, refused otherwise with nothing touched and
+//     ratd never asked; only then is ratd asked to make its own. Its refusal, ratd not reached, or the
+//     opening given up after a cancel (see giveUpOpening), removes the pipe made (P2): only a refusal
+//     is told to leave nothing, rat knowing nothing of ratd's side otherwise.
+//   - ratd answered ready: the job is ready (see await), and only then does the pump wait in the open
+//     of its end for a command (How a portal waits). It copies what the command writes into the body
+//     of the upload, through an io.Pipe, the bytes counted those handed to the upload.
+//   - Then one of two ends comes first. The pump ends by itself: its command closed its end, the
+//     stream whole (Q3), or a read of the pipe failed, or the path was not the pipe made, or the
+//     upload stopped taking its writes. Or the upload returns while the pump still waits, in its open
+//     or in a read of the pipe (the command reading left, ratd stopping, a cut, a close, rat
+//     stopping): the pump is left as ratd leaves its own (see leaveSourcePipe), or abandoned, its
+//     pipe out of reach (Q16).
+//   - Whatever the end, the name goes first (P9), then the end of the pump is closed, a command still
+//     writing getting a broken pipe (P6). The destination pipe is ratd's, so no end is held here, and
+//     the job always ends. The body ends whole only once the command closed its end, ratd then
+//     delivering the rest and ending the portal as done (P4); failed otherwise, which ratd takes as a
+//     cut (P5). The end of the portal is then awaited: with the stream whole, as long as no command
+//     reads the remote pipe, the portal waiting to be used or closed (a cancel or rat stopping ends
+//     it).
+//
+// ctx is the context of the job, and of the portal: a cancel asks ratd to close first, then cuts it
+// (see closeOnCancel), and rat stopping cuts it, whatever was sent.
+func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bool, bool) {
+	q := j.request
+	p := pipe.New(t.fullPath(q.local))
+	if refused := t.makePipe(p, q.local); refused != "" {
+		return refused, true, false
+	}
+	defer p.Unpin()
+	body, stream := io.Pipe()
+	up, err := connect.StartPipeUploadStream(ctx, t.client, t.server, body, q.remote)
+	if err != nil {
+		t.removePipe(p)
+		text, isError, canceled := t.failureText(j, err)
+		text += fmt.Sprintf(" The pipe made at %s is deleted", q.local)
+		var refused *connect.Refusal
+		if errors.As(err, &refused) || errors.Is(err, connect.ErrNoPortals) || errors.Is(err, connect.ErrNoTransfers) {
+			// ratd refused, or is older than the portals: it made nothing, and only then is nothing
+			// known to be left on its side
+			return text + ": nothing is left.", isError, canceled
+		}
+		return text + ".", isError, canceled
+	}
+	defer up.Close()
+	closed := t.closeOnCancel(j, j.cancel)
+	close(j.ready)
+	ended := make(chan pipe.End, 1)
+	go func() {
+		pumpOpening(p.Path())
+		p.Pump(countedWriter{w: stream, job: j}, noFlush, ended)
+	}()
+	waited := make(chan error, 1)
+	go func() {
+		_, err := up.Wait()
+		waited <- err
+	}()
+	var end pipe.End
+	reached, answered := true, false
+	select {
+	case end = <-ended:
+	case err = <-waited:
+		answered = true
+		// The portal ended: nothing the pump still copies goes anywhere. Its body closed, a write of
+		// the pump waiting for the upload to take it returns, for leaveSourcePipe to take the lock
+		// that write holds.
+		_ = body.CloseWithError(errPipeLeft)
+		end, reached = t.leaveSourcePipe(p, ended)
+	}
+	// P9: the name first, whatever the end (left by leaveSourcePipe already, or not the pipe made)
+	t.removePipe(p)
+	if reached && end.File != nil {
+		// P6: a command still writing gets a broken pipe
+		_ = end.File.Close()
+	}
+	// the command closed its end: the end of the stream (Q3), which makes the body whole
+	closedByCommand := reached && end.File != nil && end.PipeErr == nil && end.LinkErr == nil && !end.Left &&
+		!end.NotMade
+	if closedByCommand {
+		j.streamSent.Store(true)
+		_ = stream.Close()
+	} else {
+		// never nil, which would end the body whole: ratd takes it as a cut
+		cause := errPipeLeft
+		switch {
+		case end.NotMade:
+			cause = errNotThePipe
+		case end.PipeErr != nil:
+			cause = end.PipeErr
+		case end.LinkErr != nil:
+			cause = end.LinkErr
+		}
+		_ = stream.CloseWithError(cause)
+	}
+	if !answered {
+		// the stream whole, as long as no command reads the remote pipe: a cancel or rat stopping
+		// bounds it
+		err = <-waited
+	}
+	answer := closed()
+	return t.pipeToPipeText(j, p, end, reached, closedByCommand, err, answer)
+}
+
+// pipeToPipeText tells how j, a portal from the local pipe p into a remote pipe, ended, accounting
+// for both commands (P11): the one reading the remote pipe by ratd's sentence (its trailer, or its
+// answer to a close) or by the cut rat saw; the one writing into p from end, how its pump ended,
+// reached false if it was abandoned, and closedByCommand, the command having closed its end. err is
+// what the portal returned, answer how a cancel closed it. Two pipes being in play, the local one is
+// named before what its command saw.
+func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, closedByCommand bool, err error,
+	answer closeAnswer) (string, bool, bool) {
+	q := j.request
+	local := func(what string) string {
+		if end.NotMade {
+			// not rat's to delete, and no command opened the pipe made
+			return fmt.Sprintf(" %s is no longer the local pipe of the portal: something took its place before a "+
+				"command opened it, left as it is.", q.local)
+		}
+		return fmt.Sprintf(" The local pipe %s is deleted. %s", q.local, writingCommandText(j, p, reached,
+			closedByCommand, what))
+	}
+	switch {
+	case err == nil:
+		// Q3, Q4: delivered, not used; a command failing closes its end too
+		return fmt.Sprintf("Delivered what was written into %s into %s (%s): all of it was written into the pipe "+
+			"there, and the command reading it saw the end of its input; both pipes are deleted. The command writing "+
+			"closed its end, its exit status telling whether that was all; the exit status of the command reading "+
+			"tells what it made of it.", q.local, q.remote, sizeText(j.moved.Load())), false, false
+	case answer.asked:
+		// the close in its trailer, or the cut that followed it
+		text, isError, canceled := closedText(j, answer)
+		return text + local("close"), isError, canceled
+	case end.NotMade:
+		return fmt.Sprintf("%s is no longer the pipe of the portal: something took its place before a command opened "+
+			"it, left as it is. Nothing was sent. %s", q.local, portalCutText(j)), true, false
+	case end.PipeErr != nil:
+		return fmt.Sprintf("%s The portal from %s to %s is cut after %s sent. %s", t.localFailure(end.PipeErr,
+			"Reading the pipe", q.local), q.local, q.remote, sentText(j), portalCutText(j)) + local(""), true, false
+	case t.ctx.Err() != nil:
+		// rat stopping, told to nobody
+		return fmt.Sprintf("Cut the portal from %s to %s on this side as rat stopped, after %s sent. %s", q.local,
+			q.remote, sentText(j), portalCutText(j)) + local("cut"), false, true
+	}
+	// the command reading left, closed by another rat, ratd stopping, the link cut
+	text, isError, canceled := t.failureText(j, err)
+	return text + local("failure"), isError, canceled
+}
+
 // leaveSourcePipe leaves the pump of p, a source pipe, the upload it writes into having returned,
 // its body closed, which takes the pump out of a write into it: closing set, the other end opened,
 // which releases the pump waiting in its open, the name removed, then a byte written, which

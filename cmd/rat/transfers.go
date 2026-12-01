@@ -86,8 +86,8 @@ type uploadInput struct {
 	Overwrite  bool   `json:"overwrite,omitempty" jsonschema:"true replaces an existing file; false, the default, refuses it"`
 	InPlace    bool   `json:"in_place,omitempty" jsonschema:"false, the default, copies into a new file put in place of the old one once whole: never partly written, but the disk must hold both meanwhile. true, with overwrite, writes into the file itself: no room needed for a second copy, nor write permission on its directory (the file's own decides), the file keeping its hard links, owner and attributes; but a copy cut or canceled leaves it partly written, harmless for a file nothing uses until it is uploaded whole. A missing file is created as usual. Never into the very file you upload, when the terminals run on your machine: emptied as it is read, it would be lost"`
 	Cancel     bool   `json:"cancel,omitempty" jsonschema:"true stops the transfer of these paths under way, leaving the destination as it was (written in place, partly written), unless too late"`
-	RemotePipe bool   `json:"remote_pipe,omitempty" jsonschema:"true makes remote_path a named pipe, created on the machine of the terminals where nothing exists yet, and copies your file into it for a command of yours to read: see the description"`
-	LocalPipe  bool   `json:"local_pipe,omitempty" jsonschema:"true makes local_path a named pipe, created on your machine where nothing exists yet, and copies what a command of yours writes into it to the remote file: see the description"`
+	RemotePipe bool   `json:"remote_pipe,omitempty" jsonschema:"true makes remote_path a named pipe, created on the machine of the terminals where nothing exists yet, and copies your file into it for a command of yours to read (with local_pipe, what a command writes into your pipe): see the description"`
+	LocalPipe  bool   `json:"local_pipe,omitempty" jsonschema:"true makes local_path a named pipe, created on your machine where nothing exists yet, and copies what a command of yours writes into it to the remote file (with remote_pipe, into the remote pipe): see the description"`
 }
 
 // downloadInput is the input of download_file.
@@ -157,7 +157,7 @@ type transferRequest struct {
 	remotePipe bool
 	// localPipe makes the local end a pipe rat makes, a portal: the destination of a download of a
 	// remote file (see runDownloadIntoPipe), the source of an upload into a remote file (see
-	// runUploadFromPipe)
+	// runUploadFromPipe) or, with remotePipe, into a remote pipe (see runUploadPipeToPipe)
 	localPipe bool
 }
 
@@ -262,7 +262,8 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 		input                             reflect.Type
 	}{
 		{uploadTool, "Copy a file from your filesystem to the machine of the terminals, by path.", "your file",
-			" (written in place, partly written)", uploadPortalDescription + uploadLocalPipeDescription,
+			" (written in place, partly written)",
+			uploadPortalDescription + uploadLocalPipeDescription + uploadPipeToPipeDescription,
 			reflect.TypeFor[uploadInput]()},
 		{downloadTool, "Copy a file from the machine of the terminals to your filesystem, by path.", "the remote file",
 			"", downloadPortalDescription + downloadLocalPipeDescription, reflect.TypeFor[downloadInput]()},
@@ -412,8 +413,9 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 		// what they choose for a file replaced, a pipe made where nothing is has no use for
 		return q, "overwrite and in_place mean nothing with remote_pipe: rat makes the pipe at remote_path, where " +
 			"nothing may exist. Call upload_file again without them."
-	case q.localPipe && q.remotePipe:
-		return q, "local_pipe and remote_pipe can not be used together: one end of the copy must be a file."
+	case !q.upload() && q.localPipe && q.remotePipe:
+		return q, "download_file does not take local_pipe and remote_pipe together yet: one end of its copy must be " +
+			"a file."
 	case !q.upload() && q.localPipe && q.overwrite:
 		// P1: an option of a file, where it would apply to a pipe made where nothing is; those of an
 		// upload from a local pipe are the remote file's (P7)
@@ -837,6 +839,10 @@ type job struct {
 	closeAsked chan struct{}
 	// readyTold tells the ready of a portal was told (see await)
 	readyTold bool
+	// streamSent tells, for a portal from a local pipe into a remote one, that the command writing
+	// closed its end and the stream was handed whole to the upload, the portal then waiting for the
+	// command reading the remote pipe to take it (see runUploadPipeToPipe): progress tells it
+	streamSent atomic.Bool
 	// ready is closed once the portal of the job is ready: ratd made its pipe, the local file was
 	// checked (opened and stamped for an upload, its temporary file created for a download), nothing
 	// flowed into a pipe. Never closed for a file transfer.
@@ -1000,6 +1006,8 @@ func (t *transfers) run(ctx context.Context, j *job) {
 	switch {
 	case refused != "":
 		text, isError = refused, true
+	case j.request.upload() && j.request.localPipe && j.request.remotePipe:
+		text, isError, canceled = t.runUploadPipeToPipe(ctx, j)
 	case j.request.upload() && j.request.localPipe:
 		text, isError, canceled = t.runUploadFromPipe(ctx, j)
 	case j.request.upload():
@@ -1366,8 +1374,12 @@ func uploadedHow(up *connect.Uploaded) string {
 	return "created"
 }
 
-// sentText tells the bytes of the file of j, an upload, read and sent, of its size.
+// sentText tells the bytes of the file of j, an upload, read and sent, of its size; from a local
+// pipe, which has no size (Q8), the bytes alone.
 func sentText(j *job) string {
+	if j.request.localPipe {
+		return sizeText(j.moved.Load())
+	}
 	return sizeText(j.moved.Load()) + " of " + sizeText(j.size.Load())
 }
 
@@ -1667,6 +1679,9 @@ func portalProgressText(j *job, before int64) string {
 	moved := j.moved.Load()
 	follow := fmt.Sprintf("Call %s again with the same paths to keep following it, or with cancel to close it.",
 		j.request.tool)
+	if j.request.upload() && j.request.localPipe && j.request.remotePipe {
+		return pipeToPipeProgressText(j, before, follow)
+	}
 	if j.request.upload() && j.request.remotePipe {
 		return uploadPortalProgressText(j, before, follow)
 	}

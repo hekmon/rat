@@ -444,7 +444,8 @@ func shortWait(t *testing.T, wait time.Duration) {
 // required; both telling their portals (remote_pipe), upload_file how to stop one midway (the
 // command reading first, then cancel); both their local pipes too (local_pipe), the command at one
 // in the background of the shell, download_file how to stop one midway, upload_file the
-// permissions a new file gets from one; and a transfers directory that is not one fails the start.
+// permissions a new file gets from one, and both together, a pipe into a pipe; and a transfers
+// directory that is not one fails the start.
 func TestTransferTools(t *testing.T) {
 	bundle := newBundle(t)
 	addr := fakeRatd(t, bundle, newMCPServer().handler, nil)
@@ -519,9 +520,12 @@ func TestTransferTools(t *testing.T) {
 		"first, then cancel") || !strings.Contains(tool.Description, "With local_pipe, the source is a portal rather "+
 		"than a file") || !strings.Contains(tool.Description, "start the command writing into it in the background of "+
 		"your shell, which otherwise waits on it") || !strings.Contains(tool.Description, "a new one gets the "+
-		"permissions of the pipe, 0600 minus the umask")) {
+		"permissions of the pipe, 0600 minus the umask") || !strings.Contains(tool.Description, "With local_pipe and "+
+		"remote_pipe together, both ends are portals") || !strings.Contains(tool.Description, "cancel closes both, "+
+		"deleting both pipes: to stop midway, stop the command reading first, then cancel.")) {
 		t.Errorf("expected upload_file telling its portals, how to stop one midway, a command at a local pipe in the "+
-			"background, and the permissions a new file gets from a local pipe, got %q", tool.Description)
+			"background, the permissions a new file gets from a local pipe, and a pipe into a pipe, got %q",
+			tool.Description)
 	}
 	if !strings.Contains(p.logs.String(), "transfers="+dir) {
 		t.Errorf("expected the transfers directory logged:\n%s", p.logs)

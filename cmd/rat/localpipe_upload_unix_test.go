@@ -245,7 +245,7 @@ func TestRealRatdUploadFromPipeOverwrite(t *testing.T) {
 // P2): the remote file existing without overwrite, refused by ratd once the pipe was made, which is
 // then removed, the remote file untouched; something at the local path (a file, a pipe a rat killed
 // would leave, Q9), kept, ratd never asked; the directory of the pipe missing, none created; a path
-// naming a directory by its form; remote_pipe with it.
+// naming a directory by its form.
 func TestRealRatdUploadFromPipeRefused(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-uploadpipeno")
 	remote := filepath.Join(tt.remote, "dst.bin")
@@ -272,8 +272,6 @@ func TestRealRatdUploadFromPipeRefused(t *testing.T) {
 			"directory. Its directory must exist: none is made for a pipe."},
 		{"a directory by its form", "sub/", nil, `local_path "sub/" names a directory: give the name of the pipe to ` +
 			"make in it."},
-		{"remote_pipe", "in.pipe", map[string]any{"remote_pipe": true}, "local_pipe and remote_pipe can not be used " +
-			"together: one end of the copy must be a file."},
 	} {
 		args := map[string]any{"local_path": tc.local, "remote_path": other, "local_pipe": true}
 		for k, v := range tc.more {

@@ -166,8 +166,8 @@ func TestRealRatdLocalPipeRefused(t *testing.T) {
 			"directory. Its directory must exist: none is made for a pipe."},
 		{"overwrite", "out.pipe", map[string]any{"overwrite": true}, "overwrite means nothing with local_pipe: rat " +
 			"makes the pipe at local_path, where nothing may exist. Call download_file again without it."},
-		{"remote_pipe", "out.pipe", map[string]any{"remote_pipe": true}, "local_pipe and remote_pipe can not be used " +
-			"together: one end of the copy must be a file."},
+		{"remote_pipe", "out.pipe", map[string]any{"remote_pipe": true}, "download_file does not take local_pipe and " +
+			"remote_pipe together yet: one end of its copy must be a file."},
 		{"a directory by its form", "sub/", nil, `local_path "sub/" names a directory: give the name of the pipe to ` +
 			"make in it."},
 	} {

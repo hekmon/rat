@@ -3,8 +3,9 @@
 Draft of 2026-11-24, from the design settled that day, every line of it agreed, written before
 the code, which is checked against it. The portals with a remote pipe exist since 2026-11-25
 (`remote_pipe`); of those with a local pipe (`local_pipe`), a download of a remote file into a
-local pipe and an upload from a local pipe into a remote file exist since 2026-12-01, while a pipe
-into a pipe does not yet: what is said of it below is still ahead of the code. Its final place is
+local pipe, and an upload from a local pipe into a remote file or into a remote pipe, exist since
+2026-12-01, while a download from a remote pipe into a local pipe does not yet: what is said of it
+below is still ahead of the code. Its final place is
 `cmd/ratd/README.md`, next to "What a transfer promises", once they all exist.
 
 A portal is a transfer with a pipe at one end, or at both, where a file transfer has files. It is

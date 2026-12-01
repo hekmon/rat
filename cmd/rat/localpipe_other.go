@@ -20,3 +20,8 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool, bool) {
 	return noLocalPipes, true, false
 }
+
+// runUploadPipeToPipe is never run outside Unix, as runDownloadIntoPipe.
+func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bool, bool) {
+	return noLocalPipes, true, false
+}
