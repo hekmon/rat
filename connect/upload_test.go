@@ -17,16 +17,18 @@ import (
 
 // fakeRatd serves handler over TLS as a ratd would, until the test ends, and returns its address
 // and a client of it built as HTTPClient builds one: from the default transport, waiting for the
-// go-ahead of a server however long before sending a body, its connections watched.
+// go-ahead of a server however long before sending a body. Its connections are not watched, as
+// those of HTTPClient are: the tests check what an upload does by itself (closing its source as it
+// is cut), which the watch would do in its place, those of the watch asking for it (see
+// fakeRatdTransport).
 func fakeRatd(t *testing.T, handler http.HandlerFunc) (string, *http.Client) {
 	t.Helper()
 	server, transport := fakeRatdTransport(t, handler)
-	watchConnections(transport)
 	return server, &http.Client{Transport: transport}
 }
 
-// fakeRatdTransport is fakeRatd returning the transport of its client, before its connections are
-// watched: for a test of a client HTTPClient did not build.
+// fakeRatdTransport is fakeRatd returning the transport of its client, for a test to have its
+// connections watched (watchConnections).
 func fakeRatdTransport(t *testing.T, handler http.HandlerFunc) (string, *http.Transport) {
 	t.Helper()
 	srv := httptest.NewTLSServer(handler)
@@ -1030,5 +1032,30 @@ func waitFor(t *testing.T, what string, condition func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s: never came", what)
 		}
+	}
+}
+
+// TestUploadStreamRefusedMidway guards ratd refusing a stream midway (a disk full) while its writer
+// writes nothing more: the refusal is told at once, rather than once the writer wrote again. Go's
+// server answers a request that asked for a go-ahead without reading more of its body, where it
+// first reads up to 256 KiB more of another (see startPipeUpload): a stream whose writer waits
+// would hold the answer for as long.
+func TestUploadStreamRefusedMidway(t *testing.T) {
+	server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadFull(r.Body, make([]byte, 1000))
+		w.Header().Set(HeaderVersion, "v1")
+		http.Error(w, "Writing /dst failed: no space left on device.", http.StatusInsufficientStorage)
+	})
+	s, w := newTestStream()
+	done := startStream(context.Background(), nil, client, server, s, "/dst")
+	if _, err := w.Write(make([]byte, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	var refused *Refusal
+	if o := outcomeSoon(t, done); !errors.As(o.err, &refused) || refused.Status != http.StatusInsufficientStorage {
+		t.Errorf("expected the refusal of ratd, got %v", o.err)
+	}
+	if _, err := w.Write([]byte("late")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("expected the writer of the stream told it closed, got %v", err)
 	}
 }

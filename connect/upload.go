@@ -155,22 +155,7 @@ func upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 	// the go-ahead of ratd (100): the connection lost after it cuts the transfer ratd answered. net/http
 	// calls the trace before it writes any byte of the body, so goAhead comes before the first read.
 	var answered atomic.Bool
-	traced := httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
-		// The connection closed under the upload (see watchedConn) fails its body and closes its
-		// source, as a cut by ctx or cancel does, for a read of a stream waiting for its writer to
-		// return, and the request with it. One connection is watched, net/http trying no other: the
-		// body of an upload can not be sent twice. The watch ends with the request, cut by then.
-		GotConn: func(info httptrace.GotConnInfo) {
-			closed := connectionClosed(info.Conn)
-			go func() {
-				select {
-				case <-closed:
-					body.cancel(errConnectionClosed, false)
-					body.closeSource()
-				case <-requestCtx.Done():
-				}
-			}()
-		},
+	traced := httptrace.WithClientTrace(body.watched(requestCtx), &httptrace.ClientTrace{
 		Got100Continue: func() {
 			answered.Store(true)
 			if goAhead != nil {
@@ -194,9 +179,7 @@ func upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 	// a stop coming once ratd answered the file written is too late: that answer is returned, the
 	// stop cutting at most the read of its note
 	done := err == nil && (resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent)
-	// The connection closed is no outcome of its own: what net/http returned tells it below, the
-	// refusal ratd sent before closing, or the error of a connection lost, told by what was sent.
-	if failure := body.failure(); failure != nil && failure != errConnectionClosed && !done {
+	if failure := body.failure(); failure != nil && !done {
 		if err == nil {
 			_ = resp.Body.Close()
 		}
@@ -234,7 +217,7 @@ func upload(ctx context.Context, cancel <-chan struct{}, client *http.Client, se
 }
 
 // errConnectionClosed fails the body of an upload whose connection was closed under it (see
-// watchedConn), and is the reason of the cut then told, unless net/http tells its own first.
+// uploadBody.watched), and is the reason of the cut then told, unless net/http tells its own first.
 var errConnectionClosed = errors.New("the connection was closed")
 
 // afterClosed calls f in a goroutine of its own once c is closed, unless stop is called first: a
@@ -298,13 +281,16 @@ func fileBody(src fs.File, info fs.FileInfo) *uploadBody {
 	}}
 }
 
-func (b *uploadBody) Read(p []byte) (int, error) {
-	if err := b.failure(); err != nil {
+func (b *uploadBody) Read(p []byte) (n int, err error) {
+	b.mu.Lock()
+	err = b.err
+	b.mu.Unlock()
+	if err != nil {
 		return 0, err
 	}
 	// Not under the lock: a read may block (a slow disk, a stream waiting for its writer), and a
 	// cancel must not wait for it.
-	n, err := b.src.Read(p)
+	n, err = b.src.Read(p)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.n += int64(n)
@@ -332,6 +318,29 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// watched returns ctx, the context of the request b is the body of, tracing the connection of that
+// request: once it is closed under the request (see watchedConn), b is failed and its source closed,
+// as a cut by the upload does, for a read of a stream waiting for its writer to return, and with
+// it the request, which net/http returns only then. One connection is watched, net/http trying no
+// other: the body of an upload can not be sent twice. The watch ends with ctx, which the upload
+// cuts by the time it returns. A connection that is not watched (a client HTTPClient did not
+// build) tells nothing.
+func (b *uploadBody) watched(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			closed := connectionClosed(info.Conn)
+			go func() {
+				select {
+				case <-closed:
+					b.cancel(errConnectionClosed, false)
+					b.closeSource()
+				case <-ctx.Done():
+				}
+			}()
+		},
+	})
+}
+
 // closeSource closes the source of b if it is its to close (closer), once.
 func (b *uploadBody) closeSource() {
 	if b.closer != nil {
@@ -354,10 +363,16 @@ func (b *uploadBody) cancel(err error, evenWhole bool) bool {
 	return true
 }
 
-// failure returns why the body failed, or nil.
+// failure returns why the body failed, or nil: by itself, or cut by its upload. Its connection
+// closed under it (errConnectionClosed) is no outcome of its own, and is not told here: what
+// net/http returned of the request tells it, the answer ratd sent before closing, or the error of a
+// connection lost, told by what was sent.
 func (b *uploadBody) failure() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.err == errConnectionClosed {
+		return nil
+	}
 	return b.err
 }
 

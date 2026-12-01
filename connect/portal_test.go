@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -182,7 +184,8 @@ func pipeAnswer(t *testing.T, w http.ResponseWriter) {
 }
 
 // TestPipeUpload guards an upload into a pipe as ratd answers it: a POST of UploadPath asking
-// Rat-Pipe, chunked, with the path encoded, without Expect (whose go-ahead a final answer cancels)
+// Rat-Pipe, chunked, with the path encoded, asking for its connection to be closed, without Expect
+// (whose go-ahead a final answer cancels)
 // nor Rat-Mode (which an older ratd requires before reading a body), its file not read before ratd
 // answered; StartPipeUpload returning at the headers, the file unread then, and Wait at the end of
 // the answer: done once it ends cleanly, the file sent whole; the Rat-Error trailer a Refusal with
@@ -199,7 +202,7 @@ func TestPipeUpload(t *testing.T) {
 		path, _ := DecodePath(r.Header.Get(HeaderPath))
 		if r.Method != http.MethodPost || r.URL.Path != UploadPath || r.Header.Get(HeaderPipe) != "true" ||
 			r.Header.Get("Expect") != "" || r.Header.Get(HeaderMode) != "" || r.Header.Get("Content-Type") != OctetStream ||
-			len(r.TransferEncoding) != 1 || r.TransferEncoding[0] != "chunked" {
+			len(r.TransferEncoding) != 1 || r.TransferEncoding[0] != "chunked" || !r.Close {
 			t.Errorf("%s: unexpected request %s %s %v %v", path, r.Method, r.URL.Path, r.TransferEncoding, r.Header)
 		}
 		switch path {
@@ -341,4 +344,276 @@ func TestPipeUploadFailed(t *testing.T) {
 	if err := <-cut; err == nil {
 		t.Error("cancelled: expected ratd to see the body cut")
 	}
+}
+
+// streamOpening is what the opening of a portal returned.
+type streamOpening struct {
+	up  *PipeUpload
+	err error
+}
+
+// startStreamPortal starts the upload of a stream into the pipe of a portal in the background, and
+// returns the stream, its writer, and the opening once it returned.
+func startStreamPortal(ctx context.Context, client *http.Client, server, path string) (*testStream, *io.PipeWriter,
+	<-chan streamOpening) {
+	s, w := newTestStream()
+	opened := make(chan streamOpening, 1)
+	go func() {
+		up, err := StartPipeUploadStream(ctx, client, server, s, path)
+		opened <- streamOpening{up, err}
+	}()
+	return s, w, opened
+}
+
+// openedSoon returns the opening of a portal, failing the test unless it comes within a bound.
+func openedSoon(t *testing.T, opened <-chan streamOpening) streamOpening {
+	t.Helper()
+	select {
+	case o := <-opened:
+		return o
+	case <-time.After(10 * time.Second):
+		t.Fatal("the opening of the portal did not return")
+		return streamOpening{}
+	}
+}
+
+// expectStreamClosed fails the test unless s was closed, its writer w told at its next write.
+func expectStreamClosed(t *testing.T, s *testStream, w *io.PipeWriter) {
+	t.Helper()
+	if _, _, closed := s.state(); !closed {
+		t.Error("expected the stream closed")
+	}
+	if _, err := w.Write([]byte("late")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("expected the writer of the stream told it closed, got %v", err)
+	}
+}
+
+// TestPipeUploadStream guards a stream uploaded into a pipe, a pipe into a pipe, as ratd answers
+// it: the request of an upload into a pipe, asking for its connection to be closed;
+// StartPipeUploadStream returning at the headers with nobody writing into the stream yet; Wait
+// done once the stream ended and the answer ended cleanly, telling its bytes; the Rat-Error trailer
+// a Refusal while its writer still writes; an answer ending cleanly before the end of the stream a
+// cut, not done; a refusal of the opening a Refusal, answered as ratd
+// answers one, without allowing both directions, with nobody writing into the stream (Go's server
+// first reads more of a body it did not read, unless asked to close the connection); a read of the
+// stream failing a TransferError of kind ErrRead. The stream is closed whatever the end, by the
+// time the portal is closed or failed to open.
+func TestPipeUploadStream(t *testing.T) {
+	content := bytes.Repeat([]byte("stream\n"), 200_000)
+	server, client := fakeRatd(t, func(w http.ResponseWriter, r *http.Request) {
+		path, _ := DecodePath(r.Header.Get(HeaderPath))
+		if r.Method != http.MethodPost || r.URL.Path != UploadPath || r.Header.Get(HeaderPipe) != "true" ||
+			r.Header.Get("Expect") != "" || r.Header.Get(HeaderMode) != "" || len(r.TransferEncoding) != 1 ||
+			r.TransferEncoding[0] != "chunked" || !r.Close {
+			t.Errorf("%s: unexpected request %s %s %v %v", path, r.Method, r.URL.Path, r.TransferEncoding, r.Header)
+		}
+		if path == "/exists" {
+			w.Header().Set(HeaderVersion, "v1")
+			w.Header().Set(HeaderPipe, "true")
+			http.Error(w, "/exists exists.", http.StatusConflict)
+			return
+		}
+		pipeAnswer(t, w)
+		switch path {
+		case "/whole":
+			if body, err := io.ReadAll(r.Body); err != nil || !bytes.Equal(body, content) {
+				t.Errorf("expected the stream whole, got %d bytes, %v", len(body), err)
+			}
+		case "/stopped":
+			_, _ = io.ReadFull(r.Body, make([]byte, 1000))
+			w.Header().Set(HeaderError, EncodeError("The command reading /stopped left before the end."))
+		case "/short":
+			_, _ = io.ReadFull(r.Body, make([]byte, 1000))
+		case "/failing":
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+	})
+	ctx := context.Background()
+	t.Run("short", func(t *testing.T) {
+		_, w, opened := startStreamPortal(ctx, client, server, "/short")
+		o := openedSoon(t, opened)
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		if _, err := w.Write(make([]byte, 1000)); err != nil {
+			t.Fatal(err)
+		}
+		var failed *TransferError
+		if _, err := o.up.Wait(); !errors.As(err, &failed) || failed.Kind != ErrCut || !strings.Contains(
+			failed.Reason.Error(), "before the stream was sent whole") {
+			t.Errorf("an answer ending cleanly before the end of the stream: expected a cut, got %v", err)
+		}
+		_ = o.up.Close()
+	})
+	t.Run("whole", func(t *testing.T) {
+		s, w, opened := startStreamPortal(ctx, client, server, "/whole")
+		o := openedSoon(t, opened)
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		if o.up.Sent() != 0 {
+			t.Errorf("expected nothing sent at the answer, got %d", o.up.Sent())
+		}
+		written := writeAll(w, content, nil)
+		if n, err := o.up.Wait(); n != int64(len(content)) || err != nil {
+			t.Errorf("expected the stream sent whole, done, got %d, %v", n, err)
+		}
+		if err := <-written; err != nil {
+			t.Errorf("expected every write taken, got %v", err)
+		}
+		_ = o.up.Close()
+		if _, _, closed := s.state(); !closed {
+			t.Error("expected the stream closed")
+		}
+	})
+	t.Run("stopped", func(t *testing.T) {
+		s, w, opened := startStreamPortal(ctx, client, server, "/stopped")
+		o := openedSoon(t, opened)
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		// more than the connection holds, the writer still writing as ratd tells the end
+		written := make(chan error, 1)
+		go func() {
+			chunk := make([]byte, 64<<10)
+			for {
+				if _, err := w.Write(chunk); err != nil {
+					written <- err
+					return
+				}
+			}
+		}()
+		var refused *Refusal
+		if _, err := o.up.Wait(); !errors.As(err, &refused) || refused.Status != http.StatusOK ||
+			refused.Text != "The command reading /stopped left before the end." {
+			t.Errorf("expected the outcome ratd told in its trailer, got %v", err)
+		}
+		_ = o.up.Close()
+		select {
+		case err := <-written:
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("expected the writer of the stream told it closed, got %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the writer of the stream was never told")
+		}
+		if _, _, closed := s.state(); !closed {
+			t.Error("expected the stream closed")
+		}
+	})
+	t.Run("refused", func(t *testing.T) {
+		s, w, opened := startStreamPortal(ctx, client, server, "/exists")
+		var refused *Refusal
+		if o := openedSoon(t, opened); !errors.As(o.err, &refused) || refused.Status != http.StatusConflict ||
+			refused.Text != "/exists exists." {
+			t.Errorf("expected the refusal of ratd, got %v", o.err)
+		}
+		expectStreamClosed(t, s, w)
+	})
+	t.Run("failing", func(t *testing.T) {
+		_, w, opened := startStreamPortal(ctx, client, server, "/failing")
+		o := openedSoon(t, opened)
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		failure := errors.New("the command at the pipe failed")
+		writeAll(w, []byte("the beginning"), failure)
+		var failed *TransferError
+		if _, err := o.up.Wait(); !errors.As(err, &failed) || failed.Kind != ErrRead || !errors.Is(failed.Reason, failure) {
+			t.Errorf("expected a TransferError of kind ErrRead telling the failure of the read, got %v", err)
+		}
+		_ = o.up.Close()
+	})
+}
+
+// TestPipeUploadStreamLost guards a pipe into a pipe whose link is lost, or cut, while nobody
+// writes into the stream, a read of it waiting: nothing then returns by itself, net/http holding a
+// request until the read of its body under way returns. Lost before ratd answered the opening, with
+// a client whose connections are watched, as those of HTTPClient are, the opening fails at once,
+// the stream closed; with another client it is held until the writer writes, which is why they
+// are watched there too. Lost once ready, Wait tells a TransferError of kind ErrCut. Cut by its
+// context, before the answer or after, it returns the cause, the stream closed.
+func TestPipeUploadStreamLost(t *testing.T) {
+	// start opens a portal on a ratd that, once the test tells, hangs up: before answering, or once
+	// it answered ready
+	start := func(t *testing.T, ctx context.Context, watched, answer bool) (*testStream, *io.PipeWriter,
+		<-chan streamOpening, func()) {
+		hang := make(chan struct{})
+		server, transport := fakeRatdTransport(t, func(w http.ResponseWriter, r *http.Request) {
+			if answer {
+				pipeAnswer(t, w)
+			}
+			<-hang
+			hangUp(t, w)
+		})
+		// before the fake stops, which waits for its handler
+		release := sync.OnceFunc(func() { close(hang) })
+		t.Cleanup(release)
+		if watched {
+			watchConnections(transport)
+		}
+		s, w, opened := startStreamPortal(ctx, &http.Client{Transport: transport}, server, "/dst")
+		waitFor(t, "a read of the stream", func() bool { reads, _, _ := s.state(); return reads == 1 })
+		return s, w, opened, release
+	}
+	t.Run("before the answer", func(t *testing.T) {
+		s, w, opened, hangUp := start(t, context.Background(), true, false)
+		hangUp()
+		if o := openedSoon(t, opened); o.err == nil {
+			t.Error("expected the opening to fail")
+		}
+		expectStreamClosed(t, s, w)
+	})
+	t.Run("before the answer, another client", func(t *testing.T) {
+		_, w, opened, hangUp := start(t, context.Background(), false, false)
+		hangUp()
+		select {
+		case o := <-opened:
+			t.Fatalf("expected the opening held until the read of its stream returns, it returned %v", o.err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		go func() { _, _ = w.Write([]byte("late")) }()
+		if o := openedSoon(t, opened); o.err == nil {
+			t.Error("expected the opening to fail once the writer wrote")
+		}
+	})
+	t.Run("once ready", func(t *testing.T) {
+		s, w, opened, hangUp := start(t, context.Background(), true, true)
+		o := openedSoon(t, opened)
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		hangUp()
+		if _, err := o.up.Wait(); !errors.Is(err, ErrCut) {
+			t.Errorf("expected ErrCut, got %v", err)
+		}
+		_ = o.up.Close()
+		expectStreamClosed(t, s, w)
+	})
+	t.Run("cut before the answer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// not watched: the opening closes the stream by itself
+		s, w, opened, _ := start(t, ctx, false, false)
+		cancel()
+		if o := openedSoon(t, opened); !errors.Is(o.err, context.Canceled) {
+			t.Errorf("expected context.Canceled, got %v", o.err)
+		}
+		expectStreamClosed(t, s, w)
+	})
+	t.Run("cut once ready", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s, w, opened, _ := start(t, ctx, false, true)
+		o := openedSoon(t, opened)
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		cancel()
+		if _, err := o.up.Wait(); !errors.Is(err, context.Canceled) {
+			t.Errorf("expected context.Canceled, got %v", err)
+		}
+		expectStreamClosed(t, s, w)
+		_ = o.up.Close()
+	})
 }

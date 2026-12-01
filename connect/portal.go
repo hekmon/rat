@@ -64,9 +64,9 @@ func ClosePortal(ctx context.Context, client *http.Client, server, endpoint, pat
 	return "", false, refusal(resp)
 }
 
-// PipeUpload is an upload into the pipe of a portal, from [StartPipeUpload]: ratd made its pipe and
-// answered ready, and the file is on its way, ratd writing it into the pipe as a command reads it.
-// It must be closed.
+// PipeUpload is an upload into the pipe of a portal, from [StartPipeUpload] or
+// [StartPipeUploadStream]: ratd made its pipe and answered ready, and the file, or the stream, is on
+// its way, ratd writing it into the pipe as a command reads it. It must be closed.
 type PipeUpload struct {
 	resp *http.Response
 	body *uploadBody
@@ -104,21 +104,50 @@ func StartPipeUpload(ctx context.Context, client *http.Client, server string, sr
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("upload of %s: not a regular file", info.Name())
 	}
-	body := fileBody(src, info)
+	return startPipeUpload(ctx, client, server, fileBody(src, info), path)
+}
+
+// StartPipeUploadStream opens a portal as [StartPipeUpload] does, whose source is src, a stream
+// with no size (what a command writes into a pipe of the caller's machine), where StartPipeUpload
+// sends a file: a pipe into a pipe. The end of src (io.EOF) is the end of the stream, which makes
+// it whole, ratd then delivering the rest and ending the portal as done; any other error of a read
+// of src fails the body, as [UploadStream] tells, ratd taking it as a cut.
+//
+// Nothing asks for src before ratd answered, but the request is sent with its body, without a
+// go-ahead (see below): src is read from the start, and a read of it waits until its writer
+// writes, which a caller holds until the portal is ready. src is closed by the time the portal is
+// closed ([PipeUpload.Close]) or failed to open, and, when ctx cuts it, as soon as the body was
+// failed with the cause: a read of src under way must return once src is closed, as one of an
+// io.Pipe does. With a client of [HTTPClient], src is closed too as soon as the connection of the
+// portal is: ratd lost before it answered would otherwise never be told, net/http returning from
+// a request only once the read of its body under way returns, one nobody writes for yet.
+func StartPipeUploadStream(ctx context.Context, client *http.Client, server string, src io.ReadCloser, path string) (
+	*PipeUpload, error) {
+	return startPipeUpload(ctx, client, server, &uploadBody{src: src, size: -1, closer: src}, path)
+}
+
+// startPipeUpload opens the portal of body at path, as StartPipeUpload and StartPipeUploadStream
+// tell it.
+func startPipeUpload(ctx context.Context, client *http.Client, server string, body *uploadBody, path string) (
+	*PipeUpload, error) {
 	// Cut by ctx alone, once it failed the body with its cause: the upload then tells why (a cancel,
 	// a stop), rather than a connection lost. There is no cancel apart, as Upload has: a portal
-	// closed always closes, whatever was sent.
+	// closed always closes, whatever was sent. The source of a stream is closed in between, for a
+	// read of it waiting to return.
 	requestCtx, cut := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(ctx, func() {
 		body.cancel(context.Cause(ctx), true)
+		body.closeSource()
 		cut()
 	})
 	failed := func(err error) (*PipeUpload, error) {
 		stop()
 		cut()
+		body.closeSource()
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, transferURL(server, UploadPath), body)
+	req, err := http.NewRequestWithContext(body.watched(requestCtx), http.MethodPost, transferURL(server, UploadPath),
+		body)
 	if err != nil {
 		return failed(err)
 	}
@@ -127,6 +156,13 @@ func StartPipeUpload(ctx context.Context, client *http.Client, server string, sr
 	req.Header.Set("Content-Type", OctetStream)
 	req.Header.Set(HeaderPath, EncodePath(path))
 	req.Header.Set(HeaderPipe, "true")
+	// Connection: close, for a refusal to be answered at once. A server answering a request whose
+	// body it did not read first reads more of it, Go's up to 256 KiB, unless the request asked for
+	// its connection to be closed, or the handler allowed both directions, which ratd does only once
+	// it made its pipe: the refusal of a stream nobody writes into yet (something at the path, a
+	// missing directory) would wait for its writer, which waits for the portal to be ready. Nothing
+	// is lost: the connection of a portal carries it alone, and ends with it.
+	req.Close = true
 	// No Expect: 100-continue, which a file upload sends to be refused before its body: ratd answers
 	// a portal before reading its body, a final answer, and Go's client, receiving a final answer
 	// where it waits for the go-ahead, sends no body at all (measured with Go 1.27 over TLS: ratd
@@ -161,9 +197,10 @@ func StartPipeUpload(ctx context.Context, client *http.Client, server string, sr
 }
 
 // Wait waits for the end of the portal of u, and returns the bytes sent, and nil once ratd ended
-// it as done: the file sent whole, all of it written into the pipe, and its end closed, the command
-// reading it then seeing the end of its input. Otherwise: the file changing or failing to read, or
-// ctx cancelled, as [StartPipeUpload] tells; the outcome ratd told in the [HeaderError] trailer, a
+// it as done: the file sent whole, or the stream to its end, all of it written into the pipe, and
+// its end closed, the command reading it then seeing the end of its input. Otherwise: the file
+// changing or failing to read, a read of the stream failing, or ctx cancelled, as
+// [StartPipeUpload] tells; the outcome ratd told in the [HeaderError] trailer, a
 // [Refusal] of status 200 (the command reading left before the end, the portal closed, ratd
 // stopping, a write of the pipe failing); the connection lost, a [TransferError] of kind [ErrCut].
 func (u *PipeUpload) Wait() (int64, error) {
@@ -181,8 +218,12 @@ func (u *PipeUpload) Wait() (int64, error) {
 	}
 	if !u.body.whole() {
 		// ratd ends a portal cleanly only once the body ended: this answer is not one
-		return u.body.read(), &TransferError{Kind: ErrCut, Reason: fmt.Errorf("the answer ended before the file was "+
-			"sent whole, after %d bytes", u.body.read())}
+		what := "file"
+		if u.body.size < 0 {
+			what = "stream"
+		}
+		return u.body.read(), &TransferError{Kind: ErrCut, Reason: fmt.Errorf("the answer ended before the %s was "+
+			"sent whole, after %d bytes", what, u.body.read())}
 	}
 	return u.body.read(), nil
 }
@@ -194,9 +235,11 @@ func (u *PipeUpload) Sent() int64 {
 }
 
 // Close cuts the portal of u, unless it ended, and releases its connection: once ratd told its
-// outcome, the rest of the file is no longer sent.
+// outcome, the rest of the file is no longer sent. The source of a stream is closed
+// ([StartPipeUploadStream]).
 func (u *PipeUpload) Close() error {
 	u.stop()
 	u.cut()
+	u.body.closeSource()
 	return u.resp.Body.Close()
 }

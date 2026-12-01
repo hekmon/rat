@@ -5,7 +5,7 @@
 // presenting its certificate and checking the CRL of its CA around every request ([HTTPClient]),
 // the transport of an MCP client of the Go SDK built on it ([Transport]), and the client side of
 // the file transfers ([Upload], [UploadStream], [StartDownload]) and of the portals
-// ([StartPipeUpload], [ClosePortal]).
+// ([StartPipeUpload], [StartPipeUploadStream], [ClosePortal]).
 //
 // The addresses of ratd are HOST:PORT rather than URLs: the scheme is always https and the path
 // always [Path], less to get wrong. It holds no command line: the flags of rat and rat-tool are
