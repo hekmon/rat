@@ -26,7 +26,9 @@
 // Leaving the wait of a pump takes the other end of the pipe, opened by the package itself
 // (OtherEnd): open for reading and writing without blocking, one descriptor holding both ends, it
 // releases an open waiting for the other side, whichever of the two ran first, with no race on
-// whether the open had begun, and a byte written on it (Other.Release) releases a read waiting for
+// whether the open had begun while the name of the pipe is there; whoever leaves then deletes that
+// name, and a pump reaching its open only after finds no pipe, which is a leave too, closing being
+// set (see End.Left). A byte written on it (Other.Release) releases a read waiting for
 // data, a byte never copied, the pump looking at closing, set before, after every read. A pump
 // writing into the pipe (PumpInto) needs it only for its open: past it, it writes into the pipe
 // without blocking, waiting for room a bounded time, and leaves by itself once closing is set (see

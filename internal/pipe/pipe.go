@@ -89,7 +89,8 @@ func (p *Pipe) Unpin() {
 // End is how the pump of a pipe ended: the end it opened, nil if none, which the receiver closes,
 // and why. LinkErr is the io.Reader or io.Writer failing; otherwise PipeErr is the open of the pipe
 // or an operation on it failing (a read, or a write, a broken pipe telling the command reading
-// left), nil at the end of the source; Left tells it left because closing was set.
+// left), nil at the end of the source; Left tells it left because closing was set, without a File if
+// its open then found no pipe, the name deleted before the pump reached it.
 type End struct {
 	File    *os.File
 	PipeErr error
@@ -104,10 +105,16 @@ type End struct {
 // someone else put at its path meanwhile is not the pipe, and is left untouched, opening a file
 // changing nothing of it. Another pipe put there is opened as any command would open it, the one
 // thing that reaches it: a command waiting at its other end is let in, and sees it closed at once.
-// It returns the end opened, or how the pump ends.
+// It returns the end opened, or how the pump ends. An open failing once closing is set is a leave,
+// not a failure of the pipe: whoever leaves deletes the name of the pipe, which a pump that had
+// not reached its open yet then no longer finds.
 func (p *Pipe) openEnd(flag int) (*os.File, *End) {
 	file, err := os.OpenFile(p.path, flag, 0)
 	if err != nil {
+		// closing is set before the name is deleted: an open that missed the name sees it set
+		if p.closing.Load() {
+			return nil, &End{Left: true}
+		}
 		return nil, &End{PipeErr: err}
 	}
 	// what was opened may not be the pipe made (deleted, another file put there)

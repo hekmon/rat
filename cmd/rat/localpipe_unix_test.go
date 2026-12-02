@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -625,4 +626,117 @@ func TestLocalPipeCancelOpening(t *testing.T) {
 	}
 	returnsSoon(t, "the cut of the request", cut)
 	expectNothingLeft(t, tr.dir)
+}
+
+// holdPumpAtOpening holds the pump of a local pipe of tr, which ran no job yet, before the open of
+// its end: reached is closed once it got there, and release lets it open. Until the test ends at
+// the latest: a pump still held would never leave.
+func holdPumpAtOpening(t *testing.T, tr *transfers) (reached chan struct{}, release func()) {
+	t.Helper()
+	reached = make(chan struct{})
+	held := make(chan struct{})
+	release = sync.OnceFunc(func() { close(held) })
+	tr.pumpOpening = func(string) {
+		close(reached)
+		<-held
+	}
+	t.Cleanup(release)
+	return reached, release
+}
+
+// TestLocalPipeLeftBeforePumpOpens guards a portal left before its pump reached the open of its
+// end: rat deletes the name of the pipe as it leaves, the pump then finds no pipe, and that is the
+// leave, told by its cause, never a failure of the pipe: a cancel is the portal closed; ratd's
+// refusal of an upload is told in its words; ratd ending a pipe into a pipe is told in its words,
+// and not as a portal still open on its side. No command had opened the pipe, nothing is left.
+func TestLocalPipeLeftBeforePumpOpens(t *testing.T) {
+	// left waits for the name of the pipe to go, the pump held before its open, then lets it open
+	left := func(t *testing.T, tr *transfers, name string, release func()) {
+		t.Helper()
+		waitUntil(t, "the name of the pipe deleted", func() bool {
+			_, err := os.Lstat(filepath.Join(tr.dir, name))
+			return errors.Is(err, fs.ErrNotExist)
+		})
+		release()
+	}
+	t.Run("a download canceled", func(t *testing.T) {
+		content := bytes.Repeat([]byte("x"), 1000)
+		tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+			fileHeaders(w, len(content))
+			_, _ = w.Write(content)
+		})
+		reached, release := holdPumpAtOpening(t, tr)
+		args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+		if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+			t.Fatalf("expected the portal ready, got %q", text)
+		}
+		returnsSoon(t, "the pump about to open its end", reached)
+		args["cancel"] = true
+		answered := make(chan struct{})
+		var text string
+		var isError bool
+		go func() {
+			defer close(answered)
+			text, isError = callTold(t, tr, context.Background(), downloadTool, args)
+		}()
+		left(t, tr, "out.pipe", release)
+		returnsSoon(t, "the cancel", answered)
+		if want := "Closed the portal from /remote/src.bin to out.pipe: the pipe is deleted. No command had opened " +
+			"it."; isError || text != want {
+			t.Errorf("expected the portal told closed, got %v: %q, expected %q", isError, text, want)
+		}
+		expectNothingLeft(t, tr.dir)
+	})
+	t.Run("an upload refused by ratd", func(t *testing.T) {
+		refuse := make(chan struct{})
+		tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusContinue)
+			select {
+			case <-refuse:
+			case <-r.Context().Done():
+				return
+			}
+			noSpace(w)
+		})
+		reached, release := holdPumpAtOpening(t, tr)
+		openUploadPipe(t, tr, "/remote/dst.bin", nil)
+		returnsSoon(t, "the pump about to open its end", reached)
+		close(refuse)
+		left(t, tr, "in.pipe", release)
+		returnsSoon(t, "the upload", onlyJob(t, tr).done)
+		text, isError := callTold(t, tr, context.Background(), uploadTool, uploadPipeArgs("/remote/dst.bin", nil))
+		if !isError || !strings.HasPrefix(text, "Writing /remote/dst.bin failed: no space left on device.") ||
+			!strings.Contains(text, " The pipe is deleted. No command had opened it.") ||
+			strings.Contains(text, "Reading the pipe") {
+			t.Errorf("expected ratd's refusal told, not a failure of the pipe, got %v: %q", isError, text)
+		}
+		expectNothingLeft(t, tr.dir)
+	})
+	t.Run("a pipe into a pipe ended by ratd", func(t *testing.T) {
+		end := make(chan struct{})
+		byRatd := "The portal at /remote/out.pipe was closed, as asked: its pipe is deleted."
+		tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = http.NewResponseController(w).EnableFullDuplex()
+			portalHeaders(w)
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-end:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set(connect.HeaderError, connect.EncodeError(byRatd))
+		})
+		reached, release := holdPumpAtOpening(t, tr)
+		openPipeToPipe(t, tr, "/remote/out.pipe")
+		returnsSoon(t, "the pump about to open its end", reached)
+		close(end)
+		left(t, tr, "in.pipe", release)
+		returnsSoon(t, "the upload", onlyJob(t, tr).done)
+		text, isError := soonTold(t, tr, pipeToPipeArgs("/remote/out.pipe", nil))
+		if !isError || !strings.HasPrefix(text, "The portal from in.pipe to /remote/out.pipe ended after 0 B sent: "+
+			byRatd+" The local pipe in.pipe is deleted. No command had opened it.") {
+			t.Errorf("expected ratd's sentence told, not a failure of the pipe, got %v: %q", isError, text)
+		}
+		expectNothingLeft(t, tr.dir)
+	})
 }
