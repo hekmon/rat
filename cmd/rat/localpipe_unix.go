@@ -23,25 +23,35 @@ const noLocalPipes = ""
 // it instead of the pipe made.
 var pumpOpening = func(string) {}
 
-// runDownloadIntoPipe runs j, a download of a remote file into a pipe rat makes at its local path,
-// and tells how it ended. The order is the contract's:
+// runDownloadIntoPipe runs j, a download into a pipe rat makes at its local path, from a remote file
+// or, with remote_pipe, from a pipe ratd makes at its remote path (a pipe into a pipe), and tells how
+// it ended. The destination pipe goes the same way whatever the source; the source tells who closes
+// ratd's side at a cancel, and the texts. The order is the contract's:
 //
-//   - The pipe is made first (P1), where nothing may be, refused otherwise with nothing touched; only
-//     then is ratd asked, a plain file download, its refusal, or ratd not reached, removing the pipe
-//     made: an opening that fails leaves nothing (P2). Then the job is ready (see await).
+//   - The pipe is made first (P1), where nothing may be, refused otherwise with nothing touched and
+//     ratd never asked; only then is ratd asked, a plain file download or a portal of its own. Its
+//     refusal, ratd not reached, or, from a remote pipe, the opening given up after a cancel (see
+//     giveUpOpening), removes the pipe made (P2): from a remote pipe, only a refusal is told to leave
+//     nothing, rat knowing nothing of ratd's side otherwise. Then the job is ready (see await).
 //   - The pump waits in the open of its end for a command, then copies the body into the pipe: read
 //     only once a command opened the pipe, nothing of it is taken before (Q22), a cut meanwhile seen
 //     as the command reads.
 //   - The body ended whole, all of it written: Done, the name removed, then the end closed, the
-//     command seeing the end of its input (P4). The command leaving first: Stopped.
-//   - The link lost, ratd's trailer telling a failure, or a size that is not the one told: Broken
-//     (P5). The name is removed at once (P9), the end kept open, the command seeing no end: the job
-//     does not end, it holds that end, known by its paths (P8), every call told it broken, until a
-//     cancel closes it or rat stops.
+//     command seeing the end of its input (P4). From a remote pipe, the body ends whole once the
+//     command writing closed its end (Q3). The command reading leaving first: Stopped, rat then
+//     cutting the link, which ratd takes as the end of its portal (a command writing into a remote
+//     pipe getting a broken pipe).
+//   - The link lost, ratd's trailer telling a failure (from a remote pipe: a close asked by another
+//     rat, Q21, or ratd stopping), or a size that is not the one told: Broken (P5). The name is
+//     removed at once (P9), the end kept open, the command seeing no end: the job does not end, it
+//     holds that end, known by its paths (P8), every call told it broken, until a cancel closes it
+//     or rat stops.
 //   - A cancel, or rat stopping (Q5), closes the side of rat at once, whatever the command does
 //     (P12): the read of the body cut by ctx first, then closing set, the other end opened only if
 //     no command had, the name removed before any end is closed (P9), then the pump's end awaited,
-//     then the ends closed, the command seeing the end of its input after the bytes told (Q2).
+//     then the ends closed, the command seeing the end of its input after the bytes told (Q2). From
+//     a remote pipe, a cancel asks ratd to close first, then cuts ctx (see closeOnCancel): ratd's
+//     trailer of that close, read before the cut, is a close too, never a break.
 //
 // ctx is the context of the job, which a cancel and rat stopping end; it is also the context of the
 // request to ratd, whose body a read then stops waiting for.
@@ -52,9 +62,13 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 		return refused, true, false
 	}
 	defer p.Unpin()
-	download, err := connect.StartDownload(ctx, t.client, t.server, q.remote, connect.DownloadOptions{})
+	download, err := connect.StartDownload(ctx, t.client, t.server, q.remote,
+		connect.DownloadOptions{Pipe: q.remotePipe})
 	if err != nil {
 		t.removePipe(p)
+		if q.remotePipe {
+			return t.pipeFromPipeOpeningText(j, err)
+		}
 		if ctx.Err() != nil && j.cancelWasAsked() {
 			// nothing is held on ratd's side for a file: the request cut is the whole close
 			return fmt.Sprintf("Closed the portal from %s to %s before ratd answered its opening: the pipe is "+
@@ -76,6 +90,12 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 			j.count(int(n))
 		}
 	}
+	// how a cancel closed ratd's side: from a remote pipe, ratd asked first, then ctx cut; from a
+	// remote file, nothing is held on ratd's side, the request cut by the cancel being the whole close
+	closed := func() closeAnswer { return closeAnswer{} }
+	if q.remotePipe {
+		closed = t.closeOnCancel(j, j.cancel)
+	}
 	close(j.ready)
 	ended := make(chan pipe.End, 1)
 	go func() {
@@ -96,6 +116,9 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 		if reached && end.File != nil {
 			_ = end.File.Close()
 		}
+	}
+	if q.remotePipe {
+		return t.endPipeFromPipe(ctx, j, p, end, reached, closeEnd, closed)
 	}
 	switch {
 	case ctx.Err() != nil && (!reached || end.Left || end.LinkErr != nil):
@@ -138,6 +161,151 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 	return fmt.Sprintf("Delivered %s into %s (%s): all of it was written into the pipe, and the command reading it "+
 		"saw the end of its input; the pipe is deleted. Its exit status tells what it made of it.", q.remote, q.local,
 		sizeText(p.Moved())), false, false
+}
+
+// pipeFromPipeOpeningText tells the opening of j, a portal from a remote pipe into a local one,
+// failing with err, its local pipe deleted, no command having opened it: as failureText tells it
+// (refused by ratd, ratd not reached, or the opening given up after a cancel, Q17), then that
+// nothing is left only when ratd is known to have made nothing.
+func (t *transfers) pipeFromPipeOpeningText(j *job, err error) (string, bool, bool) {
+	text, isError, canceled := t.failureText(j, err)
+	text += fmt.Sprintf(" The pipe made at %s is deleted", j.request.local)
+	var refused *connect.Refusal
+	if errors.As(err, &refused) || errors.Is(err, connect.ErrNoPortals) || errors.Is(err, connect.ErrNoTransfers) {
+		// ratd refused, or is older than the portals: it made nothing, and only then is nothing known
+		// to be left on its side
+		return text + ": nothing is left.", isError, canceled
+	}
+	return text + ".", isError, canceled
+}
+
+// endPipeFromPipe ends j, a portal from a remote pipe into the local pipe p, once the pump of p
+// ended as end tells, reached false if it was abandoned (see leavePipe), the name of p removed:
+// closeEnd closes the end of the pump, and closed returns how a cancel closed ratd's side (see
+// closeOnCancel), each called once here, ratd's side before this one. It tells how the portal
+// ended (see pipeFromPipeText):
+//
+//   - Done: the body ended whole, the command writing having closed its end, and all of it was
+//     written into p. It wins over a cancel asked at the same instant: the end is closed at once,
+//     the command reading not kept waiting for ratd's answer to a close it no longer needs.
+//   - Broken (P5): the body failed, no cancel asked, rat not stopping: ratd's trailer (closed by
+//     another rat, Q21; ratd stopping; a read of its pipe failing), or the link cut. The end is kept
+//     open until a cancel or rat stopping ends ctx, the job told broken meanwhile (see job.broken).
+//     A failure once a cancel was asked is the close: ratd's trailer of that close, read before
+//     closeOnCancel cut ctx, or the cut itself.
+//   - Otherwise the end is closed once ratd's side was closed, if a cancel asked it: the command
+//     reading left (Stopped), the path not the pipe made, a write of p failing, or rat stopping.
+//     Returning closes the download, which cuts the link: ratd, seeing it, deletes its pipe.
+func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, end pipe.End, reached bool,
+	closeEnd func(), closed func() closeAnswer) (string, bool, bool) {
+	q := j.request
+	if reached && end.File != nil && !end.Left && !end.NotMade && end.PipeErr == nil && end.LinkErr == nil {
+		closeEnd()
+		closed()
+		// Q3, Q4: delivered, not used; a command failing closes its end too
+		return fmt.Sprintf("Delivered what was written into %s into %s (%s): all of it was written into the local "+
+			"pipe, and the command reading it saw the end of its input; both pipes are deleted. The command writing "+
+			"closed its end, its exit status telling whether that was all; the exit status of the command reading "+
+			"tells what it made of it.", q.remote, q.local, sizeText(p.Moved())), false, false
+	}
+	cause := ""
+	if end.LinkErr != nil && !j.cancelWasAsked() && ctx.Err() == nil {
+		cause = brokenCause(end.LinkErr)
+		var refused *connect.Refusal
+		if !errors.As(end.LinkErr, &refused) {
+			// ratd's sentence tells what became of its pipe; a cut tells nothing of it
+			cause += " " + remoteCutText(q)
+		}
+		j.brokenText = fmt.Sprintf("The portal from %s to %s is broken after %s were written into the local pipe. %s "+
+			"The local pipe %s is deleted, but a command reading it still waits, having seen no end of its input: stop "+
+			"it in its shell, then call %s again with cancel to close the portal.", q.remote, q.local,
+			sizeText(p.Moved()), cause, q.local, q.tool)
+		t.logger.Info("portal broken", "direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
+			"error", end.LinkErr)
+		close(j.broken)
+		// P5: the job holds the end open, the command seeing no end, until a cancel (which asks ratd
+		// first, see closeOnCancel) or rat stopping
+		<-ctx.Done()
+	}
+	answer := closed()
+	closeEnd()
+	return t.pipeFromPipeText(j, p, end, cause, answer)
+}
+
+// remoteCutText tells what a cut does to the remote pipe of q, a portal from a remote pipe: ratd
+// deletes it as it sees the cut, a command still writing into it getting a broken pipe (P6, P9).
+func remoteCutText(q transferRequest) string {
+	return fmt.Sprintf("ratd deletes the pipe %s as it sees the cut, a command still writing into it getting a broken "+
+		"pipe.", q.remote)
+}
+
+// pipeFromPipeText tells how j, a portal from a remote pipe into the local pipe p, ended, not done
+// (see endPipeFromPipe), accounting for both commands (P11): the one writing into the remote pipe by
+// ratd's sentence (its trailer, in cause, or its answer to a close) or, at a cut rat made or saw, by
+// what ratd does as it sees one; the one reading p from end, how its pump ended. cause, when the
+// portal was broken first, tells why. answer is how a cancel closed ratd's side. Two pipes being in
+// play, the local one is named before what its command saw. No size exists (Q8): bytes only.
+func (t *transfers) pipeFromPipeText(j *job, p *pipe.Pipe, end pipe.End, cause string, answer closeAnswer) (string,
+	bool, bool) {
+	q := j.request
+	local := func() string {
+		if end.NotMade {
+			// not rat's to delete, and no command opened the pipe made
+			return fmt.Sprintf(" %s is no longer the local pipe of the portal: something took its place before a "+
+				"command opened it, left as it is.", q.local)
+		}
+		return fmt.Sprintf(" The local pipe %s is deleted. %s", q.local, readingCommandText(p, end))
+	}
+	// returning closes the download, which cuts the link
+	cut := " The link to ratd is cut: " + remoteCutText(q)
+	if cause != "" {
+		broken := fmt.Sprintf("The portal from %s to %s was broken after %s were written into the local pipe. %s",
+			q.remote, q.local, sizeText(p.Moved()), cause)
+		switch {
+		case answer.failed:
+			return broken + " Closed it on this side, as asked. " + answer.text + local(), true, true
+		case answer.asked:
+			return broken + " Closed it, as asked. " + answer.text + local(), false, true
+		}
+		// rat stopping, told to nobody
+		return broken + " Closed it on this side as rat stopped." + local(), false, true
+	}
+	switch {
+	case answer.failed:
+		// ratd's side may still be open: answer tells to cancel again
+		return fmt.Sprintf("Cut the portal from %s to %s on this side. %s", q.remote, q.local, answer.text) + local(),
+			true, true
+	case answer.asked:
+		// the close in its trailer, or the cut that followed it, or an end of the local side as it came
+		return fmt.Sprintf("Closed the portal from %s to %s. %s", q.remote, q.local, answer.text) + local(), false, true
+	case end.NotMade:
+		return fmt.Sprintf("%s is no longer the local pipe of the portal: something took its place before a command "+
+			"opened it, left as it is. Nothing was written into it.", q.local) + cut, true, false
+	case errors.Is(end.PipeErr, syscall.EPIPE):
+		text := fmt.Sprintf("The command reading %s left before the end of the stream, after %s were written into the "+
+			"local pipe: read why in its shell. The local pipe is deleted.", q.local, sizeText(p.Moved()))
+		return text + cut, true, false
+	case end.PipeErr != nil:
+		return t.localFailure(end.PipeErr, "Writing the pipe", q.local) + local() + cut, true, false
+	}
+	// rat stopping (Q5), told to nobody: a cancel would have asked ratd
+	return fmt.Sprintf("Cut the portal from %s to %s on this side as rat stopped.", q.remote, q.local) + cut + local(),
+		false, true
+}
+
+// readingCommandText tells what the command reading p, the local pipe of a portal from a remote
+// pipe, saw (P11), its pump ended as end tells, the end closed: none had opened it; it had left; or
+// the end of its input after the bytes written, the stream not having ended (Q2).
+func readingCommandText(p *pipe.Pipe, end pipe.End) string {
+	switch {
+	case !p.Opened():
+		return "No command had opened it."
+	case errors.Is(end.PipeErr, syscall.EPIPE):
+		return fmt.Sprintf("The command reading it had left before the end of the stream, after %s were written into "+
+			"it: read why in its shell.", sizeText(p.Moved()))
+	}
+	return fmt.Sprintf("A command still reading it saw the end of its input after %s, before the end of the stream "+
+		"came: stop it if it still runs, and do not trust what it made of them.", sizeText(p.Moved()))
 }
 
 // runUploadFromPipe runs j, an upload into a remote file of what a command writes into a pipe rat

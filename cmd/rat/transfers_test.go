@@ -444,7 +444,8 @@ func shortWait(t *testing.T, wait time.Duration) {
 // required; both telling their portals (remote_pipe), upload_file how to stop one midway (the
 // command reading first, then cancel); both their local pipes too (local_pipe), the command at one
 // in the background of the shell, download_file how to stop one midway, upload_file the
-// permissions a new file gets from one, and both together, a pipe into a pipe; and a transfers
+// permissions a new file gets from one, and, for each, both together, a pipe into a pipe, each
+// command started where its pipe is; and a transfers
 // directory that is not one fails the start.
 func TestTransferTools(t *testing.T) {
 	bundle := newBundle(t)
@@ -511,9 +512,13 @@ func TestTransferTools(t *testing.T) {
 	if tool := tools[downloadTool]; tool != nil && (!strings.Contains(tool.Description, "With remote_pipe, the source "+
 		"is a portal rather than a file") || !strings.Contains(tool.Description, "With local_pipe, the destination is a "+
 		"portal rather than a file") || !strings.Contains(tool.Description, "in the background of your shell, which "+
-		"otherwise waits on it") || !strings.Contains(tool.Description, "stop the command reading first, then cancel")) {
-		t.Errorf("expected download_file telling its portals, a command at a local pipe in the background, and how "+
-			"to stop one midway, got %q", tool.Description)
+		"otherwise waits on it") || !strings.Contains(tool.Description, "stop the command reading first, then cancel") ||
+		!strings.Contains(tool.Description, "With local_pipe and remote_pipe together, both ends are portals") ||
+		!strings.Contains(tool.Description, "Start the command reading local_path in the background of your "+
+			"shell, and the command writing into remote_path in a terminal.") || !strings.Contains(tool.Description, "cancel closes "+
+		"both, deleting both pipes: to stop midway, stop the command reading first, then cancel.")) {
+		t.Errorf("expected download_file telling its portals, a command at a local pipe in the background, how to "+
+			"stop one midway, and a pipe into a pipe, got %q", tool.Description)
 	}
 	if tool := tools[uploadTool]; tool != nil && (!strings.Contains(tool.Description, "With remote_pipe, the "+
 		"destination is a portal rather than a file") || !strings.Contains(tool.Description, "stop the command reading "+

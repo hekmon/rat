@@ -6,13 +6,14 @@ import (
 )
 
 // A portal with a local pipe: download_file with local_pipe copies a remote file into a named pipe
-// rat makes at local_path, for a command of the agent to read; upload_file with local_pipe copies
-// what a command of the agent writes into such a pipe to a remote file, or, with remote_pipe too,
-// into a pipe ratd makes, for a command of the agent to read there: a pipe into a pipe (see
-// pipes-contract.draft.md, and runDownloadIntoPipe, runUploadFromPipe and runUploadPipeToPipe in
-// localpipe_unix.go for how they run). This file holds what every system rat is built for needs of
-// them, the texts the job machinery tells; the pipe itself is Unix only (package pipe), Windows
-// refusing local_pipe (see localpipe_other.go).
+// rat makes at local_path, for a command of the agent to read, or, with remote_pipe too, what a
+// command of the agent writes into a pipe ratd makes; upload_file with local_pipe copies what a
+// command of the agent writes into such a pipe to a remote file, or, with remote_pipe too, into a
+// pipe ratd makes, for a command of the agent to read there. Both pipes together make a pipe into a
+// pipe, one each way (see pipes-contract.draft.md, and runDownloadIntoPipe, runUploadFromPipe and
+// runUploadPipeToPipe in localpipe_unix.go for how they run). This file holds what every system rat
+// is built for needs of them, the texts the job machinery tells; the pipe itself is Unix only
+// (package pipe), Windows refusing local_pipe (see localpipe_other.go).
 
 // downloadLocalPipeDescription tells, after downloadPortalDescription, what download_file does
 // with local_pipe: the command reading runs in the background of the shell, which otherwise waits
@@ -26,6 +27,17 @@ const downloadLocalPipeDescription = " With local_pipe, the destination is a por
 	"its input: its exit status tells what it made of it. To stop midway, stop the command reading first, then " +
 	"cancel: cancel closes the portal, deleting the pipe, a command still reading it seeing the end of its input " +
 	"on a stream that is not whole."
+
+// downloadPipeToPipeDescription tells, after downloadLocalPipeDescription, what download_file does
+// with both local_pipe and remote_pipe: two commands to start, each where its pipe is; cancel
+// closing both; to stop midway, the command reading goes first, a close ending its input (Q2).
+const downloadPipeToPipeDescription = " With local_pipe and remote_pipe together, both ends are portals: rat creates " +
+	"a named pipe at remote_path on the machine of the terminals, and another at local_path on your machine " +
+	"(nothing may exist at either, their directories must), and what a command writes into the first is what a " +
+	"command reads from the second. Start the command reading local_path in the background of your shell, and the " +
+	"command writing into remote_path in a terminal. Done means all that was written was delivered into the local " +
+	"pipe and its end closed. cancel closes both, deleting both pipes: to stop midway, stop the command reading " +
+	"first, then cancel."
 
 // uploadLocalPipeDescription tells, after uploadPortalDescription, what upload_file does with
 // local_pipe: the command writing runs in the background of the shell, which otherwise waits on
@@ -54,7 +66,8 @@ const uploadPipeToPipeDescription = " With local_pipe and remote_pipe together, 
 
 // localPipeReadyText tells the portal of j, with a local pipe, open: the pipe made at its full
 // path (Q14), nothing flowed, the command at it, reading for a download, writing for an upload, the
-// agent's to start, in the background of its shell.
+// agent's to start, in the background of its shell; with a remote pipe too, the command at each
+// pipe, the remote one in a terminal.
 func (t *transfers) localPipeReadyText(j *job) string {
 	if j.request.upload() && j.request.remotePipe {
 		// two pipes, two commands: each named where it runs, the local pipe by its full path
@@ -64,6 +77,15 @@ func (t *transfers) localPipeReadyText(j *job) string {
 			"writing into %[1]s in the background of your shell, which otherwise waits on it (for example: tar -c dir > "+
 			"%[1]s &), then call %[3]s again with the same paths to follow it, or with cancel to close it.",
 			t.fullPath(j.request.local), j.request.remote, j.request.tool)
+	}
+	if j.request.remotePipe {
+		// the same, the other way
+		return fmt.Sprintf("The portal is open: %[1]s is a pipe on the machine of the terminals, and %[2]s a pipe on "+
+			"your machine; what a command writes into %[1]s is what a command reads from %[2]s, and nothing has flowed "+
+			"yet. Start the command reading %[2]s in the background of your shell, which otherwise waits on it (for "+
+			"example: tar -x < %[2]s &), and the command writing into %[1]s in a terminal (for example: tar -c dir > "+
+			"%[1]s), then call %[3]s again with the same paths to follow it, or with cancel to close it.",
+			j.request.remote, t.fullPath(j.request.local), j.request.tool)
 	}
 	if j.request.upload() {
 		return fmt.Sprintf("The portal is open: %[1]s is a pipe on your machine, and what a command writes into it is "+
@@ -83,12 +105,16 @@ func (t *transfers) localPipeReadyText(j *job) string {
 // under way after a wait, before being the bytes written into the pipe as the wait began: the bytes
 // written of the size of the file, what the command reading saw or will see before the end of its
 // input (P11), not what came from ratd; and while none was, that nothing came through yet, which
-// does not tell whether a command is at the pipe (see How a portal waits).
+// does not tell whether a command is at the pipe (see How a portal waits). From a remote pipe, the
+// bytes have no total (Q8), and a stall may be either command's.
 func localPipeProgressText(j *job, before int64) string {
 	j.syncMoved()
 	moved, size := j.moved.Load(), j.size.Load()
 	follow := fmt.Sprintf("Call %s again with the same paths to keep following it, or with cancel to close it.",
 		j.request.tool)
+	if j.request.remotePipe {
+		return pipeFromPipeProgressText(j, before, follow)
+	}
 	switch {
 	case !isReady(j):
 		return fmt.Sprintf("Still opening the portal from %s to %s. %s", j.request.remote, j.request.local, follow)
@@ -133,4 +159,27 @@ func pipeToPipeProgressText(j *job, before int64, follow string) string {
 	return fmt.Sprintf("Still sending what is written into %s into %s: %s sent so far, %s/s. The copy goes on while you "+
 		"do something else: call %s again with the same paths for the rest, or with cancel to close it.", local, remote,
 		sizeText(moved), sizeText(int64(j.rate(time.Now()))), j.request.tool)
+}
+
+// pipeFromPipeProgressText tells the progress of the portal of j, from a remote pipe into a local
+// one, still under way after a wait, before being the bytes written into the local pipe as the wait
+// began, follow telling how to go on: those bytes, with no total (Q8), what the command reading saw
+// or will see before the end of its input (P11); and while none was, that nothing came through yet,
+// which tells neither whether a command writes nor whether one reads (see How a portal waits).
+func pipeFromPipeProgressText(j *job, before int64, follow string) string {
+	moved, local, remote := j.moved.Load(), j.request.local, j.request.remote
+	switch {
+	case !isReady(j):
+		return fmt.Sprintf("Still opening the portal from %s to %s. %s", remote, local, follow)
+	case moved == 0:
+		return fmt.Sprintf("The portal from %s to %s is open, and nothing came through yet. %s", remote, local, follow)
+	case moved == before:
+		return fmt.Sprintf("The portal from %s to %s is open: %s written into %s so far, and nothing moved in the last %d "+
+			"seconds, which a command reading %s slowly or none reading it, or a command writing into %s slowly or none "+
+			"writing, would show. %s", remote, local, sizeText(moved), local,
+			int(transferWait.Round(time.Second).Seconds()), local, remote, follow)
+	}
+	return fmt.Sprintf("Still copying what is written into %s into the pipe %s: %s written, %s/s. The copy goes on while "+
+		"you do something else: call %s again with the same paths for the rest, or with cancel to close it.", remote,
+		local, sizeText(moved), sizeText(int64(j.rate(time.Now()))), j.request.tool)
 }

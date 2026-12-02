@@ -138,8 +138,8 @@ func TestRealRatdLocalPipe(t *testing.T) {
 
 // TestRealRatdLocalPipeRefused guards the openings refused, leaving everything as it was (P1, P2):
 // something at the local path (a file, a directory, a pipe, which a rat killed would leave, Q9,
-// kept); its directory missing, none created; overwrite, an option of a file; remote_pipe with it;
-// a path naming a directory by its form; and the remote file missing, refused by ratd once the pipe
+// kept); its directory missing, none created; overwrite, an option of a file; a path naming a
+// directory by its form; and the remote file missing, refused by ratd once the pipe
 // was made, which is then removed.
 func TestRealRatdLocalPipeRefused(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-localpipeno")
@@ -166,8 +166,6 @@ func TestRealRatdLocalPipeRefused(t *testing.T) {
 			"directory. Its directory must exist: none is made for a pipe."},
 		{"overwrite", "out.pipe", map[string]any{"overwrite": true}, "overwrite means nothing with local_pipe: rat " +
 			"makes the pipe at local_path, where nothing may exist. Call download_file again without it."},
-		{"remote_pipe", "out.pipe", map[string]any{"remote_pipe": true}, "download_file does not take local_pipe and " +
-			"remote_pipe together yet: one end of its copy must be a file."},
 		{"a directory by its form", "sub/", nil, `local_path "sub/" names a directory: give the name of the pipe to ` +
 			"make in it."},
 	} {

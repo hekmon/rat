@@ -137,8 +137,7 @@ func TestRealRatdPipeToPipeEmpty(t *testing.T) {
 // (P1, P2): something at the remote path, told at once though nobody writes into the local pipe
 // (ratd's refusal not waiting for a body nobody writes yet), the pipe made then deleted; a missing
 // remote directory, none made; something at the local path, ratd never asked, nothing made at the
-// remote path; overwrite or in_place, which mean nothing for a pipe; and download_file, which does
-// not take both pipes.
+// remote path; overwrite or in_place, which mean nothing for a pipe.
 func TestRealRatdPipeToPipeRefused(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipetopipeno")
 	tr := inProcess(t, tt, tt.local)
@@ -176,9 +175,6 @@ func TestRealRatdPipeToPipeRefused(t *testing.T) {
 		{"in_place", uploadTool, pipeToPipeArgs(remote, map[string]any{"in_place": true}), "overwrite and in_place " +
 			"mean nothing with remote_pipe: rat makes the pipe at remote_path, where nothing may exist. Call upload_file " +
 			"again without them."},
-		{"download_file", downloadTool, map[string]any{"local_path": "in.pipe", "remote_path": remote, "local_pipe": true,
-			"remote_pipe": true}, "download_file does not take local_pipe and remote_pipe together yet: one end of its " +
-			"copy must be a file."},
 	} {
 		if text, isError := callTold(t, tr, context.Background(), tc.tool, tc.args); !isError || text != tc.text {
 			t.Errorf("%s: expected the refusal %q, got %v: %q", tc.what, tc.text, isError, text)

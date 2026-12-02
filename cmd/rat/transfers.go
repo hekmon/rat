@@ -96,8 +96,8 @@ type downloadInput struct {
 	LocalPath  string `json:"local_path" jsonschema:"where to write it, within the transfers directory: relative to it, or absolute"`
 	Overwrite  bool   `json:"overwrite,omitempty" jsonschema:"true replaces an existing file; false, the default, refuses it"`
 	Cancel     bool   `json:"cancel,omitempty" jsonschema:"true stops the transfer of these paths under way, leaving the destination as it was, unless too late"`
-	RemotePipe bool   `json:"remote_pipe,omitempty" jsonschema:"true makes remote_path a named pipe, created on the machine of the terminals where nothing exists yet, and copies what a command of yours writes into it: see the description"`
-	LocalPipe  bool   `json:"local_pipe,omitempty" jsonschema:"true makes local_path a named pipe, created on your machine where nothing exists yet, and copies the remote file into it for a command of yours to read: see the description"`
+	RemotePipe bool   `json:"remote_pipe,omitempty" jsonschema:"true makes remote_path a named pipe, created on the machine of the terminals where nothing exists yet, and copies what a command of yours writes into it (with local_pipe, into your pipe): see the description"`
+	LocalPipe  bool   `json:"local_pipe,omitempty" jsonschema:"true makes local_path a named pipe, created on your machine where nothing exists yet, and copies the remote file into it for a command of yours to read (with remote_pipe, what a command writes into the remote pipe): see the description"`
 }
 
 // transferDescription tells what both tools do, after their first sentence: dir is the transfers
@@ -156,8 +156,9 @@ type transferRequest struct {
 	// (connect.DownloadOptions), the destination of an upload (connect.StartPipeUpload)
 	remotePipe bool
 	// localPipe makes the local end a pipe rat makes, a portal: the destination of a download of a
-	// remote file (see runDownloadIntoPipe), the source of an upload into a remote file (see
-	// runUploadFromPipe) or, with remotePipe, into a remote pipe (see runUploadPipeToPipe)
+	// remote file or, with remotePipe, of a remote pipe (see runDownloadIntoPipe), the source of an
+	// upload into a remote file (see runUploadFromPipe) or, with remotePipe, into a remote pipe (see
+	// runUploadPipeToPipe)
 	localPipe bool
 }
 
@@ -266,7 +267,8 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 			uploadPortalDescription + uploadLocalPipeDescription + uploadPipeToPipeDescription,
 			reflect.TypeFor[uploadInput]()},
 		{downloadTool, "Copy a file from the machine of the terminals to your filesystem, by path.", "the remote file",
-			"", downloadPortalDescription + downloadLocalPipeDescription, reflect.TypeFor[downloadInput]()},
+			"", downloadPortalDescription + downloadLocalPipeDescription + downloadPipeToPipeDescription,
+			reflect.TypeFor[downloadInput]()},
 	} {
 		schema, err := jsonschema.ForType(tool.input, &jsonschema.ForOptions{})
 		if err != nil {
@@ -413,9 +415,6 @@ func (t *transfers) request(tool string, arguments json.RawMessage) (transferReq
 		// what they choose for a file replaced, a pipe made where nothing is has no use for
 		return q, "overwrite and in_place mean nothing with remote_pipe: rat makes the pipe at remote_path, where " +
 			"nothing may exist. Call upload_file again without them."
-	case !q.upload() && q.localPipe && q.remotePipe:
-		return q, "download_file does not take local_pipe and remote_pipe together yet: one end of its copy must be " +
-			"a file."
 	case !q.upload() && q.localPipe && q.overwrite:
 		// P1: an option of a file, where it would apply to a pipe made where nothing is; those of an
 		// upload from a local pipe are the remote file's (P7)
@@ -825,7 +824,7 @@ type job struct {
 	// broken is closed once the portal of the job is broken, brokenText set before: its link cut or
 	// its source failing, the end of its destination pipe kept open (P5), the job not ended. The job
 	// is the holder of that end until a cancel closes it or rat stops (see runDownloadIntoPipe).
-	// Never closed but for a local pipe.
+	// Never closed but for a download into a local pipe, from a remote file or a remote pipe.
 	broken     chan struct{}
 	brokenText string
 	// moving, when set (before ready is closed), brings moved up to the bytes written into a local
@@ -1406,6 +1405,9 @@ func (w countedWriter) Write(p []byte) (int, error) {
 // directories, the second look and the temporary file, and only then is the job ready (see await),
 // nothing having flowed. A failure in between closes the download, cutting the link, which ratd
 // takes as the end of the portal, deleting its pipe.
+//
+// A local pipe (local_pipe), from a remote file or, with remote_pipe, from a remote pipe, is run by
+// runDownloadIntoPipe.
 func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool) {
 	if j.request.localPipe {
 		return t.runDownloadIntoPipe(ctx, j)
