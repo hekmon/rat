@@ -50,16 +50,18 @@ func (t *transfers) pumpOpens(p *pipe.Pipe) {
 //     or rat stops.
 //   - A cancel, or rat stopping (Q5), closes the side of rat at once, whatever the command does
 //     (P12): the read of the body cut by ctx first, then closing set, the other end opened only if
-//     no command had, the name removed before any end is closed (P9), then the pump's end awaited,
-//     then the ends closed, the command seeing the end of its input after the bytes told (Q2). From
-//     a remote pipe, a cancel asks ratd to close first, then cuts ctx (see closeOnCancel): ratd's
-//     trailer of that close, read before the cut, is a close too, never a break.
+//     the pump had not passed its open, a command it never saw then looked for (see
+//     pipe.Pipe.OtherEnd), the name removed before any end is closed (P9), then the pump's end
+//     awaited, then the ends closed, the command seeing the end of its input after the bytes told
+//     (Q2). From a remote pipe, a cancel asks ratd to close first, then cuts ctx (see
+//     closeOnCancel): ratd's trailer of that close, read before the cut, is a close too, never a
+//     break.
 //
 // ctx is the context of the job, which a cancel and rat stopping end; it is also the context of the
 // request to ratd, whose body a read then stops waiting for.
 func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bool, bool) {
 	q := j.request
-	p := pipe.New(t.fullPath(q.local))
+	p := pipe.New(t.fullPath(q.local), pipe.PumpWrites)
 	if refused := t.makePipe(p, q.local); refused != "" {
 		return refused, true, false
 	}
@@ -343,7 +345,7 @@ func readingCommandText(p *pipe.Pipe, end pipe.End) string {
 // cancel), while rat stopping cuts it whatever was sent (see connect.UploadStream).
 func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool, bool) {
 	q := j.request
-	p := pipe.New(t.fullPath(q.local))
+	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
 	if refused := t.makePipe(p, q.local); refused != "" {
 		return refused, true, false
 	}
@@ -560,7 +562,7 @@ func writingCommandText(j *job, p *pipe.Pipe, reached, closedByCommand bool, wha
 // (see closeOnCancel), and rat stopping cuts it, whatever was sent.
 func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bool, bool) {
 	q := j.request
-	p := pipe.New(t.fullPath(q.local))
+	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
 	if refused := t.makePipe(p, q.local); refused != "" {
 		return refused, true, false
 	}
@@ -686,11 +688,12 @@ func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, 
 // leaveSourcePipe leaves the pump of p, a source pipe, the upload it writes into having returned,
 // its body closed, which takes the pump out of a write into it: closing set, the other end opened,
 // which releases the pump waiting in its open, the name removed, then a byte written, which
-// releases a read of the pipe waiting, then the pump's end awaited and the other end closed, as
-// ratd leaves its own (see leave in cmd/ratd/portals.go). It returns how the pump ended, the caller
-// closing its end; or, the other end out of reach (the pipe removed by someone else, Q16), the pump
-// abandoned, closing its own end once it ends, false then unless it had ended already: a cancel and
-// a stop never wait for a command.
+// releases a read of the pipe waiting, then the pump's end awaited and the other end closed, which
+// looks for a command the pump never saw (see pipe.Other.Close), as ratd leaves its own (see leave
+// in cmd/ratd/portals.go). It returns how the pump ended, the caller closing its end; or, the other
+// end out of reach (the pipe removed by someone else, Q16), the pump abandoned, closing its own end
+// once it ends, false then unless it had ended already: a cancel and a stop never wait for a
+// command.
 func (t *transfers) leaveSourcePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool) {
 	p.SetClosing()
 	other := p.OtherEnd()
@@ -754,16 +757,17 @@ func (t *transfers) removePipe(p *pipe.Pipe) {
 }
 
 // leavePipe leaves the pump of p, the context of its request ended, a read of the body then
-// returning: closing set, the other end opened if no command had opened the pipe, which releases the
-// pump waiting in its open, the name removed, then the pump's end awaited and the other end closed.
+// returning: closing set, the other end opened if the pump had not passed its open, which releases
+// the pump waiting in its open and looks for a command it never saw (see pipe.Pipe.OtherEnd), the
+// name removed, then the pump's end awaited and the other end closed.
 // It returns how the pump ended, the caller closing its end; or, the other end out of reach (the
 // pipe removed by someone else, Q16), the pump abandoned, closing its own end once it ends, false
 // then unless it had ended already: a cancel and a stop never wait for a command.
 func (t *transfers) leavePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool) {
 	p.SetClosing()
-	// closing set, opened is final: the pump sets it only while closing is not
+	// closing set, past its open is final: the pump sets it only while closing is not
 	var other *pipe.Other
-	if !p.Opened() {
+	if !p.PastOpen() {
 		if other = p.OtherEnd(); other == nil {
 			t.removePipe(p)
 			t.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",

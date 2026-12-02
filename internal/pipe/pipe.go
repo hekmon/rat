@@ -23,14 +23,20 @@ var ErrTaken = errors.New("not the pipe made")
 // runs and leaves it.
 type Pipe struct {
 	path string
+	// way tells whether the pump reads the pipe or writes into it, which tells how a leave looks
+	// for a command (see OtherEnd)
+	way Way
 	// made is the pipe as made, told apart from what may take its path later
 	made fs.FileInfo
 	// unpin lets go of what keeps made the pipe at its path alone (see Pin)
 	unpin func()
-	// opened tells a command opened the pipe; moved counts the bytes copied, read from the pipe or
-	// written into it: what the command saw, or will see before the end of its input
-	opened atomic.Bool
-	moved  atomic.Int64
+	// pastOpen tells the pump opened its end while closing was not set: a command opened the pipe,
+	// and the pump no longer waits in its open. seen tells a leave found a command the pump never
+	// saw, by a look at the pipe (see OtherEnd). moved counts the bytes copied, read from the pipe or
+	// written into it: what the command saw, or will see before the end of its input.
+	pastOpen atomic.Bool
+	seen     atomic.Bool
+	moved    atomic.Int64
 	// mu guards abandoned and the io.Reader or io.Writer, which the pump reads or writes under it
 	mu sync.Mutex
 	// closing tells the pump to leave: from then on it touches neither the io.Reader or io.Writer
@@ -41,10 +47,23 @@ type Pipe struct {
 	abandoned bool
 }
 
-// New returns the pipe to make at path, nothing made yet: its counters read zero, Unpin does
-// nothing, and Make is the next step.
-func New(path string) *Pipe {
-	return &Pipe{path: path, unpin: func() {}}
+// Way is what the pump of a pipe does with it, which a leave needs to look for a command the pump
+// never saw (see OtherEnd).
+type Way int
+
+const (
+	// PumpReads is a pipe its pump reads (Pump), a command writing into it.
+	PumpReads Way = iota
+	// PumpWrites is a pipe its pump writes into (PumpInto), a command reading it.
+	PumpWrites
+)
+
+// New returns the pipe to make at path, which its pump reads or writes into as way tells, nothing
+// made yet: its counters read zero, Unpin does nothing, and Make is the next step. way must be what
+// the pump run on it does (Pump: PumpReads; PumpInto: PumpWrites): a leave looks for a command by
+// it.
+func New(path string, way Way) *Pipe {
+	return &Pipe{path: path, way: way, unpin: func() {}}
 }
 
 // Path returns the path of p.
@@ -52,10 +71,19 @@ func (p *Pipe) Path() string {
 	return p.path
 }
 
-// Opened tells whether a command opened p, its pump having opened its end while closing was not
-// set: final once closing is set.
+// Opened tells whether a command opened p: its pump opened its end (PastOpen), or a leave found one
+// by a look at the pipe (see OtherEnd and Other.Close). Final once a leave closed the other end,
+// or abandoned the pump without one, or, the pump past its open, once closing is set. A command a
+// leave can not see is told as none: see the doc of the package.
 func (p *Pipe) Opened() bool {
-	return p.opened.Load()
+	return p.pastOpen.Load() || p.seen.Load()
+}
+
+// PastOpen tells whether the pump of p opened its end while closing was not set: final once
+// closing is set. False, the pump may still wait in its open, which only the other end releases
+// (see OtherEnd), and a command may have opened the pipe all the same, which Opened tells.
+func (p *Pipe) PastOpen() bool {
+	return p.pastOpen.Load()
 }
 
 // Moved returns the bytes the pump copied, read from p or written into it: what the command saw,
@@ -126,7 +154,7 @@ func (p *Pipe) openEnd(flag int) (*os.File, *End) {
 	if p.closing.Load() {
 		return nil, &End{File: file, Left: true}
 	}
-	p.opened.Store(true)
+	p.pastOpen.Store(true)
 	return file, nil
 }
 
@@ -339,45 +367,106 @@ func (p *Pipe) Abandon(ended chan End) (End, bool) {
 	}
 }
 
-// Other is the other end of a pipe, opened by OtherEnd to release a pump waiting.
+// Other is the other end of a pipe, opened by OtherEnd to release a pump waiting, and, for a pipe
+// its pump reads, an end watching for a command the pump never saw (see Close).
 type Other struct {
-	fd int
+	pipe *Pipe
+	fd   int
+	// watch is an end opened for reading without blocking, -1 if none: a pipe its pump writes into,
+	// or the open failing
+	watch int
 }
 
 // OtherEnd opens the other end of p, for reading and writing without blocking, which releases the
 // open of the pump, and returns it, or nil if it could not reach it: only the pipe made, looked at
 // by its path before it is opened, another pipe put there not being opened even for an instant (it
 // would let a command waiting at it in, then end its input), and checked once opened, the path
-// possibly taken in between. The caller closes it once the pump ended, or abandons a pump it can
-// not reach (see the doc of the package).
+// possibly taken in between. closing must be set. The caller closes it once the pump ended, or
+// abandons a pump it can not reach (see the doc of the package).
+//
+// The pump not past its open, it also looks for a command the pump never saw, Opened telling it
+// from then on. A pipe its pump writes into is opened for writing without blocking first, by its
+// path with the same care: that open succeeds only while a command has the pipe open for reading.
+// For a pipe its pump reads, an end watching it is opened for reading without blocking, which
+// Close reads (see Close), and nil is not returned for that end alone failing, the look then not
+// made.
 func (p *Pipe) OtherEnd() *Other {
-	if info, err := os.Lstat(p.path); err != nil || !os.SameFile(info, p.made) {
+	if p.way == PumpWrites && !p.pastOpen.Load() {
+		if fd, ok := p.openMade(unix.O_WRONLY); ok {
+			p.seen.Store(true)
+			_ = unix.Close(fd)
+		}
+	}
+	fd, ok := p.openMade(unix.O_RDWR)
+	if !ok {
 		return nil
 	}
-	fd, err := unix.Open(p.path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	o := &Other{pipe: p, fd: fd, watch: -1}
+	if p.way == PumpReads && !p.pastOpen.Load() {
+		if watch, ok := p.openMade(unix.O_RDONLY); ok {
+			o.watch = watch
+		}
+	}
+	return o
+}
+
+// openMade opens p by its path for flag, without blocking, and returns the descriptor, or false if
+// the path does not name the pipe made: looked at before the open, another pipe put there not being
+// opened even for an instant, and checked once opened, the path possibly taken in between.
+func (p *Pipe) openMade(flag int) (int, bool) {
+	if info, err := os.Lstat(p.path); err != nil || !os.SameFile(info, p.made) {
+		return -1, false
+	}
+	fd, err := unix.Open(p.path, flag|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil
+		return -1, false
 	}
 	var opened unix.Stat_t
 	made, ok := p.made.Sys().(*syscall.Stat_t)
 	if unix.Fstat(fd, &opened) != nil || !ok || uint64(opened.Dev) != uint64(made.Dev) ||
 		uint64(opened.Ino) != uint64(made.Ino) {
 		_ = unix.Close(fd)
-		return nil
+		return -1, false
 	}
-	return &Other{fd: fd}
+	return fd, true
 }
 
 // Release writes a byte into the pipe, which a read of Pump waiting for data takes, and leaves,
-// closing set before, the byte never copied; an open, or a pipe full (the pump not waiting in a
-// read then), leaves it in the pipe, deleted with it.
+// closing set before, the byte never copied. It writes nothing while the pump is not past its
+// open: the pump then leaves at its open without reading, and the byte would stay in the pipe,
+// which Close would take for a command's. A pipe full (the pump not waiting in a read then) leaves
+// it in the pipe, deleted with it.
 func (o *Other) Release() {
+	if !o.pipe.pastOpen.Load() {
+		return
+	}
 	_, _ = unix.Write(o.fd, []byte{0})
 }
 
-// Close closes o.
+// Close closes o, once the pump ended or was abandoned. For a pipe its pump reads, the pump not
+// past its open, it then looks at the pipe through the watching end, no writing end of the process
+// left: a byte to read, or a read that would wait, tells a command wrote into the pipe, or holds it
+// open for writing, Opened telling it from then on; the end of the input tells none, or one that
+// left without writing.
 func (o *Other) Close() {
 	_ = unix.Close(o.fd)
+	if o.watch < 0 {
+		return
+	}
+	if !o.pipe.pastOpen.Load() {
+		var n int
+		var err error
+		for {
+			n, err = unix.Read(o.watch, make([]byte, 1))
+			if !errors.Is(err, unix.EINTR) {
+				break
+			}
+		}
+		if n > 0 || errors.Is(err, unix.EAGAIN) {
+			o.pipe.seen.Store(true)
+		}
+	}
+	_ = unix.Close(o.watch)
 }
 
 // Remove deletes p, if its path still names it: another file put there is not p's to delete. It

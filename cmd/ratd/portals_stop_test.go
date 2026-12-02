@@ -104,7 +104,7 @@ func TestPortalUploadStopTold(t *testing.T) {
 			})
 			if phase == "copying" {
 				r := openReader(t, path)
-				eventually(t, "ratd opening its end of the pipe", func() bool { return portalAt().pipe.Opened() })
+				eventually(t, "ratd opening its end of the pipe", func() bool { return portalAt().pipe.PastOpen() })
 				if _, err := send.Write([]byte("begin")); err != nil {
 					t.Fatal(err)
 				}

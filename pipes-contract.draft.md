@@ -157,7 +157,10 @@ aside, which tells that ratd's side is not known.
   answer telling that no command had opened it. The system does that, between finding the name
   and waiting at the pipe, and nothing a portal does reaches that command: it is stopped in its
   shell or its terminal. Measured on a local pipe of rat, for an open issued 100 to 400 µs after
-  the `cancel`; not seen on Linux in 1,700 tries.
+  the `cancel`; not seen on Linux in 1,700 tries. A close looks at the pipe for a command its side
+  never saw: a command reading the pipe that arrives between that look and the deletion of the
+  name is given the end of its input, and told as none. A command that opened the pipe for
+  writing and left without writing leaves nothing to find: told as none too.
 
 **For the descriptions of the tools**, not promises: a command at a local pipe runs in the
 background of the agent's shell, which otherwise waits on it; to stop a stream midway, stop the

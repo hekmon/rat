@@ -740,3 +740,95 @@ func TestLocalPipeLeftBeforePumpOpens(t *testing.T) {
 		expectNothingLeft(t, tr.dir)
 	})
 }
+
+// TestLocalPipeCommandBeforePumpOpens guards a command that opened the pipe of a portal while its
+// pump had not opened its end yet, the portal then left: rat finds it as it leaves (P11), and tells
+// what that command saw, never that no command had opened the pipe. A command reading a download
+// sees the end of its input, after nothing written; the bytes a command wrote into an upload, let in
+// by the leave itself, are told not read.
+func TestLocalPipeCommandBeforePumpOpens(t *testing.T) {
+	gone := func(t *testing.T, tr *transfers, name string) {
+		t.Helper()
+		waitUntil(t, "the name of the pipe deleted", func() bool {
+			_, err := os.Lstat(filepath.Join(tr.dir, name))
+			return errors.Is(err, fs.ErrNotExist)
+		})
+	}
+	t.Run("a download canceled", func(t *testing.T) {
+		content := bytes.Repeat([]byte("x"), 1000)
+		tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+			fileHeaders(w, len(content))
+			_, _ = w.Write(content)
+		})
+		reached, release := holdPumpAtOpening(t, tr)
+		args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+		if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+			t.Fatalf("expected the portal ready, got %q", text)
+		}
+		returnsSoon(t, "the pump about to open its end", reached)
+		c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+		args["cancel"] = true
+		answered := make(chan struct{})
+		var text string
+		var isError bool
+		go func() {
+			defer close(answered)
+			text, isError = callTold(t, tr, context.Background(), downloadTool, args)
+		}()
+		gone(t, tr, "out.pipe")
+		release()
+		returnsSoon(t, "the cancel", answered)
+		if want := "Closed the portal from /remote/src.bin to out.pipe: the pipe is deleted. A command still reading " +
+			"it saw the end of its input after 0 B of "; isError || !strings.HasPrefix(text, want) {
+			t.Errorf("expected the command told, got %v: %q, expected it to begin with %q", isError, text, want)
+		}
+		if state := c.state(); state != "end" {
+			t.Errorf("expected the command to see the end of its input, got %s", state)
+		}
+		expectNothingLeft(t, tr.dir)
+	})
+	t.Run("an upload refused by ratd", func(t *testing.T) {
+		refuse := make(chan struct{})
+		tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusContinue)
+			select {
+			case <-refuse:
+			case <-r.Context().Done():
+				return
+			}
+			noSpace(w)
+		})
+		reached, release := holdPumpAtOpening(t, tr)
+		openUploadPipe(t, tr, "/remote/dst.bin", nil)
+		returnsSoon(t, "the pump about to open its end", reached)
+		// the command waits in its open, no end of rat's opened, until the leave lets it in
+		wrote := make(chan error, 1)
+		go func() {
+			w, err := os.OpenFile(filepath.Join(tr.dir, "in.pipe"), os.O_WRONLY, 0)
+			if err == nil {
+				_, err = w.Write([]byte("begin"))
+				_ = w.Close()
+			}
+			wrote <- err
+		}()
+		close(refuse)
+		gone(t, tr, "in.pipe")
+		select {
+		case err := <-wrote:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the command was never let in")
+		}
+		release()
+		returnsSoon(t, "the upload", onlyJob(t, tr).done)
+		text, isError := callTold(t, tr, context.Background(), uploadTool, uploadPipeArgs("/remote/dst.bin", nil))
+		if !isError || !strings.HasPrefix(text, "Writing /remote/dst.bin failed: no space left on device.") ||
+			!strings.Contains(text, " The pipe is deleted. The command writing into it gets a broken pipe at its "+
+				"next write, after 0 B read from it.") {
+			t.Errorf("expected ratd's refusal told, then the command, got %v: %q", isError, text)
+		}
+		expectNothingLeft(t, tr.dir)
+	})
+}

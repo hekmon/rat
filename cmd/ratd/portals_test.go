@@ -501,3 +501,94 @@ func TestPortalPipeDeletedByOther(t *testing.T) {
 		t.Errorf("expected nothing made again at %s, got %v", path, err)
 	}
 }
+
+// TestPortalCommandBeforePumpOpens guards a command that opened the pipe of a download while its
+// pump had not opened its end yet, the portal then closed: ratd finds it as it packs up (P11), and
+// the close tells the broken pipe that command gets, after nothing copied, never that no command
+// had opened the pipe. The command is let in by the close itself, before the pump reaches its
+// open, which then finds no pipe: one that wrote and left is found by its bytes, one that still
+// holds the pipe by its end, and that one then gets the broken pipe told.
+func TestPortalCommandBeforePumpOpens(t *testing.T) {
+	for _, holds := range []bool{false, true} {
+		name := "it wrote and left"
+		if holds {
+			name = "it holds the pipe"
+		}
+		t.Run(name, func(t *testing.T) {
+			entered, hold := make(chan struct{}), make(chan struct{})
+			pumpOpening = func(string) {
+				close(entered)
+				<-hold
+			}
+			// restored once the pump took the hook, for the race detector to see it read before
+			t.Cleanup(func() {
+				<-entered
+				pumpOpening = func(string) {}
+			})
+			pt := startPortals(t)
+			path := filepath.Join(pt.home, "out.pipe")
+			resp, _ := pt.open(t, pt.alice, path)
+			made := expectPipe(t, path)
+			<-entered
+			// the command waits in its open, no end of ratd's opened, until the close lets it in
+			in, write, wrote := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			if !holds {
+				close(write)
+			}
+			go func() {
+				w, err := os.OpenFile(path, os.O_WRONLY, 0)
+				if err == nil {
+					close(in)
+					<-write
+					_, err = w.Write([]byte("begin"))
+					_ = w.Close()
+				}
+				wrote <- err
+			}()
+			type answer struct {
+				resp *http.Response
+				text string
+			}
+			answered := make(chan answer, 1)
+			go func() {
+				closed, text := pt.closePortal(t, pt.alice, path)
+				answered <- answer{closed, text}
+			}()
+			eventually(t, "the pipe deleted", func() bool {
+				_, err := os.Lstat(path)
+				return errors.Is(err, fs.ErrNotExist)
+			})
+			select {
+			case <-in:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the command was never let in")
+			}
+			if !holds {
+				if err := <-wrote; err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(hold)
+			var closed answer
+			select {
+			case closed = <-answered:
+			case <-time.After(40 * time.Second):
+				t.Fatal("the close was never answered")
+			}
+			if want := "Closed the portal at " + path + " after 0 B: the pipe is deleted, and the command writing into " +
+				"it gets a broken pipe at its next write."; closed.resp.StatusCode != http.StatusOK || closed.text != want {
+				t.Errorf("expected the command told, got %s: %q, expected %q", closed.resp.Status, closed.text, want)
+			}
+			if holds {
+				close(write)
+				if err := <-wrote; !errors.Is(err, syscall.EPIPE) {
+					t.Errorf("expected a broken pipe at the next write of the command, got %v", err)
+				}
+			}
+			if _, err := readBody(t, resp.Body); err != nil {
+				t.Errorf("expected the body ended, got %v", err)
+			}
+			expectPacked(t, path, made)
+		})
+	}
+}

@@ -175,7 +175,7 @@ func (pt *portalTest) waitOpened(t *testing.T, path string) {
 	t.Helper()
 	eventually(t, "ratd opening its end of the pipe", func() bool {
 		p := pt.portalAt(path)
-		return p != nil && p.pipe.Opened()
+		return p != nil && p.pipe.PastOpen()
 	})
 }
 
@@ -772,5 +772,61 @@ func TestPortalUploadPipeFailing(t *testing.T) {
 	close(hold)
 	sendBody(send, []byte("data"))
 	expectTrailer(t, resp, "Writing the pipe "+path+" failed: no such file or directory.")
+	expectPacked(t, path, made)
+}
+
+// TestPortalUploadCommandBeforePumpOpens guards a command that opened the pipe of an upload for
+// reading while its pump had not opened its end yet, the portal then closed: ratd finds it as it
+// packs up (P11), and the close tells that command saw the end of its input after nothing written,
+// never that no command had opened the pipe; the command sees that end.
+func TestPortalUploadCommandBeforePumpOpens(t *testing.T) {
+	entered, hold := make(chan struct{}), make(chan struct{})
+	pumpOpening = func(string) {
+		close(entered)
+		<-hold
+	}
+	// restored once the pump took the hook, for the race detector to see it read before
+	t.Cleanup(func() {
+		<-entered
+		pumpOpening = func(string) {}
+	})
+	pt := startPortals(t)
+	path := filepath.Join(pt.home, "in.pipe")
+	resp, _ := pt.openUpload(t, pt.alice, path)
+	made := expectPipe(t, path)
+	<-entered
+	r := openReader(t, path)
+	type answer struct {
+		resp *http.Response
+		text string
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		closed, text := pt.closeUpload(t, pt.alice, path)
+		answered <- answer{closed, text}
+	}()
+	eventually(t, "the pipe deleted", func() bool {
+		_, err := os.Lstat(path)
+		return errors.Is(err, fs.ErrNotExist)
+	})
+	close(hold)
+	var closed answer
+	select {
+	case closed = <-answered:
+	case <-time.After(40 * time.Second):
+		t.Fatal("the close was never answered")
+	}
+	expected := "Closed the portal at " + path + ": the pipe is deleted. A command still reading it saw the end of " +
+		"its input after 0 B, which is not the whole stream: stop it if it still runs, and do not trust what it " +
+		"made of them."
+	if closed.resp.StatusCode != http.StatusOK || closed.text != expected {
+		t.Errorf("expected the command told, got %s: %q, expected %q", closed.resp.Status, closed.text, expected)
+	}
+	r.expectEnd()
+	if len(r.got) != 0 {
+		t.Errorf("expected nothing read, got %d bytes", len(r.got))
+	}
+	expectTrailer(t, resp, expected)
+	r.close()
 	expectPacked(t, path, made)
 }

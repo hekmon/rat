@@ -162,8 +162,13 @@ type portal struct {
 
 // newPortal returns a portal of way at path for session, not registered yet.
 func newPortal(way direction, path, session string) *portal {
-	return &portal{way: way, path: path, session: session, pipe: pipe.New(path), closeAsked: make(chan struct{}),
-		packed: make(chan struct{}), ending: endedOtherwise}
+	// a download is read from the pipe by its pump, an upload written into it
+	pumpWay := pipe.PumpReads
+	if way == upload {
+		pumpWay = pipe.PumpWrites
+	}
+	return &portal{way: way, path: path, session: session, pipe: pipe.New(path, pumpWay),
+		closeAsked: make(chan struct{}), packed: make(chan struct{}), ending: endedOtherwise}
 }
 
 // portalEnding is how a portal ended.
@@ -499,11 +504,10 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	}
 	reached := true
 	if cause != nil {
-		// closing set, opened is final: the pump sets it only while closing is not
+		// closing set, past its open is final: the pump sets it only while closing is not
 		d.stopBodyRead(p, controller)
-		opened := p.pipe.Opened()
 		var other *pipe.Other
-		if !opened {
+		if !p.pipe.PastOpen() {
 			// the pump may wait in the open of its end, which only the other end releases
 			other = p.pipe.OtherEnd()
 			reached = other != nil
@@ -521,7 +525,9 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 			endsClosing(p.path)
 			other.Close()
 		}
-		if cause == errStopping && opened {
+		// a command found by the look of the other end too (see pipe.Pipe.OtherEnd), made by now;
+		// without an end of the pump (it found no pipe, or was abandoned), nothing is there to hold
+		if cause == errStopping && p.pipe.Opened() && end.File != nil {
 			// Q5: the command reading stops with its terminal, after the door; its input is not
 			// ended before, the end of the pump kept open
 			held = true
