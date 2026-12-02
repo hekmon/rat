@@ -309,16 +309,16 @@ func TestRealRatdUploadFromPipeCancelUnused(t *testing.T) {
 	expectNoTemporaryEventually(t, tt.remote)
 }
 
-// replacePipeAtOpening has the pump of the next local pipe find, as it opens its end, a regular file
-// holding content where its pipe was: someone else took the path between ready and the open. The
-// pump is held before its open until the returned function is called, for the test to be told
-// ready first, the job otherwise ending before its first answer.
-func replacePipeAtOpening(t *testing.T, content string) (open func()) {
+// replacePipeAtOpening has the pump of a local pipe of tr, which ran no job yet, find, as it opens
+// its end, a regular file holding content where its pipe was: someone else took the path between
+// ready and the open. The pump is held before its open until the returned function is called, for
+// the test to be told ready first, the job otherwise ending before its first answer.
+func replacePipeAtOpening(t *testing.T, tr *transfers, content string) (open func()) {
 	t.Helper()
 	held := make(chan struct{})
 	var once sync.Once
 	open = func() { once.Do(func() { close(held) }) }
-	pumpOpening = func(path string) {
+	tr.pumpOpening = func(path string) {
 		<-held
 		if err := os.Remove(path); err != nil {
 			t.Error(err)
@@ -327,10 +327,8 @@ func replacePipeAtOpening(t *testing.T, content string) (open func()) {
 			t.Error(err)
 		}
 	}
-	t.Cleanup(func() {
-		open()
-		pumpOpening = func(string) {}
-	})
+	// a pump still held as the test ends would never leave
+	t.Cleanup(open)
 	return open
 }
 
@@ -341,7 +339,7 @@ func replacePipeAtOpening(t *testing.T, content string) (open func()) {
 func TestRealRatdUploadFromPipeNotThePipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-uploadpipenot")
 	tr := inProcess(t, tt, tt.local)
-	open := replacePipeAtOpening(t, "not the stream")
+	open := replacePipeAtOpening(t, tr, "not the stream")
 	remote := filepath.Join(tt.remote, "dst.bin")
 	args := uploadPipeArgs(remote, nil)
 	openUploadPipe(t, tr, remote, nil)

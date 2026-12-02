@@ -18,10 +18,12 @@ import (
 // noLocalPipes is empty on Unix, where rat makes its local pipes (see localpipe_other.go).
 const noLocalPipes = ""
 
-// pumpOpening is called with the path of a local pipe as its pump is about to open its end, the
-// portal ready: a hook for tests, which put another file at that path there, the open then finding
-// it instead of the pipe made.
-var pumpOpening = func(string) {}
+// pumpOpens is called as the pump of the local pipe p is about to open its end, the portal ready.
+func (t *transfers) pumpOpens(p *pipe.Pipe) {
+	if t.pumpOpening != nil {
+		t.pumpOpening(p.Path())
+	}
+}
 
 // runDownloadIntoPipe runs j, a download into a pipe rat makes at its local path, from a remote file
 // or, with remote_pipe, from a pipe ratd makes at its remote path (a pipe into a pipe), and tells how
@@ -99,7 +101,7 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 	close(j.ready)
 	ended := make(chan pipe.End, 1)
 	go func() {
-		pumpOpening(p.Path())
+		t.pumpOpens(p)
 		p.PumpInto(movingBody{download: download, job: j}, ended)
 	}()
 	var end pipe.End
@@ -374,7 +376,7 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 	close(j.ready)
 	ended := make(chan pipe.End, 1)
 	go func() {
-		pumpOpening(p.Path())
+		t.pumpOpens(p)
 		p.Pump(countedWriter{w: stream, job: j}, noFlush, ended)
 	}()
 	var end pipe.End
@@ -582,7 +584,7 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 	close(j.ready)
 	ended := make(chan pipe.End, 1)
 	go func() {
-		pumpOpening(p.Path())
+		t.pumpOpens(p)
 		p.Pump(countedWriter{w: stream, job: j}, noFlush, ended)
 	}()
 	waited := make(chan error, 1)

@@ -407,7 +407,7 @@ func TestRealRatdPipeToPipeRatStops(t *testing.T) {
 func TestRealRatdPipeToPipeNotThePipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipetopipenot")
 	tr := inProcess(t, tt, tt.local)
-	open := replacePipeAtOpening(t, "not the stream")
+	open := replacePipeAtOpening(t, tr, "not the stream")
 	remote := filepath.Join(tt.remote, "out.pipe")
 	openPipeToPipe(t, tr, remote)
 	j := onlyJob(t, tr)

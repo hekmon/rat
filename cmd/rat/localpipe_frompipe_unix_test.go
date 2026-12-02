@@ -487,7 +487,7 @@ func TestRealRatdPipeFromPipeLinkLost(t *testing.T) {
 func TestRealRatdPipeFromPipeNotThePipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipefrompipenot")
 	tr := inProcess(t, tt, tt.local)
-	open := replacePipeAtOpening(t, "not the stream")
+	open := replacePipeAtOpening(t, tr, "not the stream")
 	remote := filepath.Join(tt.remote, "in.pipe")
 	openPipeFromPipe(t, tr, remote)
 	j := onlyJob(t, tr)
@@ -615,6 +615,129 @@ func TestPipeFromPipeCloseTrailerFirst(t *testing.T) {
 		t.Errorf("expected the portal told closed, never broken, got %v: %q, expected %q", isError, text, want)
 	}
 	waitUntil(t, "the end of the input of the command reading", func() bool { return c.state() == "end" })
+	expectNothingLeft(t, tr.dir)
+}
+
+// TestPipeFromPipeDoneOverCancel guards a stream ending whole once a cancel was asked, ratd not
+// having answered the close yet: delivered wins. The command reading sees the end of its input at
+// once, not kept waiting for ratd's answer to a close it no longer needs, and the cancel is told too
+// late, with the stream delivered.
+func TestPipeFromPipeDoneOverCancel(t *testing.T) {
+	const k = 64 << 10
+	asked, answer := make(chan struct{}), make(chan struct{})
+	content := pipeFromPipeContent(k)
+	tr := pipeFromPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		portalHeaders(w)
+		_, _ = w.Write(content)
+		_ = http.NewResponseController(w).Flush()
+		// the stream ends whole once the close is asked, before it is answered
+		select {
+		case <-asked:
+		case <-r.Context().Done():
+		}
+	}, func(w http.ResponseWriter, r *http.Request) {
+		close(asked)
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+			return
+		}
+		// the portal ended with its stream
+		noPortalThere(w, r)
+	}, func() {})
+	openPipeFromPipe(t, tr, "/remote/in.pipe")
+	c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+	if data := c.readN(t, k); !bytes.Equal(data, content) {
+		t.Fatal("expected the stream")
+	}
+	var text string
+	var isError bool
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		text, isError = callTold(t, tr, context.Background(), downloadTool, pipeFromPipeArgs("/remote/in.pipe",
+			map[string]any{"cancel": true}))
+	}()
+	returnsSoon(t, "the close asked of ratd", asked)
+	waitUntil(t, "the end of the input of the command reading, the close not answered", func() bool {
+		return c.state() == "end"
+	})
+	close(answer)
+	returnsSoon(t, "the cancel", answered)
+	if want := "Too late to cancel: Delivered what was written into /remote/in.pipe into out.pipe (64 KiB): all of it " +
+		"was written into the local pipe, and the command reading it saw the end of its input; both pipes are deleted. " +
+		"The command writing closed its end, its exit status telling whether that was all; the exit status of the " +
+		"command reading tells what it made of it."; isError || text != want {
+		t.Errorf("expected the stream told delivered, the cancel too late, got %v: %q, expected %q", isError, text, want)
+	}
+	expectNothingLeft(t, tr.dir)
+}
+
+// TestPipeFromPipeCancelAsReaderLeaves guards the command reading found gone once a cancel was
+// asked, ratd not having answered the close yet: a close, told as one with ratd's answer for the
+// command writing (P11), and the command reading told as having left after the bytes written into
+// the local pipe, rather than as one that saw the end of its input.
+func TestPipeFromPipeCancelAsReaderLeaves(t *testing.T) {
+	const k = 64 << 10
+	asked, more, answer := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	content := pipeFromPipeContent(2 * k)
+	byRatd := "Closed the portal at /remote/in.pipe after 128 KiB: the pipe is deleted, and the command writing into " +
+		"it gets a broken pipe at its next write."
+	tr := pipeFromPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		portalHeaders(w)
+		_, _ = w.Write(content[:k])
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-more:
+		case <-r.Context().Done():
+			return
+		}
+		// written once the command reading left: the pump finds it gone
+		_, _ = w.Write(content[k:])
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}, func(w http.ResponseWriter, r *http.Request) {
+		close(asked)
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set(connect.HeaderVersion, "test")
+		http.Error(w, byRatd, http.StatusOK)
+	}, func() {})
+	openPipeFromPipe(t, tr, "/remote/in.pipe")
+	local := filepath.Join(tr.dir, "out.pipe")
+	r, err := os.Open(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, make([]byte, k)); err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	var isError bool
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		text, isError = callTold(t, tr, context.Background(), downloadTool, pipeFromPipeArgs("/remote/in.pipe",
+			map[string]any{"cancel": true}))
+	}()
+	returnsSoon(t, "the close asked of ratd", asked)
+	_ = r.Close()
+	close(more)
+	// the name goes as the pump ends (P9), before the close is answered
+	waitUntil(t, "the pump finding the command gone", func() bool {
+		_, err := os.Lstat(local)
+		return os.IsNotExist(err)
+	})
+	close(answer)
+	returnsSoon(t, "the cancel", answered)
+	if want := "Closed the portal from /remote/in.pipe to out.pipe. " + byRatd + " The local pipe out.pipe is deleted. " +
+		"The command reading it had left before the end of the stream, after 64 KiB were written into it: read why in " +
+		"its shell."; isError || text != want {
+		t.Errorf("expected the portal told closed, the command reading gone, got %v: %q, expected %q", isError, text, want)
+	}
 	expectNothingLeft(t, tr.dir)
 }
 

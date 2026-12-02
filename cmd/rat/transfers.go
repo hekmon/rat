@@ -240,6 +240,12 @@ type transfers struct {
 	running sync.WaitGroup
 	// definitions are the definitions of the two tools, added to the tool list of ratd
 	definitions []json.RawMessage
+	// pumpOpening, nil outside tests, is called with the path of a local pipe as its pump is about to
+	// open its end, the portal ready: a test puts another file at that path there, the open then
+	// finding it instead of the pipe made. Set before the first job starts, never after: a field
+	// rather than a variable of the package, which a pump outliving its test would still read while
+	// the next test writes it.
+	pumpOpening func(path string)
 }
 
 // newTransfers returns the transfers of rat between dir, an existing directory, and the ratd at

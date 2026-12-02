@@ -308,15 +308,22 @@ func TestRealRatdLocalPipeRatStops(t *testing.T) {
 
 // TestRealRatdLocalPipeRemovedByOther guards a pipe removed by someone else before any command (Q16):
 // the cancel answers at once all the same, the job never waiting for a command that can not come.
+// The pipe is removed once the pump waits in its open: removed in the instant between ready and
+// that open, the open finds no pipe and the portal ends by itself, telling so, another outcome.
 func TestRealRatdLocalPipeRemovedByOther(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-localpiperm")
 	tr := inProcess(t, tt, tt.local)
+	opening := make(chan struct{})
+	tr.pumpOpening = func(string) { close(opening) }
 	remote := filepath.Join(tt.remote, "src.bin")
 	randomFile(t, remote, 1<<20, 0o644)
 	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
 		t.Fatalf("expected the portal ready, got %q", text)
 	}
+	returnsSoon(t, "the pump about to open its end", opening)
+	// nothing tells the pump in its open, no command being there to see a writer: a pause
+	time.Sleep(200 * time.Millisecond)
 	if err := os.Remove(filepath.Join(tt.local, "out.pipe")); err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +347,7 @@ func TestRealRatdLocalPipeRemovedByOther(t *testing.T) {
 func TestRealRatdLocalPipeNotThePipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-localpipenot")
 	tr := inProcess(t, tt, tt.local)
-	open := replacePipeAtOpening(t, "not the pipe")
+	open := replacePipeAtOpening(t, tr, "not the pipe")
 	remote := filepath.Join(tt.remote, "src.bin")
 	randomFile(t, remote, 1<<20, 0o644)
 	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}

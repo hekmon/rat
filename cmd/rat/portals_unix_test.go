@@ -337,7 +337,8 @@ func TestRealRatdPipeUpload(t *testing.T) {
 
 // TestRealRatdPipeUploadStopped guards the command reading leaving before the end while rat still
 // sends: the call tells it, in ratd's words from the trailer, which reaches rat rather than a
-// connection cut, the pipe deleted.
+// connection cut, the pipe deleted. The portal ends by itself, before the call following it or
+// during it: found ended, it is told with how long ago, after the sentences expected.
 func TestRealRatdPipeUploadStopped(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipestop")
 	pipe := filepath.Join(tt.remote, "in.pipe")
@@ -354,7 +355,7 @@ func TestRealRatdPipeUploadStopped(t *testing.T) {
 	_ = r.Close()
 	text := tt.expect(t, uploadTool, args, true, "The portal from in.bin to "+pipe+" ended after ")
 	if !strings.Contains(text, " of 64 MiB sent: The command reading "+pipe+" left before the end of the stream, "+
-		"after ") || !strings.HasSuffix(text, " were written into the pipe: read why in its terminal. The pipe is "+
+		"after ") || !strings.Contains(text, " were written into the pipe: read why in its terminal. The pipe is "+
 		"deleted.") {
 		t.Errorf("expected the command told leaving, in ratd's words, got %q", text)
 	}
