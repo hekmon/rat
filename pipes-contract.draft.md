@@ -150,6 +150,14 @@ aside, which tells that ratd's side is not known.
   Until then the pipe stays and the portal is told ready; a command arriving is given what rat's
   connection held: all of a stream received whole, with its end; otherwise its beginning, then
   nothing, the portal broken. `cancel` closes it.
+- **Q23. A command arriving as a portal closes.** A close deletes the name of its pipe: a command
+  opening it at that instant finds no pipe, or is let in and given what a close gives any command
+  (P6, Q2). On macOS a third outcome exists: its open found the name just before it was deleted,
+  then waits for an other end that is closed already, at a pipe nothing can name any more, the
+  answer telling that no command had opened it. The system does that, between finding the name
+  and waiting at the pipe, and nothing a portal does reaches that command: it is stopped in its
+  shell or its terminal. Measured on a local pipe of rat, for an open issued 100 to 400 µs after
+  the `cancel`; not seen on Linux in 1,700 tries.
 
 **For the descriptions of the tools**, not promises: a command at a local pipe runs in the
 background of the agent's shell, which otherwise waits on it; to stop a stream midway, stop the
@@ -177,8 +185,9 @@ writes into an empty pipe and no longer sees a stream end. The price: a progress
 that nothing came through yet, not whether a command is there.
 
 A close takes a side out of that open by opening the other end itself for an instant, then
-closing both, the name deleted first. A command arriving at that very instant gets what a close
-asked gives any command (P6, Q2).
+closing both, the name deleted first. A command arriving at that very instant finds no pipe, or
+gets what a close asked gives any command (P6, Q2); on macOS it may be left in its open instead
+(Q23).
 
 ## The link
 
