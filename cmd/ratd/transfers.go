@@ -61,8 +61,8 @@ func (d *daemon) addTransfers(mux *http.ServeMux) {
 // transferHandler returns the handler of the transfers going way, which serve runs, writing the
 // answer itself and returning what the log line tells. It names the session by the client
 // certificate, as for an MCP request, records it in the status with the transfer in flight, tells
-// the version of ratd in every answer, cuts the transfer at once when ratd stops, and logs it in
-// one line, as a tool call: the path and the size, never the content.
+// the version of ratd in every answer, has the stop cut its connection at once (see links), and
+// logs it in one line, as a tool call: the path and the size, never the content.
 func (d *daemon) transferHandler(way direction, serve func(http.ResponseWriter, *http.Request) result) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set(connect.HeaderVersion, version.Module())
@@ -78,7 +78,7 @@ func (d *daemon) transferHandler(way direction, serve func(http.ResponseWriter, 
 		d.status.see(session, start)
 		d.status.transferStarted()
 		defer d.status.transferEnded()
-		defer d.cutOnStop(w)()
+		d.links.register(req)
 		r := serve(w, req)
 		attrs := []any{"session", session, "remote", req.RemoteAddr, "direction", way, "outcome", r.outcome.String(),
 			"duration", time.Since(start)}
@@ -88,28 +88,6 @@ func (d *daemon) transferHandler(way direction, serve func(http.ResponseWriter, 
 		}
 		d.logger.Log(context.Background(), r.level, "transfer", attrs...)
 	})
-}
-
-// cutOnStop cuts the transfer answered by w as soon as ratd stops, until the function it returns
-// is called: the reads and writes of its connection fail at once. http.Server cancels no request
-// when shutting down, it waits for them, and a transfer can last hours: it would hold the door
-// open for the whole grace, then be cut all the same. Nothing is cut before ratd serves.
-func (d *daemon) cutOnStop(w http.ResponseWriter) (release func()) {
-	if d.stopping == nil {
-		return func() {}
-	}
-	controller := http.NewResponseController(w)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-d.stopping:
-			now := time.Now()
-			_ = controller.SetReadDeadline(now)
-			_ = controller.SetWriteDeadline(now)
-		case <-done:
-		}
-	}()
-	return func() { close(done) }
 }
 
 // refuse answers status with the text of r, a refused or failed transfer, for rat to relay to the
@@ -169,7 +147,7 @@ func transferPath(req *http.Request, way direction) (string, *result) {
 	return path, nil
 }
 
-// errStopping is the error of a transfer cut because ratd stops (see cutOnStop).
+// errStopping is the error of a transfer cut because ratd stops (see links).
 var errStopping = errors.New("cut: ratd stopping")
 
 // cutError returns err, a transfer's connection failing, as errStopping when ratd stops.
@@ -374,7 +352,7 @@ func (d *daemon) upload(w http.ResponseWriter, req *http.Request) result {
 	switch {
 	case body.err != nil:
 		// The client cut its body, rat failing it on purpose (its file changed, a cancel), or the
-		// connection was lost, or ratd stops (see cutOnStop): nobody may be left to read an answer.
+		// connection was lost, or ratd stops (see links): nobody may be left to read an answer.
 		return fail(http.StatusBadRequest, result{err: d.cutError(body.err), attrs: attrs,
 			text: fmt.Sprintf("The upload to %s was cut before its end: nothing was written.", path)})
 	case err != nil:
@@ -793,7 +771,7 @@ func (d *daemon) download(w http.ResponseWriter, req *http.Request) result {
 			failure = noTrueSizeRefusal(path)
 		}
 	case err != nil:
-		// writing failed: the client left, or ratd stops (see cutOnStop); nobody reads a trailer
+		// writing failed: the client left, or ratd stops (see links); nobody reads a trailer
 		return result{outcome: failed, err: d.cutError(err), attrs: attrs}
 	default:
 		switch changed, lookFailed := d.lookedAgain(file, path, opened); {

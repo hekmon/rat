@@ -77,6 +77,13 @@ type servedRatd struct {
 // logging from level. The terminals are not started: these tests call no tool.
 func serveRatd(t *testing.T, bundle string, level slog.Level) *servedRatd {
 	t.Helper()
+	return serveRatdBehind(t, bundle, level, func(listener net.Listener) net.Listener { return listener })
+}
+
+// serveRatdBehind is serveRatd, ratd accepting its connections from link(listener), the listener
+// of its port: for a test to provoke what a link does (see stallingListener).
+func serveRatdBehind(t *testing.T, bundle string, level slog.Level, link func(net.Listener) net.Listener) *servedRatd {
+	t.Helper()
 	side, err := mtls.Load(mtls.ServerDir(bundle))
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +103,7 @@ func serveRatd(t *testing.T, bundle string, level slog.Level) *servedRatd {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- d.serve(ctx, listener) }()
+	go func() { served <- d.serve(ctx, link(listener)) }()
 	var once sync.Once
 	var serveErr error
 	stop := func() error {

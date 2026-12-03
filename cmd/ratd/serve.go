@@ -121,6 +121,8 @@ type daemon struct {
 	inPlace fileLocks
 	// portals are the portals open, which a close finds by their path (see portal)
 	portals portals
+	// links are the connections serving a transfer, which the stop cuts (see serve)
+	links links
 	// status is what systemd shows of ratd to a human operator
 	status *status
 	// notifier tells systemd the state of ratd, when started by it (see takeNotifySocket)
@@ -181,8 +183,8 @@ func (h minLevel) WithGroup(name string) slog.Handler {
 // serve serves the MCP endpoint and the file transfers of rat on listener, over mutual TLS, until
 // ctx is done. It then closes the door: no connection is accepted anymore, and the calls in
 // flight get shutdownGrace to end before being cut. A call waiting (wait_window) returns as soon
-// as ctx is done, and a transfer is cut then (see cutOnStop): http.Server cancels no call when
-// shutting down, it waits for them. It returns early if serving fails.
+// as ctx is done, and the connections serving a transfer are cut then (see links): http.Server
+// cancels no call when shutting down, it waits for them. It returns early if serving fails.
 // Started by systemd with Type=notify, it tells it ratd is ready once serving, its status while
 // serving (see status), and stopping once ctx is done.
 func (d *daemon) serve(ctx context.Context, listener net.Listener) error {
@@ -220,6 +222,9 @@ func (d *daemon) serve(ctx context.Context, listener net.Listener) error {
 		// net/http would otherwise print its errors, refused handshakes mostly, through the log
 		// package, outside ratd's logs
 		ErrorLog: log.New(&errorLog{logger: d.logger}, "", 0),
+		// for the stop to find the connections serving a transfer
+		ConnContext: withConn,
+		ConnState:   d.links.state,
 	}
 	served := make(chan error, 1)
 	go func() {
@@ -244,6 +249,9 @@ func (d *daemon) serve(ctx context.Context, listener net.Listener) error {
 		d.logger.Warn("failed to tell systemd ratd is stopping", "error", err)
 	}
 	d.status.stop("closing the door")
+	// right before the shutdown, which closes the listener: a transfer accepted meanwhile is cut as
+	// it registers
+	d.links.cut()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	if err = server.Shutdown(shutdownCtx); err != nil {

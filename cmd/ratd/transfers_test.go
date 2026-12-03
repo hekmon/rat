@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/user"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1715,20 +1717,182 @@ func TestTransferStop(t *testing.T) {
 	})
 }
 
-// expectQuickStop stops r, which has a transfer in flight, and fails the test unless it stops well
-// within the grace of the shutdown.
+// expectQuickStop stops r, which has a transfer in flight, and fails the test unless it stops at
+// once (see stopQuickly).
 func expectQuickStop(t *testing.T, r *servedRatd) {
 	t.Helper()
-	eventually(t, "a transfer in flight", func() bool {
+	expectTransfers(t, r, 1)
+	stopQuickly(t, r)
+}
+
+// expectTransfers waits for r to have n transfers in flight, their handlers running.
+func expectTransfers(t *testing.T, r *servedRatd, n int) {
+	t.Helper()
+	eventually(t, strconv.Itoa(n)+" transfers in flight", func() bool {
 		r.d.status.mu.Lock()
 		defer r.d.status.mu.Unlock()
-		return r.d.status.transfers == 1
+		return r.d.status.transfers == n
 	})
+}
+
+// quickStop bounds a stop that nothing delays, which takes milliseconds: well under the grace of
+// the shutdown, and under the 5 seconds Go's TLS gives the alert closing a connection.
+const quickStop = 2 * time.Second
+
+// stopQuickly stops r, and fails the test unless it stops within quickStop.
+func stopQuickly(t *testing.T, r *servedRatd) {
+	t.Helper()
 	start := time.Now()
 	if err := r.stop(); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > shutdownGrace/2 {
-		t.Errorf("expected the transfer cut at once, the stop took %s", took)
+	if took := time.Since(start); took > quickStop {
+		t.Errorf("expected ratd to stop at once, the stop took %s", took)
 	}
+}
+
+// stallingListener hands ratd connections whose writes, once stalled is set, wait as on a link
+// whose other side takes nothing more (a dead link, a client frozen), the buffers of the system
+// full: until their deadline, or until the connection is closed. The system alone does not make
+// that state at will: on a loopback, the last bytes of a connection often find room.
+type stallingListener struct {
+	net.Listener
+	stalled *atomic.Bool
+}
+
+func (l stallingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &stallingConn{Conn: conn, stalled: l.stalled, changed: make(chan struct{}), closed: make(chan struct{})}, nil
+}
+
+// stallingConn is a connection of a stallingListener.
+type stallingConn struct {
+	net.Conn
+	stalled *atomic.Bool
+	mu      sync.Mutex
+	// deadline is the write deadline, changed closed and made again each time it is set
+	deadline time.Time
+	changed  chan struct{}
+	closed   chan struct{}
+	closing  sync.Once
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	if !c.stalled.Load() {
+		return c.Conn.Write(p)
+	}
+	for {
+		c.mu.Lock()
+		deadline, changed := c.deadline, c.changed
+		c.mu.Unlock()
+		var due <-chan time.Time
+		if !deadline.IsZero() {
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			due = timer.C
+		}
+		select {
+		case <-due:
+			return 0, os.ErrDeadlineExceeded
+		case <-changed:
+		case <-c.closed:
+			return 0, net.ErrClosed
+		}
+	}
+}
+
+func (c *stallingConn) setWriteDeadline(deadline time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deadline = deadline
+	close(c.changed)
+	c.changed = make(chan struct{})
+}
+
+func (c *stallingConn) SetWriteDeadline(deadline time.Time) error {
+	c.setWriteDeadline(deadline)
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *stallingConn) SetDeadline(deadline time.Time) error {
+	c.setWriteDeadline(deadline)
+	return c.Conn.SetDeadline(deadline)
+}
+
+func (c *stallingConn) Close() error {
+	c.closing.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestTransferStopStalledLink guards the kill switch against a transfer whose client takes nothing
+// more: ratd stops at once all the same, the transfer logged as cut by the stop. A write of the
+// answer failing, net/http closes the connection, and Go's TLS then sends the alert closing it
+// under a deadline of its own, 5 seconds from then, whatever deadline cut the write: a stop that
+// only set deadlines waited for it. The download is cut in a write of its answer; the upload in a
+// read of its body, no write in flight, which Go's TLS tells apart when closing.
+func TestTransferStopStalledLink(t *testing.T) {
+	stalledRatd := func(t *testing.T) (*servedRatd, *http.Client, string, *atomic.Bool) {
+		home := testHome(t)
+		bundle := newBundle(t, "t")
+		stalled := new(atomic.Bool)
+		r := serveRatdBehind(t, bundle, slog.LevelInfo, func(listener net.Listener) net.Listener {
+			return stallingListener{Listener: listener, stalled: stalled}
+		})
+		side, err := mtls.Load(mtls.ClientDir(bundle, "alice"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := connect.HTTPClient(side)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, client, home, stalled
+	}
+	expectCut := func(t *testing.T, r *servedRatd, way string) {
+		t.Helper()
+		if !strings.Contains(r.logs.String(), "direction="+way+" outcome=error") ||
+			!strings.Contains(r.logs.String(), `error="cut: ratd stopping"`) {
+			t.Errorf("expected the %s logged as cut by the stop:\n%s", way, r.logs)
+		}
+	}
+	t.Run("download", func(t *testing.T) {
+		r, client, home, stalled := stalledRatd(t)
+		path := filepath.Join(home, "large.bin")
+		// sparse, read as zeros: the download is still writing its answer when the link stalls
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, 256<<20); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(newDownload(t, r.addr, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// not read
+		defer resp.Body.Close()
+		expectTransfers(t, r, 1)
+		stalled.Store(true)
+		stopQuickly(t, r)
+		expectCut(t, r, "download")
+	})
+	t.Run("upload", func(t *testing.T) {
+		r, client, home, stalled := stalledRatd(t)
+		body := &blockingBody{first: bytes.Repeat([]byte("x"), 64<<10), unblock: make(chan struct{})}
+		defer close(body.unblock)
+		req := newUpload(t, r.addr, "~/app.bin", body, "0644", false)
+		go func() { _, _, _ = sendTransfer(client, req) }()
+		eventually(t, "the upload writing its temporary file", func() bool {
+			matches, _ := filepath.Glob(filepath.Join(home, ".app.bin.rat-*"))
+			return len(matches) == 1
+		})
+		expectTransfers(t, r, 1)
+		stalled.Store(true)
+		stopQuickly(t, r)
+		expectNoTemporary(t, home)
+		expectCut(t, r, "upload")
+	})
 }

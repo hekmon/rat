@@ -18,7 +18,7 @@ import (
 
 // TestPortalUploadStopNotDone guards what the answer of an upload portal tells a client when ratd
 // stops, waiting for a command or copying to one, over a real connection: never a portal done, an
-// answer ending cleanly with no Rat-Error. The stop cuts the answer most often (see cutOnStop),
+// answer ending cleanly with no Rat-Error. The stop cuts the answer most often (see links),
 // before a client reads its trailer: what the trailer tells is guarded by TestPortalUploadStopTold.
 func TestPortalUploadStopNotDone(t *testing.T) {
 	for _, phase := range []string{"waiting", "copying"} {
@@ -55,7 +55,7 @@ func TestPortalUploadStopNotDone(t *testing.T) {
 // portalRecorder records the answer of a portal served by a handler called directly, standing for
 // the connection of net/http: it answers before the body is read (EnableFullDuplex), and a read
 // deadline in the past cuts the body, as it cuts the read of a connection. Nothing cuts the answer
-// meanwhile, as the stop cuts a connection (see cutOnStop): its trailer is read whole.
+// meanwhile, as the stop cuts a connection (see links): its trailer is read whole.
 type portalRecorder struct {
 	*httptest.ResponseRecorder
 	body *io.PipeReader
@@ -129,4 +129,43 @@ func TestPortalUploadStopTold(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPortalUploadStopAfterEnd guards the kill switch against the connection of an upload portal
+// that ended on ratd's side, by a close or by its command leaving, while its client stays
+// connected and sends nothing more (frozen, or behind a dead link): ratd stops at once all the
+// same. The request returned, net/http still reads that connection, for the rest of the body, as
+// long as the client sends none: a stop cutting the requests in flight alone waited its whole
+// grace for it.
+func TestPortalUploadStopAfterEnd(t *testing.T) {
+	t.Run("closed", func(t *testing.T) {
+		pt := startPortals(t)
+		path := filepath.Join(pt.home, "in.pipe")
+		pt.openUpload(t, pt.alice, path)
+		expectPipe(t, path)
+		if resp, text := pt.closeUpload(t, pt.alice, path); resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected the portal closed, got %s: %q", resp.Status, text)
+		}
+		expectTransfers(t, pt.r, 0)
+		stopQuickly(t, pt.r)
+	})
+	t.Run("the command reading left", func(t *testing.T) {
+		pt := startPortals(t)
+		path := filepath.Join(pt.home, "in.pipe")
+		_, send := pt.openUpload(t, pt.alice, path)
+		expectPipe(t, path)
+		r := openReader(t, path)
+		pt.waitOpened(t, path)
+		if _, err := send.Write([]byte("begin")); err != nil {
+			t.Fatal(err)
+		}
+		r.readUntil(5)
+		r.close()
+		// these find no command reading: a broken pipe, which ends the portal
+		if _, err := send.Write([]byte("more")); err != nil {
+			t.Fatal(err)
+		}
+		expectTransfers(t, pt.r, 0)
+		stopQuickly(t, pt.r)
+	})
 }

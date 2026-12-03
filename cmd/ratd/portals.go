@@ -230,7 +230,7 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 	bool) {
 	// Out of a write of the body first, which a client not reading holds: the lock is the pump's
 	// while it writes. Once closing is set, the pump writes nothing more, and the deadline is lifted
-	// for the trailer to go, unless ratd stops (see cutOnStop, which may have set it before).
+	// for the trailer to go, unless ratd stops (its connection then cut, see links).
 	_ = controller.SetWriteDeadline(time.Now())
 	p.pipe.SetClosing()
 	if !link {
@@ -258,7 +258,7 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 // under the lock: a read waiting for the client (a link stalled, a client reading its file slowly)
 // is cut by a read deadline first, then lifted, for the rest of the body to be read once the
 // handler returns (net/http reads up to 256 KiB of it, then closes the connection gracefully,
-// sending the answer first), unless ratd stops (see cutOnStop). Once closing is set, the pump reads
+// sending the answer first), unless ratd stops (see links). Once closing is set, the pump reads
 // the body no more: it never touches it once the request returned. A deadline is set only when the
 // lock is taken, the pump then possibly in a read: a read cut makes the body fail for good, the
 // connection then closed at once once the handler returns, which may lose the trailer.
@@ -419,7 +419,7 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 	case cause != nil:
 		return result{outcome: failed, err: d.cutError(cause), attrs: attrs}
 	case end.LinkErr != nil:
-		// the client left, or ratd stops (see cutOnStop): nobody reads a trailer
+		// the client left, or ratd stops (see links): nobody reads a trailer
 		return result{outcome: failed, err: d.cutError(end.LinkErr), attrs: attrs}
 	case end.NotMade:
 		failure = result{err: errors.New("pipe replaced"), text: fmt.Sprintf("%s is no longer the pipe of the portal: "+
@@ -557,7 +557,7 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		p.ending = endedClosed
 		failure = result{err: cause, text: closeText(p)}
 	case cause == errStopping:
-		// The answer is cut by the stop (see cutOnStop), most often: told in the trailer all the
+		// The answer is cut by the stop (see links), most often: told in the trailer all the
 		// same, an answer ending cleanly without one being a portal done, which a client reading it
 		// before the cut would take a stop for.
 		failure = result{err: cause, text: stoppingText(path)}

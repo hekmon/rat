@@ -1164,10 +1164,13 @@ escalation, SIGTERM then SIGKILL). The other order would answer calls arriving i
 the terminals are restarting. A call waiting (`wait_window`, or `create_window` for a first prompt)
 returns at once, the first telling ratd stops:
 `http.Server` cancels no call when shutting down, it waits for them, and a wait would hold the
-door open for the whole grace, then be cut. A file transfer is cut at once as well, the read and
-write deadlines of its connection set to the moment ratd stops (`http.ResponseController`), as it
-may last hours: an upload cut drops its temporary file, or leaves a file written in place partly
-written. The kill switch does not depend on what agents wait for, nor on what they copy.
+door open for the whole grace, then be cut. A file transfer is cut at once as well, as it may
+last hours: ratd closes the connection serving it, which is the transfer's until `net/http` is
+done with its request, as `net/http` still reads the rest of an upload once ratd answered it. It
+closes the TCP connection under TLS rather than the TLS one, whose close alert would wait 5
+seconds for a client taking nothing more. An upload cut drops its temporary file, or leaves a
+file written in place partly written. The kill switch does not depend on what agents wait for,
+nor on what they copy.
 
 The controller terminates its server when the context it was started with ends: ratd starts it
 with a context the signal does not cancel, which would otherwise stop the terminals with the
