@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -35,12 +37,19 @@ type portalTest struct {
 // startPortals serves a ratd for portal tests, with a fresh home.
 func startPortals(t *testing.T) *portalTest {
 	t.Helper()
+	return startPortalsBehind(t, func(listener net.Listener) net.Listener { return listener })
+}
+
+// startPortalsBehind is startPortals, ratd accepting its connections from link(listener) (see
+// serveRatdBehind).
+func startPortalsBehind(t *testing.T, link func(net.Listener) net.Listener) *portalTest {
+	t.Helper()
 	home := testHome(t)
 	bundle := filepath.Join(t.TempDir(), "bundle")
 	if _, err := mtls.Generate(bundle, "t", []string{"alice", "bob"}); err != nil {
 		t.Fatal(err)
 	}
-	r := serveRatd(t, bundle, slog.LevelInfo)
+	r := serveRatdBehind(t, bundle, slog.LevelInfo, link)
 	client := func(name string) *http.Client {
 		side, err := mtls.Load(mtls.ClientDir(bundle, name))
 		if err != nil {
@@ -434,7 +443,8 @@ func TestPortalClose(t *testing.T) {
 }
 
 // TestPortalStop guards the kill switch for portals: ratd stopping while a portal waits in the
-// open, and while it copies, is not delayed by it, and the pipe is deleted, nothing left.
+// open, and while it copies, to a client reading or to one taking nothing more (a stalled link,
+// see stallingListener), is not delayed by it, and the pipe is deleted, nothing left.
 func TestPortalStop(t *testing.T) {
 	t.Run("waiting", func(t *testing.T) {
 		pt := startPortals(t)
@@ -456,6 +466,39 @@ func TestPortalStop(t *testing.T) {
 		if _, err := io.ReadFull(resp.Body, make([]byte, 5)); err != nil {
 			t.Fatal(err)
 		}
+		expectQuickStop(t, pt.r)
+		expectBrokenPipe(t, w)
+		expectPacked(t, path, made, w)
+	})
+	// The pump in a write of the body, which the stop gets it out of by a write deadline, lifted
+	// next for the trailer: the trailer then waits on that client too, until the connection is cut.
+	t.Run("copying to a client taking nothing", func(t *testing.T) {
+		stalled := new(atomic.Bool)
+		pt := startPortalsBehind(t, func(listener net.Listener) net.Listener {
+			return stallingListener{Listener: listener, stalled: stalled}
+		})
+		path := filepath.Join(pt.home, "out.pipe")
+		pt.open(t, pt.alice, path)
+		made := expectPipe(t, path)
+		w := openWriter(t, path)
+		stalled.Store(true)
+		go func() {
+			chunk := make([]byte, 32<<10)
+			for {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+		eventually(t, "the pump waiting in a write of the body", func() bool {
+			buf := make([]byte, 1<<20)
+			for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+				if strings.Contains(stack, ".(*Pipe).Pump(") && strings.Contains(stack, ".(*stallingConn).Write(") {
+					return true
+				}
+			}
+			return false
+		})
 		expectQuickStop(t, pt.r)
 		expectBrokenPipe(t, w)
 		expectPacked(t, path, made, w)

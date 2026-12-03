@@ -230,16 +230,12 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 	bool) {
 	// Out of a write of the body first, which a client not reading holds: the lock is the pump's
 	// while it writes. Once closing is set, the pump writes nothing more, and the deadline is lifted
-	// for the trailer to go, unless ratd stops (its connection then cut, see links).
+	// for the trailer to go. ratd stopping, lifting it holds nothing: the connection is cut, closed,
+	// whatever its deadlines (see links).
 	_ = controller.SetWriteDeadline(time.Now())
 	p.pipe.SetClosing()
 	if !link {
 		_ = controller.SetWriteDeadline(time.Time{})
-		select {
-		case <-d.stopping:
-			_ = controller.SetWriteDeadline(time.Now())
-		default:
-		}
 	}
 	other := p.pipe.OtherEnd()
 	d.removePipe(p)
@@ -258,10 +254,11 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 // under the lock: a read waiting for the client (a link stalled, a client reading its file slowly)
 // is cut by a read deadline first, then lifted, for the rest of the body to be read once the
 // handler returns (net/http reads up to 256 KiB of it, then closes the connection gracefully,
-// sending the answer first), unless ratd stops (see links). Once closing is set, the pump reads
-// the body no more: it never touches it once the request returned. A deadline is set only when the
-// lock is taken, the pump then possibly in a read: a read cut makes the body fail for good, the
-// connection then closed at once once the handler returns, which may lose the trailer.
+// sending the answer first). ratd stopping, that read holds nothing: the connection is cut, closed,
+// whatever its deadlines (see links). Once closing is set, the pump reads the body no more: it
+// never touches it once the request returned. A deadline is set only when the lock is taken, the
+// pump then possibly in a read: a read cut makes the body fail for good, the connection then
+// closed at once once the handler returns, which may lose the trailer.
 func (d *daemon) stopBodyRead(p *portal, controller *http.ResponseController) {
 	if p.pipe.TrySetClosing() {
 		return
@@ -269,11 +266,6 @@ func (d *daemon) stopBodyRead(p *portal, controller *http.ResponseController) {
 	_ = controller.SetReadDeadline(time.Now())
 	p.pipe.SetClosing()
 	_ = controller.SetReadDeadline(time.Time{})
-	select {
-	case <-d.stopping:
-		_ = controller.SetReadDeadline(time.Now())
-	default:
-	}
 }
 
 // removePipe deletes the pipe of p, if its path still names it: another file put there is not
