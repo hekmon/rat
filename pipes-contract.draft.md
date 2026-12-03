@@ -96,7 +96,11 @@ aside, which tells that ratd's side is not known.
   stopping ends one case only, a download ready and unused, which ratd sees leave: an upload no
   command reads is not seen (Q15), and a broken portal stays whoever leaves. No time limit.
 - **Q7. Other commands at a pipe.** Two commands opening one pipe share its stream between them,
-  and a command that is not the agent's may open it. Not prevented.
+  and a command that is not the agent's may open it. Not prevented. A second command reading a
+  pipe a portal reads may also be given, as the portal closes, bytes that are not of the stream:
+  what the portal writes to leave its own read, until it left. On macOS the end of a stream
+  reaches only some of several commands waiting in a read of one pipe (measured: 2 of 4, all of
+  them on Linux), the end of the portal being one of them.
 - **Q8. No size, no check.** A source pipe has no size: progress tells bytes, no total and no time
   left, and the change check of a source file (G1) has no meaning for it.
 - **Q9. Killed.** A rat or a ratd killed leaves its pipes behind (L3). One left at a path is

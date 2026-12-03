@@ -431,16 +431,34 @@ func (p *Pipe) openMade(flag int) (int, bool) {
 	return fd, true
 }
 
-// Release writes a byte into the pipe, which a read of Pump waiting for data takes, and leaves,
-// closing set before, the byte never copied. It writes nothing while the pump is not past its
-// open: the pump then leaves at its open without reading, and the byte would stay in the pipe,
-// which Close would take for a command's. A pipe full (the pump not waiting in a read then) leaves
-// it in the pipe, deleted with it.
-func (o *Other) Release() {
+// releaseEvery is how long Release waits for the pump to leave before it writes its byte again.
+const releaseEvery = 20 * time.Millisecond
+
+// Release releases the pump of the pipe, which reads it, from a read waiting for data, and returns
+// how the pump ended, received on ended, the channel given to the pump. It writes a byte into the
+// pipe, which that read takes, the pump then leaving, closing set before, the byte never copied.
+// The byte is written again every releaseEvery until the pump ended: another command reading the
+// pipe (Q7 of the contract: not prevented) may take one, and a byte written once then left the
+// pump in its read, a close and a stop waiting for the command writing to write again. Such a
+// command is given those bytes, which are not of the stream. A pipe full (the pump not waiting in
+// a read then) takes none, and what stays in the pipe is deleted with it.
+//
+// It writes nothing while the pump is not past its open: the pump then leaves at its open without
+// reading, and a byte would stay in the pipe, which Close would take for a command's.
+func (o *Other) Release(ended <-chan End) End {
 	if !o.pipe.pastOpen.Load() {
-		return
+		return <-ended
 	}
-	_, _ = unix.Write(o.fd, []byte{0})
+	again := time.NewTicker(releaseEvery)
+	defer again.Stop()
+	for {
+		_, _ = unix.Write(o.fd, []byte{0})
+		select {
+		case end := <-ended:
+			return end
+		case <-again.C:
+		}
+	}
 }
 
 // Close closes o, once the pump ended or was abandoned. For a pipe its pump reads, the pump not

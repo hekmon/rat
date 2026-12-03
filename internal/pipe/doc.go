@@ -29,20 +29,22 @@
 // whether the open had begun while the name of the pipe is there; whoever leaves then deletes that
 // name, and a pump reaching its open only after finds no pipe, which is a leave too, closing being
 // set (see End.Left). A byte written on it (Other.Release), the pump past its open, releases a read
-// waiting for data, a byte never copied, the pump looking at closing, set before, after every read.
-// A pump writing into the pipe (PumpInto) needs it only for its open: past it, it writes into the
-// pipe without blocking, waiting for room a bounded time, and leaves by itself once closing is set
-// (see writePipe), nothing read out of the pipe, which keeps what the command is to read next.
-// Closing the file of the pump would not do: on macOS, where Go keeps a FIFO out of its poller
-// (kqueue misses the close of its last writer), a read or a write waiting holds the descriptor, and
-// Close returns while it waits on (measured on macOS with Go 1.27, as poll(2) missing the close of
-// the writer is); Linux releases it, but one mechanism serves both. The other end is opened by the
-// name of the pipe, once checked to be the pipe made: a name deleted by someone else (rm in a
-// terminal), or another file in its place, can not be reached. The pump is then left to end by
-// itself (Abandon), closing its own end once its command closes or reads, whoever ran it returning
-// meanwhile: a stop is never delayed, at the price of a goroutine and a descriptor left while that
-// command holds the pipe, or forever for an open that waits for a command at a pipe nobody can name
-// any more.
+// waiting for data, a byte never copied, the pump looking at closing, set before, after every read;
+// it is written again until the pump left, another command reading the pipe (not prevented)
+// possibly taking one, which written once would leave a close and a stop waiting for the command
+// writing to write again. A pump writing into the pipe (PumpInto) needs it only for its open: past
+// it, it writes into the pipe without blocking, waiting for room a bounded time, and leaves by
+// itself once closing is set (see writePipe), nothing read out of the pipe, which keeps what the
+// command is to read next. Closing the file of the pump would not do: on macOS, where Go keeps a
+// FIFO out of its poller (kqueue misses the close of its last writer), a read or a write waiting
+// holds the descriptor, and Close returns while it waits on (measured on macOS with Go 1.27, as
+// poll(2) missing the close of the writer is); Linux releases it, but one mechanism serves both.
+// The other end is opened by the name of the pipe, once checked to be the pipe made: a name deleted
+// by someone else (rm in a terminal), or another file in its place, can not be reached. The pump is
+// then left to end by itself (Abandon), closing its own end once its command closes or reads,
+// whoever ran it returning meanwhile: a stop is never delayed, at the price of a goroutine and a
+// descriptor left while that command holds the pipe, or forever for an open that waits for a
+// command at a pipe nobody can name any more.
 //
 // A command may open the pipe and the pump not see it: its goroutine not rescheduled yet out of the
 // open as closing is set, or the command let in by the other end itself as the pump leaves. Told

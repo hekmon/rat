@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -590,5 +591,67 @@ func TestPortalCommandBeforePumpOpens(t *testing.T) {
 			}
 			expectPacked(t, path, made)
 		})
+	}
+}
+
+// otherReaders runs n commands reading the pipe at path (cat), each waiting in a read, and returns
+// the function stopping them. They are killed rather than waited for: on macOS, the last writer of a
+// pipe closing wakes only some of several commands waiting in a read of it (measured: 2 of 4, all of
+// them on Linux), so the end of their input may never come.
+func otherReaders(t *testing.T, path string, n int) (stop func()) {
+	t.Helper()
+	cats := make([]*exec.Cmd, 0, n)
+	stop = func() {
+		for _, cat := range cats {
+			_ = cat.Process.Kill()
+			_ = cat.Wait()
+		}
+	}
+	for range n {
+		cat := exec.Command("cat", path)
+		if err := cat.Start(); err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		cats = append(cats, cat)
+	}
+	// nothing tells a command waits in its read
+	time.Sleep(300 * time.Millisecond)
+	return stop
+}
+
+// TestPortalCloseOtherReaders guards a close of a download whose pipe other commands read too
+// (Q7), the command writing into it waiting: the byte ratd writes to take its pump out of its read
+// may go to one of them, and is written until the pump left, so the close is answered all the same
+// (P8, P12), rather than waiting for the command to write again.
+func TestPortalCloseOtherReaders(t *testing.T) {
+	pt := startPortals(t)
+	// without the repeat, a round goes wrong often on Linux, now and then on macOS: the mechanism
+	// itself is guarded in the package (TestReleaseWritesUntilThePumpLeft in internal/pipe)
+	for round := range 8 {
+		path := filepath.Join(pt.home, "out"+strconv.Itoa(round)+".pipe")
+		resp, _ := pt.open(t, pt.alice, path)
+		made := expectPipe(t, path)
+		w := openWriter(t, path)
+		eventually(t, "ratd opening its end of the pipe", func() bool { return pt.portalAt(path).pipe.PastOpen() })
+		stop := otherReaders(t, path, 4)
+		req := newDownload(t, pt.r.addr, path)
+		req.Method = http.MethodDelete
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		closed, text, err := sendTransfer(pt.alice, req.WithContext(ctx))
+		cancel()
+		if err != nil {
+			t.Fatalf("round %d: expected the close answered, got %v", round, err)
+		}
+		if want := "Closed the portal at " + path + " after 0 B: the pipe is deleted, and the command writing into it " +
+			"gets a broken pipe at its next write."; closed.StatusCode != http.StatusOK || text != want {
+			t.Errorf("round %d: expected the portal told closed, got %s: %q", round, closed.Status, text)
+		}
+		if _, err := readBody(t, resp.Body); err != nil {
+			t.Errorf("round %d: expected the body ended, got %v", round, err)
+		}
+		stop()
+		_ = w.Close()
+		expectPacked(t, path, made)
 	}
 }

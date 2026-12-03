@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -723,4 +724,64 @@ func TestUploadFromPipeCancelTooLate(t *testing.T) {
 		t.Errorf("expected the cancel too late, the file written, got %v: %q", isError, text)
 	}
 	expectNothingLeft(t, tr.dir)
+}
+
+// otherReaders runs n commands reading the pipe at path (cat), each waiting in a read, and returns
+// the function stopping them. They are killed rather than waited for: on macOS, the last writer of a
+// pipe closing wakes only some of several commands waiting in a read of it (measured: 2 of 4, all of
+// them on Linux), so the end of their input may never come.
+func otherReaders(t *testing.T, path string, n int) (stop func()) {
+	t.Helper()
+	cats := make([]*exec.Cmd, 0, n)
+	stop = func() {
+		for _, cat := range cats {
+			_ = cat.Process.Kill()
+			_ = cat.Wait()
+		}
+	}
+	for range n {
+		cat := exec.Command("cat", path)
+		if err := cat.Start(); err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		cats = append(cats, cat)
+	}
+	// nothing tells a command waits in its read
+	time.Sleep(300 * time.Millisecond)
+	return stop
+}
+
+// TestUploadFromPipeCancelOtherReaders guards a cancel of an upload from a pipe other commands read
+// too (Q7), the command writing into it waiting: the byte rat writes to take its pump out of its
+// read may go to one of them, and is written until the pump left, so the cancel answers all the same
+// (P8, P12), rather than waiting for the command to write again.
+func TestUploadFromPipeCancelOtherReaders(t *testing.T) {
+	tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusContinue)
+		_, _ = io.Copy(io.Discard, r.Body)
+	})
+	local := filepath.Join(tr.dir, "in.pipe")
+	// without the repeat, a round goes wrong often on Linux, now and then on macOS: the mechanism
+	// itself is guarded in the package (TestReleaseWritesUntilThePumpLeft in internal/pipe)
+	for round := range 8 {
+		openUploadPipe(t, tr, "/remote/dst.bin", nil)
+		more := make(chan struct{})
+		ended, firstWritten := startWriting(local, make([]byte, 64<<10), 16<<10, more)
+		returnsSoon(t, "the first bytes of the command", firstWritten)
+		j := onlyJob(t, tr)
+		waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 16<<10 })
+		stop := otherReaders(t, local, 4)
+		text, isError := soonTold(t, tr, uploadPipeArgs("/remote/dst.bin", map[string]any{"cancel": true}))
+		if want := "Closed the portal from in.pipe to /remote/dst.bin: the pipe is deleted, and /remote/dst.bin is " +
+			"as it was. The command writing into it gets a broken pipe at its next write, after 16 KiB read from " +
+			"it."; isError || text != want {
+			t.Errorf("round %d: expected the portal told closed, got %v: %q", round, isError, text)
+		}
+		// the other commands gone, the command writing gets the broken pipe told
+		stop()
+		close(more)
+		expectBrokenPipe(t, ended)
+		expectNothingLeft(t, tr.dir)
+	}
 }

@@ -248,8 +248,7 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 			p.path)
 		return p.pipe.Abandon(ended)
 	}
-	other.Release()
-	end := <-ended
+	end := other.Release(ended)
 	endsClosing(p.path)
 	other.Close()
 	return end, true

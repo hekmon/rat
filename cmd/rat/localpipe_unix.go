@@ -687,10 +687,10 @@ func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, 
 
 // leaveSourcePipe leaves the pump of p, a source pipe, the upload it writes into having returned,
 // its body closed, which takes the pump out of a write into it: closing set, the other end opened,
-// which releases the pump waiting in its open, the name removed, then a byte written, which
-// releases a read of the pipe waiting, then the pump's end awaited and the other end closed, which
-// looks for a command the pump never saw (see pipe.Other.Close), as ratd leaves its own (see leave
-// in cmd/ratd/portals.go). It returns how the pump ended, the caller closing its end; or, the other
+// which releases the pump waiting in its open, the name removed, then the pump released from a
+// read of the pipe waiting and its end awaited (see pipe.Other.Release, which another command
+// reading the pipe does not defeat), and the other end closed, which looks for a command the pump
+// never saw (see pipe.Other.Close), as ratd leaves its own (see leave in cmd/ratd/portals.go). It returns how the pump ended, the caller closing its end; or, the other
 // end out of reach (the pipe removed by someone else, Q16), the pump abandoned, closing its own end
 // once it ends, false then unless it had ended already: a cancel and a stop never wait for a
 // command.
@@ -703,8 +703,7 @@ func (t *transfers) leaveSourcePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End
 			p.Path())
 		return p.Abandon(ended)
 	}
-	other.Release()
-	end := <-ended
+	end := other.Release(ended)
 	other.Close()
 	return end, true
 }
