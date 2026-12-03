@@ -45,10 +45,12 @@ limit, a line below and no code, or nothing. A fix adds no promise.
   every option it has today. A new file made from a pipe takes the bits of that source as from any
   other, those of the pipe, 0600, minus the umask.
 - **P8. A close packs up.** `cancel` closes the portal of its paths: each side closes its end and
-  deletes its pipe. The paths alone name it: it works after a cut, from a rat started again, from
-  another rat of the session (a cut rat has not told yet: Q20; a local pipe another rat holds:
-  Q21). A portal broken is known by its paths until closed, and opening another there is refused
-  meanwhile.
+  deletes its pipe. The paths alone name it: it works after a cut and, for a portal ratd holds (a
+  remote pipe), from a rat started again and from another rat of the session (a cut rat has not
+  told yet: Q20; a local pipe another rat holds: Q21). A portal whose only pipe is local is its
+  rat's alone, ratd holding a transfer of a file and no portal: no other rat closes it, and a rat
+  started again finds none (the pipe a killed rat leaves: Q9). A portal broken is known by its
+  paths until closed, and opening another there is refused meanwhile.
 - **P9. The names go first.** At a close, and at a cut as it sees it (Q15, Q22), each side deletes
   its pipe at once, whatever becomes of a command still at it: a command arriving later is told
   there is no such file, rather than left waiting at a pipe nobody serves.
@@ -153,7 +155,10 @@ aside, which tells that ratd's side is not known.
   only when a command opened that pipe, and the system tells it nothing of a ratd gone meanwhile.
   Until then the pipe stays and the portal is told ready; a command arriving is given what rat's
   connection held: all of a stream received whole, with its end; otherwise its beginning, then
-  nothing, the portal broken. `cancel` closes it.
+  nothing, the portal broken. `cancel` closes it. A `cancel` before any command read the local
+  pipe drops what rat's connection held, a stream written whole included: the command that wrote
+  it saw nothing wrong, and the answer tells ratd's portal gone, not what was dropped. P11 does
+  not reach that command.
 - **Q23. A command arriving as a portal closes.** A close deletes the name of its pipe: a command
   opening it at that instant finds no pipe, or is let in and given what a close gives any command
   (P6, Q2). On macOS a third outcome exists: its open found the name just before it was deleted,
@@ -164,7 +169,10 @@ aside, which tells that ratd's side is not known.
   the `cancel`; not seen on Linux in 1,700 tries. A close looks at the pipe for a command its side
   never saw: a command reading the pipe that arrives between that look and the deletion of the
   name is given the end of its input, and told as none. A command that opened the pipe for
-  writing and left without writing leaves nothing to find: told as none too.
+  writing and left without writing leaves nothing to find: told as none too. One that wrote and
+  left in that instant is found by its bytes, none of them taken, and told as one still writing: a
+  broken pipe at its next write, after 0 B read from it. It has no next write and saw nothing
+  wrong: the 0 B is its account.
 
 **For the descriptions of the tools**, not promises: a command at a local pipe runs in the
 background of the agent's shell, which otherwise waits on it; to stop a stream midway, stop the
