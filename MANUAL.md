@@ -568,6 +568,21 @@ transfer. In the harness, with its client directory:
   written in place may be left partly written, which nobody tells the agent when rat itself
   stopped. A transfers directory on a file system that stops answering (a stale NFS mount) holds
   the exit of rat until it answers.
+- **Pipes, for a stream.** With `remote_pipe`, `local_pipe` or both, an end of a transfer is a
+  named pipe instead of a file, which makes it a portal: what a command of the agent writes into a
+  pipe is copied as it comes, into a file or into the pipe of the other machine, where another
+  command reads it (a `tar` on one side into a `tar` on the other, a dump into a restore). Nothing
+  is stored in between, and nothing enters the context of the model. rat and ratd make their pipe
+  where nothing exists, with mode 0600, refusing a path where anything is and touching nothing
+  there; rat makes its own within the transfers directory, as any local path. They never start a
+  command, nor stop one. A portal stays open until its stream ended or the agent closes it
+  (`cancel`): rat and ratd, stopping, close their side and delete their pipe, but a portal left
+  open on ratd by a rat that stopped may stay there until closed, or until ratd stops. A rat or a
+  ratd killed leaves its pipe behind, an empty entry which can be removed. `local_pipe` is for
+  Unix, a rat on Windows refusing it, where `remote_pipe` works. A portal is promised on a direct
+  connection: a proxy between rat and ratd may hold its "ready" until the stream ended. What a
+  portal promises, and where that stops, is listed in `cmd/ratd/README.md` (What a portal
+  promises).
 - **Through the same door.** Transfers reach the port of ratd with the same client certificate,
   through the proxy of the environment if any: nothing else to open. Both sides log one line per
   transfer (the paths and the size, never the content), and `systemctl status` counts the

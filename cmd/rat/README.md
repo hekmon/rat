@@ -200,6 +200,24 @@ Windows, whose files have no permission bits (Go shows 0666, or 0444 for a read-
 every replace would tell it. A read-only file there is not replaced, `os.Rename` (`MoveFileEx`)
 being denied it, as Windows does: the agent is told so, rather than access denied.
 
+**A pipe at the local end.** With `local_pipe`, the local end of a transfer is a named pipe rat
+makes (package `pipe`) at the local path, within the transfers directory as any local path, where
+nothing may be: a portal, whose promises and limits are those of ratd's README (What a portal
+promises), rat keeping the half that needs the machine of the harness. A download writes what
+comes into the pipe, for a command of the agent to read; an upload sends what a command writes
+into it, a stream without a size. With `remote_pipe` too, ratd makes a pipe of its own and the
+stream goes from a command to a command; without it, the remote end is a file, and ratd serves a
+plain transfer, knowing of no portal: such a portal is its rat's alone, which no other rat closes
+and a rat started again does not find. A portal is a job as any transfer, found by its paths, with
+two differences. Its first answer is "ready", told once every pipe exists and before anything
+flowed, the call not waiting for a command, which the agent starts once told. And a portal whose
+link was cut while a command reads its local pipe has not ended: it is broken, its pipe deleted
+and its end kept open, as an end of input would tell that command a stream cut short was whole;
+every call tells it broken, until `cancel` closes it. Stopping, rat closes its side and deletes
+its pipes, never waiting for a command. Windows has no such pipe in its file system: `local_pipe`
+is refused there, before anything is made or asked (`localpipe_other.go`). The order in which each
+kind of portal makes, opens and packs up is in `localpipe_unix.go`.
+
 **The texts of ratd name the tools.** The descriptions of `write_file` and `read_file`, and the
 instructions, point a file the agent only moves to "a tool copying files by path if you have
 one": ratd can not know whether its client offers one. rat, offering its transfers, puts in place
