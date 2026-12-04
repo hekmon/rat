@@ -697,7 +697,8 @@ machine, is the transfer of a file to ratd, and none of this. On the wire:
 
 - **`GET /download` with `Rat-Pipe: true`**: ratd makes a named pipe (mode 0600) at the path
   `Rat-Path` names, where nothing may be (409 otherwise, touching nothing; a missing directory is
-  refused as the system tells it, none created), and answers 200 at once, flushed, before any
+  refused as the system tells it, none created; a path naming a directory by its form, 400, as
+  for the file of an upload), and answers 200 at once, flushed, before any
   command: the headers say ready, the pipe existing and nothing having flowed. The answer carries
   no `Rat-Size` nor `Rat-Mode` (a pipe has no size, and a file made from one takes 0600), and every answer to such a request, a
   refusal included, echoes `Rat-Pipe: true`: one without it comes from a ratd older than the
@@ -723,8 +724,8 @@ machine, is the transfer of a file to ratd, and none of this. On the wire:
   session of the client certificate, and answer once it packed up: 200 with a sentence telling
   what the command at the pipe saw, or 404, with `Rat-Version`, when it holds none there for that
   session (a portal of another session is none, and that session, opening one at its path, is
-  told another session holds it). A ratd older than the
-  portals answers 405, its mux knowing no DELETE.
+  told another session holds it), or 400 for a path naming a directory by its form, which names
+  no pipe. A ratd older than the portals answers 405, its mux knowing no DELETE.
 
 **An answer before its body.** An upload answered before ratd reads its body is the one unusual
 thing a portal does on the wire: HTTP/1.1 allows an answer starting before its request was sent

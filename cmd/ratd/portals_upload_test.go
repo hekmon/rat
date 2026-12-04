@@ -323,10 +323,11 @@ func sparseFile(t *testing.T, path string, size int64) *os.File {
 }
 
 // TestPortalUploadRefused guards what an upload into a pipe refuses, as a download from one does:
-// a path where something is, touching it, and a body that is not bytes; each answer echoing
-// Rat-Pipe. A refusal comes as the client sends its body, no go-ahead being waited for: rat, sending
-// a file far larger than the buffers of the connection, gets the refusal all the same, rather than
-// the failure of its write as ratd closes the connection.
+// a path where something is, touching it, a path naming a directory by its form, and a body that
+// is not bytes; each answer echoing Rat-Pipe. A refusal comes as the client sends its body, no
+// go-ahead being waited for: rat, sending a file far larger than the buffers of the connection,
+// gets the refusal all the same, rather than the failure of its write as ratd closes the
+// connection.
 func TestPortalUploadRefused(t *testing.T) {
 	pt := startPortals(t)
 	file := filepath.Join(pt.home, "file")
@@ -339,6 +340,8 @@ func TestPortalUploadRefused(t *testing.T) {
 		text                    string
 	}{
 		{"a file", file, connect.OctetStream, http.StatusConflict, file + " exists: a portal makes its pipe itself"},
+		{"naming a directory", filepath.Join(pt.home, "slashed.pipe") + "/", connect.OctetStream,
+			http.StatusBadRequest, "names a directory: give the name of the file to write in it."},
 		{"a form", filepath.Join(pt.home, "form.pipe"), "application/x-www-form-urlencoded",
 			http.StatusUnsupportedMediaType, "files travel as application/octet-stream"},
 	} {
@@ -355,6 +358,9 @@ func TestPortalUploadRefused(t *testing.T) {
 	expectFile(t, file, "kept", 0o644)
 	if _, err := os.Lstat(filepath.Join(pt.home, "form.pipe")); err == nil {
 		t.Error("expected no pipe made for a form")
+	}
+	if _, err := os.Lstat(filepath.Join(pt.home, "slashed.pipe")); err == nil {
+		t.Error("expected no pipe made at a path naming a directory")
 	}
 	large := sparseFile(t, filepath.Join(t.TempDir(), "large"), 1<<30)
 	var refused *connect.Refusal

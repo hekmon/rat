@@ -47,12 +47,13 @@ func relativeText(path string) string {
 		"the directories of your windows).", path)
 }
 
-// errDirectoryPath refuses, as the path of a file to write, one naming a directory by its form
-// (see connect.NamesDirectory).
+// errDirectoryPath refuses, as the path of a file to write or of a pipe to make, one naming a
+// directory by its form (see connect.NamesDirectory).
 var errDirectoryPath = errors.New("destination naming a directory")
 
-// destinationPath is absolutePath for the path of a file to write: one naming a directory by its
-// form is refused (errDirectoryPath) before it is cleaned into the name of a file.
+// destinationPath is absolutePath for the path of a file to write, or of a pipe to make: one
+// naming a directory by its form is refused (errDirectoryPath) before it is cleaned into the name
+// of a file.
 func destinationPath(path string) (string, error) {
 	if connect.NamesDirectory(path) {
 		return "", errDirectoryPath

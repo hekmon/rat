@@ -124,9 +124,10 @@ func transferStatus(err error) int {
 }
 
 // transferPath returns the path a transfer request names (connect.HeaderPath), absolute and clean,
-// or the refusal of a missing, undecodable or relative one, and, for the file an upload writes,
-// of one naming a directory by its form (see destinationPath).
-func transferPath(req *http.Request, way direction) (string, *result) {
+// or the refusal of a missing, undecodable or relative one, and, for a path ratd makes something
+// at (made: the file an upload writes, the pipe of a portal whichever way it goes), of one naming
+// a directory by its form (see destinationPath).
+func transferPath(req *http.Request, made bool) (string, *result) {
 	value := req.Header.Get(connect.HeaderPath)
 	if value == "" {
 		return "", &result{outcome: failed, err: connect.ErrHeader,
@@ -137,7 +138,7 @@ func transferPath(req *http.Request, way direction) (string, *result) {
 		return "", &result{outcome: failed, err: err, text: err.Error() + "."}
 	}
 	resolve := absolutePath
-	if way == upload {
+	if made {
 		resolve = destinationPath
 	}
 	path, err := resolve(named)
@@ -256,7 +257,7 @@ func (d *daemon) upload(w http.ResponseWriter, req *http.Request) result {
 	if refused := octetStreamRefusal(req); refused != nil {
 		return refuse(w, http.StatusUnsupportedMediaType, *refused)
 	}
-	path, refused := transferPath(req, upload)
+	path, refused := transferPath(req, true)
 	if refused != nil {
 		return refuse(w, http.StatusBadRequest, *refused)
 	}
@@ -690,7 +691,7 @@ func (d *daemon) download(w http.ResponseWriter, req *http.Request) result {
 	if pipe {
 		return d.downloadPipe(w, req)
 	}
-	path, refused := transferPath(req, download)
+	path, refused := transferPath(req, false)
 	if refused != nil {
 		return refuse(w, http.StatusBadRequest, *refused)
 	}

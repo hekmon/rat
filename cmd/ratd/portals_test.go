@@ -274,7 +274,8 @@ func TestPortalDownload(t *testing.T) {
 
 // TestPortalRefused guards what a portal refuses to open, touching nothing: a path where anything
 // is (a file, a directory, a FIFO, a symbolic link), a missing directory, which is not created, a
-// relative path, and HEAD; each answer echoing Rat-Pipe, for rat to tell a ratd that opens
+// relative path, a path naming a directory by its form, whose pipe would otherwise be made at the
+// path cleaned, and HEAD; each answer echoing Rat-Pipe, for rat to tell a ratd that opens
 // portals.
 func TestPortalRefused(t *testing.T) {
 	pt := startPortals(t)
@@ -299,6 +300,7 @@ func TestPortalRefused(t *testing.T) {
 			"portal still open, close it with cancel."
 	}
 	missing := filepath.Join(pt.home, "missing", "out.pipe")
+	slashed := filepath.Join(pt.home, "slashed.pipe")
 	for _, tc := range []struct {
 		what, path, method string
 		status             int
@@ -311,12 +313,17 @@ func TestPortalRefused(t *testing.T) {
 		{"a missing directory", missing, http.MethodGet, http.StatusNotFound,
 			"Making the pipe " + missing + " failed: no such file or directory."},
 		{"a relative path", "out.pipe", http.MethodGet, http.StatusBadRequest, `Path "out.pipe" is relative`},
+		{"naming a directory", slashed + "/", http.MethodGet, http.StatusBadRequest,
+			`Path "` + slashed + `/" names a directory: give the name of the file to write in it.`},
 		{"HEAD", filepath.Join(pt.home, "head.pipe"), http.MethodHead, http.StatusBadRequest, ""},
 	} {
 		req := newDownload(t, pt.r.addr, tc.path)
 		req.Method = tc.method
 		req.Header.Set(connect.HeaderPipe, "true")
-		resp, body, err := sendTransfer(pt.alice, req)
+		// bounded: a portal opened where it should be refused waits for its command
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resp, body, err := sendTransfer(pt.alice, req.WithContext(ctx))
+		cancel()
 		expectRefused(t, tc.what, resp, body, err, tc.status, tc.text)
 		if err == nil && resp.Header.Get(connect.HeaderPipe) != "true" {
 			t.Errorf("%s: expected Rat-Pipe echoed, got %v", tc.what, resp.Header)
@@ -333,7 +340,7 @@ func TestPortalRefused(t *testing.T) {
 		t.Errorf("expected the link kept, got %v, %v", info, err)
 	}
 	for _, path := range []string{filepath.Join(pt.home, "missing"), filepath.Join(pt.home, "nowhere"),
-		filepath.Join(pt.home, "head.pipe")} {
+		slashed, filepath.Join(pt.home, "head.pipe")} {
 		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("expected nothing made at %s, got %v", path, err)
 		}
@@ -379,7 +386,8 @@ func TestPortalLinkLost(t *testing.T) {
 // the Rat-Error trailer telling it closed, the pipe deleted, nothing left. A close with no portal
 // there, or one of another session, finds none: 404 with the version of ratd, the portal of the
 // other session kept; and that session, opening a portal there, is told the path is held by another
-// session, not to cancel.
+// session, not to cancel. A close naming a directory by its form is refused, on the endpoint of a
+// download as on the other: it names no pipe, and not the portal at the path cleaned.
 func TestPortalClose(t *testing.T) {
 	t.Run("waiting", func(t *testing.T) {
 		pt := startPortals(t)
@@ -395,6 +403,10 @@ func TestPortalClose(t *testing.T) {
 		again, body, err := sendTransfer(pt.bob, req)
 		expectRefused(t, "a portal where another session holds one", again, body, err, http.StatusConflict,
 			path+" is held by a portal of another session, which alone can close it: use another path.")
+		expectPipe(t, path)
+		closed, text = pt.closePortal(t, pt.alice, path+"/")
+		expectRefused(t, "a close naming a directory", closed, text, nil, http.StatusBadRequest,
+			`Path "`+path+`/" names a directory`)
 		expectPipe(t, path)
 		closed, text = pt.closePortal(t, pt.alice, path)
 		if closed.StatusCode != http.StatusOK ||

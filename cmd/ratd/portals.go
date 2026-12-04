@@ -305,9 +305,11 @@ var errLinkLost = errors.New("cut: the client left")
 // openPortal opens the portal of way req asks, its pipe made at the path it names, where nothing
 // may be, and returns it, registered: the caller removes it once packed. Every answer echoes
 // Rat-Pipe, for rat to tell a ratd older than the portals. No directory is created for a pipe:
-// an opening that fails leaves nothing, its refusal answered and returned.
+// an opening that fails leaves nothing, its refusal answered and returned. A path naming a
+// directory by its form is refused whichever way the portal goes, the pipe being made there: a
+// download would otherwise make it at the path cleaned, where an upload refuses.
 func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direction) (*portal, []any, *result) {
-	path, refused := transferPath(req, way)
+	path, refused := transferPath(req, true)
 	if refused != nil {
 		r := refuse(w, http.StatusBadRequest, *refused)
 		return nil, nil, &r
@@ -614,7 +616,8 @@ func (d *daemon) hold(p *portal, file *os.File) {
 // of its client certificate, and answers once it packed up, telling what its command saw: 200 when
 // it closed one, 404 with none there for that session, nothing to close. It serves the endpoint of
 // way, and closes the portal at the path whichever way that one goes, the path alone naming it (see
-// find). The path is read as the transfer's (see transferPath). Every answer carries the version of ratd, the 404 of none
+// find). The path is read as an opening reads it (see openPortal), on either endpoint: one naming
+// a directory by its form names no pipe. Every answer carries the version of ratd, the 404 of none
 // told apart from the one of a ratd older than the transfers; and each close is logged in one line.
 func (d *daemon) closePortal(way direction) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -628,7 +631,7 @@ func (d *daemon) closePortal(way direction) http.Handler {
 			return
 		}
 		d.status.see(session, time.Now())
-		path, refused := transferPath(req, way)
+		path, refused := transferPath(req, true)
 		attrs := []any{"session", session, "remote", req.RemoteAddr, "direction", way}
 		if refused != nil {
 			http.Error(w, refused.text, http.StatusBadRequest)
