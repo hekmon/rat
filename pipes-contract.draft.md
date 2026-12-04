@@ -147,10 +147,11 @@ aside, which tells that ratd's side is not known.
   frees the path and answers all the same, and ratd is left one thread waiting in that open until
   it stops. Removed once a command opened the pipe, ratd is left waiting for that command instead:
   one writing is told at its second write, not its next, and one that writes no more holds a
-  thread of ratd as long as it lives. A local pipe removed in the instant between its portal told
-  ready and rat reaching the open of its end is not waited in: that open finds no pipe, and the
-  portal ends by itself, an error telling the pipe missing, rather than at a `cancel` (the same
-  on Linux and macOS, both ways; a `rm` typed in a shell does not hit that instant).
+  thread of ratd as long as it lives. A pipe removed in the instant between its portal told ready
+  and its side reaching the open of its end, rat's or ratd's, is not waited in: that open finds
+  no pipe, and the portal ends by itself, an error telling the pipe missing, its path freed,
+  rather than at a `cancel` (the same on Linux and macOS, both ways; a `rm` typed in a shell does
+  not hit that instant).
 - **Q17. An opening that is not answered.** `cancel` waits for a portal still opening, ratd knowing
   it by its path only once it made it. Not answered within 50 seconds of the cancel, the opening
   is cut on rat's side and told so: whether it reached ratd is not known, and the same `cancel`

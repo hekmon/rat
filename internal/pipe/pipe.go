@@ -207,9 +207,10 @@ func (p *Pipe) Pump(body io.Writer, flush func() error, ended chan<- End) {
 // then copies body into the pipe, and hands how it ended on ended as Pump does. body is read under
 // the lock, with a look at closing before each read, and written into the pipe out of it, a write
 // waiting for room as long as the command reads slowly (see writePipe): once closing is set, body is
-// read no more, SetClosing taking the lock once out of a read, and nothing more is written into the
-// pipe, the pump leaving within RoomWait once past its open. body is read only once a command
-// opened the pipe: until then, nothing of it is taken. p must be made.
+// read no more, SetClosing taking the lock once out of a read; what was read before, a buffer at
+// most, is still written while the pipe has room for it, and the pump leaves within RoomWait once
+// past its open. body is read only once a command opened the pipe: until then, nothing of it is
+// taken. p must be made.
 func (p *Pipe) PumpInto(body io.Reader, ended chan<- End) {
 	file, failed := p.openEnd(os.O_WRONLY)
 	if failed != nil {
@@ -264,15 +265,15 @@ func (p *Pipe) PumpInto(body io.Reader, ended chan<- End) {
 const RoomWait = 20 * time.Millisecond
 
 // writePipe writes data into p through raw, its end, non-blocking, counting the bytes written
-// (moved), and returns once all of it was, or once closing is set, left then true, or with the
-// error of a write. The pipe full, it waits for room, RoomWait at most before looking at closing
-// again: leaving never has to release a write, and never touches the pipe. So what the pipe holds
-// when the pump leaves is the stream's own, the bytes after those the command read, which it reads
-// then, then the end of its input: a beginning of the stream (P3), counted exactly. Rejected: a
-// blocking write, released by reading the pipe through its other end, which took the oldest bytes
-// out of it, those the command was to read next, the write then landing behind them, a hole in the
-// stream; and closing the end under the write, which macOS does not release (see the doc of the
-// package).
+// (moved), and returns once all of it was, or, the pipe full, once closing is set, left then true,
+// or with the error of a write. The pipe full, it waits for room, RoomWait at most before looking
+// at closing again: leaving never has to release a write, and never touches the pipe. So what the
+// pipe holds when the pump leaves is the stream's own, the bytes after those the command read,
+// which it reads then, then the end of its input: a beginning of the stream (P3), counted exactly.
+// Rejected: a blocking write, released by reading the pipe through its other end, which took the
+// oldest bytes out of it, those the command was to read next, the write then landing behind them,
+// a hole in the stream; and closing the end under the write, which macOS does not release (see the
+// doc of the package).
 //
 // The wait is poll(2), measured on 2026-11-25 with a FIFO, its end non-blocking: on Linux it tells
 // room once a write can take some (a page), and the command reading leaving (POLLERR), the next

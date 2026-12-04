@@ -10,9 +10,10 @@
 // A Pipe is made (Make) at its path, where nothing may be, mkfifo failing where anything is, and is
 // told from what may take its path later, deleted by someone else (rm in a terminal) or replaced,
 // by the device and inode numbers it had once made (os.SameFile). Linux reuses those numbers: the
-// pipe is pinned (Pin) for as long as its owner needs it. Every operation by its path (opening an
-// end, opening the other end, removing it) first checks the path still names the pipe made, and a
-// file or a link someone else put there is left untouched.
+// pipe is pinned (Pin) for as long as its owner needs it. Every operation by its path checks that
+// the path names the pipe made, and a file or a link someone else put there is left untouched:
+// opening the other end and removing it look before; the open of an end, blocking, can only look at
+// what it opened (see openEnd).
 //
 // A pump (Pump, a command writing into the pipe; PumpInto, a command reading it) waits in the plain
 // blocking open of its end, which returns once a command opens the other one: until then nothing
@@ -20,8 +21,9 @@
 // at once, then looking for a command, which loses the end of a stream). It then copies what
 // comes, until the end of the source, and hands how it ended (End) on a channel. Whoever runs it
 // leaves it by setting closing (SetClosing), which the pump looks at under the lock it reads or
-// writes the io.Reader or io.Writer under: from then on, it touches neither, nor writes into the
-// pipe.
+// writes the io.Reader or io.Writer under: from then on, it touches neither. A pump writing into
+// the pipe may still write there what it had read before, a buffer at most, while the pipe has
+// room for it: bytes of the stream, in order.
 //
 // Leaving the wait of a pump takes the other end of the pipe, opened by the package itself
 // (OtherEnd): open for reading and writing without blocking, one descriptor holding both ends, it

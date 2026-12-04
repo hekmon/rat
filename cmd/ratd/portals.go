@@ -59,7 +59,9 @@ import (
 
 // portals are the portals open, by path: a close finds one by its path and session, and a pipe
 // made where a portal still holds a path (its own pipe deleted by someone else, or a portal held)
-// is refused, the portal being known by its path until closed.
+// is refused, the portal being known by its path until closed. One instant aside (Q16): a pipe
+// deleted before its pump reached the open of its end, which then finds none, the portal ending by
+// itself and its path freed.
 type portals struct {
 	mu   sync.Mutex
 	open map[string]*portal
@@ -302,7 +304,8 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 	attrs := []any{"path", path, "pipe", true}
 	p := newPortal(way, path, mtls.PeerName(*req.TLS))
 	// Registered before the pipe is made: a portal whose pipe someone else deleted still holds its
-	// path, until closed. A close finding it before its pipe is made waits for it to pack up.
+	// path, until closed (see portals for the one instant it does not). A close finding it before its
+	// pipe is made waits for it to pack up.
 	if holder := d.portals.add(p); holder != nil {
 		text := fmt.Sprintf("A portal is open at %s: close it with cancel before opening another there.", path)
 		if holder.session != p.session {
