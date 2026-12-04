@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,5 +168,85 @@ func TestPortalUploadCloseLiftsReadDeadline(t *testing.T) {
 	}
 	if last := w.set[len(w.set)-1]; !last.IsZero() {
 		t.Errorf("expected the read deadline lifted last, got %v set last (all: %v)", last, w.set)
+	}
+}
+
+// untakenRecorder is a portalRecorder whose writes, once stalled is set, wait as those of a
+// connection whose client takes nothing more: until a write deadline in the past is set, which
+// fails them, or until released, the test ending. waiting is closed at the first write that waits.
+type untakenRecorder struct {
+	portalRecorder
+	stalled      atomic.Bool
+	waiting, cut chan struct{}
+	waitingOnce  sync.Once
+	cutOnce      sync.Once
+}
+
+func (r *untakenRecorder) Write(p []byte) (int, error) {
+	if !r.stalled.Load() {
+		return r.portalRecorder.Write(p)
+	}
+	r.waitingOnce.Do(func() { close(r.waiting) })
+	<-r.cut
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (r *untakenRecorder) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && !deadline.After(time.Now()) {
+		r.release()
+	}
+	return nil
+}
+
+// release fails the writes waiting, and those to come.
+func (r *untakenRecorder) release() {
+	r.cutOnce.Do(func() { close(r.cut) })
+}
+
+// TestPortalDownloadCloseUntaken guards the close of a download portal whose pump waits in a write
+// of the body, its client taking nothing more: a write deadline in the past cuts that write, which
+// holds the lock of the pump and which nothing else ends, and the portal packs up, closed as asked,
+// its pipe deleted. Over a connection, the write cut is followed by the close alert of TLS, 5
+// seconds for such a client (Q24): the handler is called directly, the wait of the write alone
+// standing for the connection.
+func TestPortalDownloadCloseUntaken(t *testing.T) {
+	d := &daemon{logger: slog.New(slog.DiscardHandler), stopping: make(chan struct{})}
+	t.Cleanup(d.portals.release)
+	path := filepath.Join(t.TempDir(), "out.pipe")
+	body, send := io.Pipe()
+	t.Cleanup(func() { _ = send.Close() })
+	w := &untakenRecorder{portalRecorder: portalRecorder{ResponseRecorder: httptest.NewRecorder(), body: body},
+		waiting: make(chan struct{}), cut: make(chan struct{})}
+	// a close that did not cut the write would hold the handler past the test
+	t.Cleanup(w.release)
+	served := make(chan result, 1)
+	go func() { served <- d.downloadPipe(w, portalRequest(http.MethodGet, path, nil)) }()
+	portalAt := func() *portal {
+		d.portals.mu.Lock()
+		defer d.portals.mu.Unlock()
+		return d.portals.open[path]
+	}
+	eventually(t, "the portal open", func() bool { return portalAt() != nil })
+	command := openWriter(t, path)
+	w.stalled.Store(true)
+	if _, err := command.Write([]byte("begin")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the pump waiting in a write of the body")
+	}
+	portalAt().askClose()
+	select {
+	case res := <-served:
+		if res.err != errPortalClosed {
+			t.Errorf("expected the portal closed, got %v", res.err)
+		}
+	case <-time.After(quickStop):
+		t.Fatalf("expected the close out of the write of the body within %s", quickStop)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected no pipe left at %s, got %v", path, err)
 	}
 }

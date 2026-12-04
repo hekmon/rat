@@ -227,13 +227,24 @@ func (p *portal) pumpInto(body io.Reader, ended chan<- pipe.End) {
 // write of the body, and returns how the pump ended, once it did; or, abandoning a pump it can not
 // reach (see pipe.Pipe.OtherEnd), false. The name goes first, then the ends are closed, the end of
 // the pump by the caller. link tells the link is the cause: no trailer will be read, and a write of
-// the body may stay cut.
+// the body may stay cut. A write of the body under way is cut, its connection lost with it, and a
+// pump in a write its client does not take is left after 5 seconds, not at once (Q24).
 func (d *daemon) leave(p *portal, controller *http.ResponseController, ended chan pipe.End, link bool) (pipe.End,
 	bool) {
-	// Out of a write of the body first, which a client not reading holds: the lock is the pump's
-	// while it writes. Once closing is set, the pump writes nothing more, and the deadline is lifted
-	// for the trailer to go. ratd stopping, lifting it holds nothing: the connection is cut, closed,
-	// whatever its deadlines (see links).
+	// Out of a write of the body first: the lock is the pump's while it writes, and nothing else
+	// ends a write a client does not take. The deadline falls on whatever write is under way, taken
+	// or not (a stream flowing steadily is in one, one close in two or three), and a write it cuts
+	// fails the connection: no trailer goes, the client is told by its connection failing, and the
+	// answer to the close alone tells the outcome (Q24). net/http then closes that connection under
+	// the write, the lock still the pump's: the close alert of TLS waits 5 seconds for a client
+	// taking nothing, and closing is set only then. Rejected: closing the TCP connection under TLS
+	// instead, as the stop does (see links), which a pump found out of a write must be spared, its
+	// trailer still to go; and giving a write under way a moment to end before cutting it, a wait
+	// in every close, its length to choose. Both are a mechanism more, for a wait that is bounded
+	// and an outcome the answer to the close tells anyway. Once closing is set, the pump writes
+	// nothing more, and the deadline is lifted for the trailer to go, when no write was cut. ratd
+	// stopping, lifting it holds nothing: the connection is cut, closed, whatever its deadlines
+	// (see links).
 	_ = controller.SetWriteDeadline(time.Now())
 	p.pipe.SetClosing()
 	if !link {
@@ -351,8 +362,9 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 // to open the pipe for writing, and sends what it writes as the body, flushed as it comes. The
 // body ends cleanly once the command closed its end, the end of the source, all of it sent: the
 // pipe is deleted, then its end closed. A close asked, ratd stopping, or the link lost end it
-// otherwise, packing up alike, the first two telling why in the Rat-Error trailer, as a read of
-// the pipe failing is told (see the doc of the portals). HEAD is refused, a portal opening by GET
+// otherwise, packing up alike, the first two telling why in the Rat-Error trailer, unless the close
+// cut a write of the body, the connection lost with it (Q24), as a read of the pipe failing is told
+// (see the doc of the portals). HEAD is refused, a portal opening by GET
 // alone. The answer carries no Rat-Size nor Rat-Mode: a pipe has no size, and a file made
 // from one takes 0600 on the side of the client (P7), whatever the bits of the pipe.
 func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {

@@ -70,8 +70,9 @@ Q23 are of that kind), and no code.
   started again finds none (the pipe a killed rat leaves: Q9). A portal broken is known by its
   paths until closed, and opening another there is refused meanwhile.
 - **P9. The names go first.** At a close, and at a cut as it sees it (Q15, Q22), each side deletes
-  its pipe at once, whatever becomes of a command still at it: a command arriving later is told
-  there is no such file, rather than left waiting at a pipe nobody serves.
+  its pipe at once (a download its client does not take: Q24), whatever becomes of a command
+  still at it: a command arriving later is told there is no such file, rather than left waiting
+  at a pipe nobody serves.
 - **P10. Nothing left.** Once a portal closed, by itself or asked, and after a clean stop of rat
   or of ratd: no pipe, no temporary file, no end left open.
 - **P11. Each command is accounted for.** An answer about a portal that ended tells, for each
@@ -169,7 +170,8 @@ aside, which tells that ratd's side is not known.
   closed on ratd's side; the same `cancel` again closes it (Q18).
 - **Q21. A close asked by another rat.** The rat holding a local pipe is told by ratd that the
   portal ended, not who asked: it keeps a command reading waiting, as at a cut (P5), tells what
-  ratd said, and its own `cancel` closes its side.
+  ratd said, or a cut when the close cut a write under way (Q24), and its own `cancel` closes its
+  side.
 - **Q22. A download's cut is seen once a command reads.** rat reads a download into a local pipe
   only when a command opened that pipe, and the system tells it nothing of a ratd gone meanwhile.
   Until then the pipe stays and the portal is told ready; a command arriving is given what rat's
@@ -192,6 +194,18 @@ aside, which tells that ratd's side is not known.
   left in that instant is found by its bytes, none of them taken, and told as one still writing: a
   broken pipe at its next write, after 0 B read from it. It has no next write and saw nothing
   wrong: the 0 B is its account.
+- **Q24. A close of a download cuts the write under way.** Closing a portal from a remote pipe,
+  ratd cuts the write of its answer it is in, which a client taking nothing more would hold, and
+  the connection is lost with it: the client finds it failing ("tls: bad record MAC") or closed,
+  without the outcome ratd tells, having received up to a write (32 KiB) more than ratd counts.
+  The rat that asked tells ratd's answer to its close all the same; another rat holding the
+  portal (Q21) tells a cut, the portal broken either way. A stream flowing steadily is in a write
+  one close in two or three: 6 to 12 closes of 20 lost that connection, none of 20 for a command
+  writing 100 B every 10 ms. A client taking nothing more (its local pipe read by no command, for
+  one) holds that write, and the close is then answered after 5 seconds, not at once: Go closes
+  the connection, and the close alert of TLS waits that long for such a client. ratd's pipe is
+  deleted then (P9), the command writing getting its broken pipe then: 5.0 s, three closes of
+  three. Both measured on 2026-12-04, on macOS and Linux.
 
 **For the descriptions of the tools**, not promises: a command at a local pipe runs in the
 background of the agent's shell, which otherwise waits on it; to stop a stream midway, stop the
