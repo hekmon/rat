@@ -183,3 +183,87 @@ func TestDownloadRead(t *testing.T) {
 		_ = d.Close()
 	}
 }
+
+// failingBody is the body of an answer whose reads return, in turn, each of reads, then io.EOF.
+type failingBody struct {
+	reads []bodyRead
+}
+
+// bodyRead is what a read of a failingBody returns: data, then err.
+type bodyRead struct {
+	data []byte
+	err  error
+}
+
+func (b *failingBody) Read(p []byte) (int, error) {
+	if len(b.reads) == 0 {
+		return 0, io.EOF
+	}
+	r := b.reads[0]
+	b.reads = b.reads[1:]
+	return copy(p, r.data), r.err
+}
+
+func (b *failingBody) Close() error { return nil }
+
+// pipeDownload returns the download of a pipe whose answer has body.
+func pipeDownload(body io.ReadCloser) *Download {
+	return &Download{Pipe: true, Mode: 0o600, Size: -1,
+		resp: &http.Response{StatusCode: http.StatusOK, Body: body, Trailer: http.Header{}},
+		body: &readErrors{r: body}}
+}
+
+// TestDownloadReadEndKept guards the end of a download read as an io.Reader: every Read after it
+// returns the very error the end returned, and no byte, whatever its body would give on another
+// read. A caller reading on after a failure, as io.Copy does not but a reader at its own pace may,
+// is told the same failure again, not another, nor a clean end.
+func TestDownloadReadEndKept(t *testing.T) {
+	cut, other := errors.New("connection reset by peer"), errors.New("use of closed network connection")
+	for _, tc := range []struct {
+		what  string
+		reads []bodyRead
+	}{
+		{"cut", []bodyRead{{data: []byte("begin"), err: nil}, {err: cut}, {err: other}}},
+		{"whole", []bodyRead{{data: []byte("begin"), err: io.EOF}, {data: []byte("more"), err: other}}},
+	} {
+		d := pipeDownload(&failingBody{reads: tc.reads})
+		buf := make([]byte, 64)
+		var first error
+		for first == nil {
+			_, first = d.Read(buf)
+		}
+		if tc.what == "cut" && !errors.Is(first, ErrCut) || tc.what == "whole" && first != io.EOF {
+			t.Fatalf("%s: unexpected end %v", tc.what, first)
+		}
+		for range 2 {
+			if n, err := d.Read(buf); n != 0 || err != first {
+				t.Errorf("%s: expected the same end again, %v, got %d bytes, %v", tc.what, first, n, err)
+			}
+		}
+	}
+}
+
+// failingWriter is a writer whose writes fail with err, taking nothing.
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+// TestDownloadWriteToCutFirst guards what WriteTo tells when a read of the body brings bytes and
+// the connection failing at once, and the write of those bytes fails too: the connection failing,
+// a TransferError of kind ErrCut, rather than the error of the writer, which the cut may have
+// caused or not.
+func TestDownloadWriteToCutFirst(t *testing.T) {
+	reset := errors.New("connection reset by peer")
+	full := errors.New("no space left on device")
+	d := pipeDownload(&failingBody{reads: []bodyRead{{data: []byte("last bytes"), err: reset}}})
+	_, err := d.WriteTo(failingWriter{err: full})
+	var failed *TransferError
+	if !errors.As(err, &failed) || failed.Kind != ErrCut || failed.Reason != reset || errors.Is(err, full) {
+		t.Errorf("expected the cut told, a TransferError of kind ErrCut, its reason the error of the connection, "+
+			"got %v", err)
+	}
+}

@@ -4,7 +4,10 @@ package pipe
 
 import (
 	"errors"
+	"io"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -69,4 +72,100 @@ func TestReleaseWritesUntilThePumpLeft(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("expected Release to return once the pump ended")
 	}
+}
+
+// openWriterSoon opens p for writing, as a command redirecting its output into it does, which
+// waits for the pump to open its end for reading: it fails the test unless that comes within a
+// bound, a reader of its own then releasing the open left waiting.
+func openWriterSoon(t *testing.T, p *Pipe) *os.File {
+	t.Helper()
+	opened := make(chan *os.File, 1)
+	go func() {
+		w, err := os.OpenFile(p.Path(), os.O_WRONLY, 0)
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- w
+	}()
+	select {
+	case w := <-opened:
+		if w == nil {
+			t.FailNow()
+		}
+		t.Cleanup(func() { _ = w.Close() })
+		return w
+	case <-time.After(2 * time.Second):
+		if r, err := unix.Open(p.Path(), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+			t.Cleanup(func() { _ = unix.Close(r) })
+		}
+		t.Fatal("expected the pump to open its end, letting a command writing in")
+		return nil
+	}
+}
+
+// TestAbandonedPumpClosesItsEnd guards a pump abandoned while it waits in the open of its end
+// (Abandon returning false): nobody waits for it any more, so once a command coming late lets it
+// open, it sees closing set, ends, and closes its end itself, nobody else holding it. The command
+// writing then gets a broken pipe. Nothing is collected meanwhile, the loop allocating nothing: an
+// os.File dropped is closed by its finalizer at a collection, in the place of the pump.
+func TestAbandonedPumpClosesItsEnd(t *testing.T) {
+	p := New(filepath.Join(t.TempDir(), "in.pipe"), PumpReads)
+	if err := p.Make(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Remove() })
+	ended := make(chan End, 1)
+	go p.Pump(io.Discard, func() error { return nil }, ended)
+	p.SetClosing()
+	if end, ok := p.Abandon(ended); ok {
+		t.Fatalf("expected the pump waiting in its open, not ended, got %+v", end)
+	}
+	w := openWriterSoon(t, p)
+	one := []byte{0}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		_, err := w.Write(one)
+		if errors.Is(err, syscall.EPIPE) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("writing into the pipe: %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected a broken pipe, the pump abandoned closing its end as it ended")
+		}
+	}
+}
+
+// TestAbandonAfterTheEnd guards Abandon on a pump that had ended already, its end handed on the
+// channel: that end is returned, with true, for the caller to close, the pump having left it to
+// its receiver.
+func TestAbandonAfterTheEnd(t *testing.T) {
+	p := New(filepath.Join(t.TempDir(), "in.pipe"), PumpReads)
+	if err := p.Make(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Remove() })
+	ended := make(chan End, 1)
+	t.Cleanup(func() {
+		select {
+		case end := <-ended:
+			if end.File != nil {
+				_ = end.File.Close()
+			}
+		default:
+		}
+	})
+	go p.Pump(io.Discard, func() error { return nil }, ended)
+	// a command opening the pipe, then closing it: the end of the source
+	_ = openWriterSoon(t, p).Close()
+	for deadline := time.Now().Add(2 * time.Second); len(ended) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("expected the pump to end at the end of its source")
+		}
+	}
+	end, ok := p.Abandon(ended)
+	if !ok || end.File == nil {
+		t.Fatalf("expected the end of the pump returned, with its end to close, got %+v, %v", end, ok)
+	}
+	_ = end.File.Close()
 }

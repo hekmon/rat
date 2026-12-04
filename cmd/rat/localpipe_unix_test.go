@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -831,4 +832,49 @@ func TestLocalPipeCommandBeforePumpOpens(t *testing.T) {
 		}
 		expectNothingLeft(t, tr.dir)
 	})
+}
+
+// TestLocalPipeCancelWaitingForRatd guards a cancel while a command reads the pipe and the link
+// brings nothing more, the pump waiting in a read of the body: the cancel cuts that read, which is
+// the close, not a portal broken. The answer tells the portal closed and what the command saw, the
+// end of its input after the bytes written, which it gets.
+func TestLocalPipeCancelWaitingForRatd(t *testing.T) {
+	const size, k = 256 << 10, 100 << 10
+	content := bytes.Repeat([]byte("z"), size)
+	tr := localPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		fileHeaders(w, size)
+		_, _ = w.Write(content[:k])
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	})
+	args := map[string]any{"remote_path": "/remote/src.bin", "local_path": "out.pipe", "local_pipe": true}
+	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	c := openCommand(t, filepath.Join(tr.dir, "out.pipe"))
+	if data := c.readN(t, k); !bytes.Equal(data, content[:k]) {
+		t.Fatal("expected the beginning of the file")
+	}
+	waitUntil(t, "the pump waiting in a read of the body", func() bool {
+		buf := make([]byte, 1<<20)
+		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(stack, ".(*Pipe).PumpInto(") && strings.Contains(stack, "connect.(*Download).Read(") {
+				return true
+			}
+		}
+		return false
+	})
+	cancelArgs := map[string]any{"cancel": true}
+	for key, value := range args {
+		cancelArgs[key] = value
+	}
+	want := "Closed the portal from /remote/src.bin to out.pipe: the pipe is deleted. A command still reading it saw " +
+		"the end of its input after 100 KiB of 256 KiB, which is not the whole stream"
+	if text, isError := callTold(t, tr, context.Background(), downloadTool, cancelArgs); isError ||
+		!strings.HasPrefix(text, want) || strings.Contains(text, "broken") {
+		t.Errorf("expected the close told, not a portal broken, got %v: %q, expected it to begin with %q", isError,
+			text, want)
+	}
+	waitUntil(t, "the end of the input of the command", func() bool { return c.state() == "end" })
+	expectNothingLeft(t, tr.dir)
 }

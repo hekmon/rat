@@ -617,3 +617,32 @@ func TestPipeUploadStreamLost(t *testing.T) {
 		_ = o.up.Close()
 	})
 }
+
+// TestPipeUploadStreamCutByCause guards an upload portal cut by its context, with a cause, while
+// ratd received its request and has not answered yet: the opening fails with that cause, the stream
+// closed, rather than with the error net/http returns for a request it cut, which tells nothing of
+// why (a cancel, rat stopping).
+func TestPipeUploadStreamCutByCause(t *testing.T) {
+	received, hang := make(chan struct{}), make(chan struct{})
+	server, transport := fakeRatdTransport(t, func(w http.ResponseWriter, r *http.Request) {
+		close(received)
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	})
+	// before the fake stops, which waits for its handler
+	t.Cleanup(sync.OnceFunc(func() { close(hang) }))
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	// not watched: the opening closes the stream by itself
+	s, w, opened := startStreamPortal(ctx, &http.Client{Transport: transport}, server, "/dst")
+	returnedSoon(t, "the request received", received)
+	waitFor(t, "a read of the stream", func() bool { reads, _, _ := s.state(); return reads == 1 })
+	stopping := errors.New("rat stopping")
+	stop(stopping)
+	if o := openedSoon(t, opened); !errors.Is(o.err, stopping) {
+		t.Errorf("expected the cause of the cut, got %v", o.err)
+	}
+	expectStreamClosed(t, s, w)
+}

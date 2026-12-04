@@ -2285,3 +2285,24 @@ func TestTransferRatStops(t *testing.T) {
 	tt.stopRat(t)
 	expectNoTemporary(t, tt.local)
 }
+
+// TestAwaitBrokenBeforeReady guards a portal broken before its ready was told, its job not ended:
+// every call is told it broken, an error, never ready, whichever of the two the wait picks first,
+// the agent otherwise starting a command at a portal that will bring nothing more.
+func TestAwaitBrokenBeforeReady(t *testing.T) {
+	q := transferRequest{tool: downloadTool, local: "out.pipe", remote: "/remote/src.bin", localPipe: true}
+	j := &job{request: q, cancel: func() {}, ready: make(chan struct{}), broken: make(chan struct{}),
+		done: make(chan struct{}), closeAsked: make(chan struct{}),
+		brokenText: "The portal from /remote/src.bin to out.pipe is broken."}
+	close(j.ready)
+	close(j.broken)
+	tr := &transfers{jobs: map[string]*job{q.key(): j}}
+	// the wait picks either case at random, both ready: once proves nothing
+	for range 50 {
+		text, isError, told := tr.await(context.Background(), j, time.Now())
+		told()
+		if !isError || text != j.brokenText {
+			t.Fatalf("expected the portal told broken, got %v: %q", isError, text)
+		}
+	}
+}
