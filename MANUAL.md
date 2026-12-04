@@ -79,9 +79,9 @@ journalctl -u ratd-prod -f
   its user can write, naming the paths. The key stays the user's, ratd having to read it and
   refusing it readable by others: an agent can spoil it, and ratd then refuses to start, or copy
   it, which stopping the service does not revoke (see Security).
-- **The kill switch.** `systemctl stop ratd-prod` stops ratd, its endpoint first, the terminals
-  and the commands they run, and whatever else is left in the service: commands detached from
-  their terminals included (measured with systemd 252: a `nohup` command started by an agent is
+- **The kill switch.** `systemctl stop ratd-prod` stops ratd, its endpoint, the terminals and the
+  commands they run, and whatever else is left in the service: commands detached from their
+  terminals included (measured with systemd 252: a `nohup` command started by an agent is
   gone; with systemd 255 and tmux 3.4 too, whose panes ratd keeps in the service, see
   [`tmux/README.md`](tmux/README.md)). Keep `KillMode=control-group`: started by hand, ratd can
   not stop what detached from its terminals.
@@ -107,7 +107,8 @@ journalctl -u ratd-prod -f
 - **Logs** go to the journal: every tool call (the client, the tool, the outcome, never the
   content of what agents type or read), the start and stop, the bundle expiry warnings. Each
   level is a priority of the journal: `journalctl -u ratd-prod -p warning` shows what needs an
-  admin.
+  admin. `--log-level` sets the lowest level logged, by ratd and by rat alike (`debug`, `info`,
+  `warn` or `error`; `info` by default): `debug` adds a line per MCP request.
 
 ### macOS, with launchd
 
@@ -206,9 +207,17 @@ systemctl restart ratd-prod
 - **rat and rat-tool go with ratd.** They are released together: install them on the machines of
   the harnesses as well, where a harness runs the new rat when it next starts it. A rat of another
   version keeps relaying, but only the same version is sure to agree with ratd on its tools.
+- **A client named as tmux names its own is refused**, which rat-tool generated up to v0.2.0:
+  `client-` and digits (`client-1`), a name beginning with `tty`, `console` (see What rat checks).
+  Upgraded, rat does not start with the directory of such a client, naming its certificate and
+  the rule, and ratd answers that client 403. Run the new `rat-tool bundle inspect` on a client
+  directory to know before upgrading. A bundle being closed, renaming a client is generating a
+  new bundle, and deploying it.
 - **File transfers take both.** A rat offering them needs a ratd serving them: with an older ratd,
-  rat tells the agent that ratd must be upgraded, and an older rat offers no transfers at all.
-  Upgrading ratd cuts the transfers under way, as it cuts the terminals.
+  rat tells the agent that ratd must be upgraded. An older rat offers no transfers at all, and
+  does not start when given `--transfers-dir`, a flag it does not know: upgrade rat on a machine
+  before adding the flag to its harness. Upgrading ratd cuts the transfers under way, as it cuts
+  the terminals.
 - **On macOS**, `launchctl bootout` then `bootstrap` take the place of the restart, and commands
   detached from their terminals outlive it (see macOS, with launchd).
 - **Renewing a certificate takes no restart** (see Renewal).
@@ -545,7 +554,9 @@ transfer. In the harness, with its client directory:
   Replacing a file takes the `overwrite` parameter, which guards against mistakes, not against an
   agent misled by what it read: the directory is the boundary.
 - **On the machine of ratd**, transfers read and write wherever its user can, as `write_file` and
-  `read_file` do: the Unix user is the boundary there (see Deploying safely).
+  `read_file` do: the Unix user is the boundary there (see Deploying safely). ratd serves them to
+  every client, with no switch: `--transfers-dir` opens the machine of the harness, the machine of
+  ratd being open to its clients already.
 - **All or nothing.** A transfer writes a temporary file next to its destination
   (`.NAME.rat-XXXXXXXX`), put in its place once complete: a transfer cut, refused or canceled
   leaves the previous version whole. A file still being written (a log, a build output) fails the
@@ -582,12 +593,13 @@ transfer. In the harness, with its client directory:
   there; rat makes its own within the transfers directory, as any local path. They never start a
   command, nor stop one. A portal stays open until its stream ended or the agent closes it
   (`cancel`): rat and ratd, stopping, close their side and delete their pipe, but a portal left
-  open on ratd by a rat that stopped may stay there until closed, or until ratd stops. A rat or a
-  ratd killed leaves its pipe behind, an empty entry which can be removed. `local_pipe` is for
-  Unix, a rat on Windows refusing it, where `remote_pipe` works. A portal is promised on a direct
-  connection: a proxy between rat and ratd may hold its "ready" until the stream ended. What a
-  portal promises, and where that stops, is listed in `cmd/ratd/README.md` (What a portal
-  promises).
+  open on ratd by a rat that stopped may stay there until closed, or until ratd stops. A command
+  reading the pipe of a rat that stops (the harness quitting) gets the end of its input, and takes a
+  stream cut there for a whole one: nothing tells otherwise. A rat or a ratd killed leaves its pipe
+  behind, an empty entry which can be removed. `local_pipe` is for Unix, a rat on Windows refusing
+  it, where `remote_pipe` works. A portal is promised on a direct connection: a proxy between rat
+  and ratd may hold its "ready" until the stream ended. What a portal promises, and where that
+  stops, is listed in `cmd/ratd/README.md` (What a portal promises).
 - **Through the same door.** Transfers reach the port of ratd with the same client certificate,
   through the proxy of the environment if any: nothing else to open. Both sides log one line per
   transfer (the paths and the size, never the content), and `systemctl status` counts the

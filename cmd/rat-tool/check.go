@@ -37,9 +37,10 @@ func checkCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "check",
 		Usage: "check a running ratd from a client directory, as a harness reaches it",
-		Description: "Takes the flags of rat: copy the command line of a harness to check it. Checks step by step, " +
-			"stopping at the first failure: the files of the client directory, the network, TLS, MCP, the tools. " +
-			"It calls no tool, leaving nothing behind on the server.",
+		Description: "Takes the flags of rat naming ratd and the client directory (--server, --bundle): copy them " +
+			"from the command line of a harness to check it. Checks step by step, stopping at the first failure: " +
+			"the files of the client directory, the network, TLS, MCP, the tools. It calls no tool, leaving nothing " +
+			"behind on the server.",
 		Flags:  flags.Flags(),
 		Action: checkRatd,
 	}

@@ -16,12 +16,14 @@ rat-tool check --server HOST:PORT --bundle DIR
 ## bundle generate
 
 Generates the bundle of a tenant (see package `mtls`): the tenant and at least one client are
-required, validated as tmux names, the client names unique. It runs wherever the admin trusts:
-nothing in a bundle is tied to the server nor to a client. The output directory must not exist,
-as replacing a bundle silently breaks every client deployed with it: the error says so, and how
-to regenerate (remove it, or choose another one). It prints the tenant, the directory of each
-side and what it is for, the CA fingerprint and the expiry, and reminds to copy each directory
-to its side only.
+required, validated as tmux names (letters, digits, `_` and `-`, up to 32 characters), the client
+names unique, and none of them a name tmux gives its own clients, whose session tmux would reach
+instead: `client-` and digits, a name beginning with `tty`, `console`. It runs wherever the admin
+trusts: nothing in a bundle is tied to the server nor to a client. The output directory must not
+exist, as replacing a bundle silently breaks every client deployed with it: the error says so, and
+how to regenerate (remove it, or choose another one). It prints the tenant, the directory of each
+side and what it is for, the CA fingerprint and the expiry, and reminds to copy each directory to
+its side only.
 
 ## bundle inspect
 

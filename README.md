@@ -161,10 +161,10 @@ itself, in every session, or miss:
 - **Every answer tells what happened, and what to do next.** Errors included: an agent never
   gets a bare error code nor a tmux message to decipher, but a sentence saying what was done or
   not, why, and how to go on, naming the tool or the parameter to use. An unknown key lists the
-  key names; a denied permission names the user ratd runs as; a missing window tells to create it
-  (`create_window`); input sent while the terminals were restarting tells that nothing was sent,
-  and to wait for the prompt before sending again. Successes say as much: `Pasted in build, Enter
-  not pressed.` tells exactly what the terminal received.
+  key names; a denied permission names the user ratd runs as; a missing window points to the list
+  of those that exist (`list_windows`); input sent while the terminals were restarting tells that
+  nothing was sent, and to wait for the prompt before sending again. Successes say as much:
+  `Pasted in build, Enter not pressed.` tells exactly what the terminal received.
 - **The same terminal everywhere.** bash (whatever the login shell of the account), starting at
   home, a neutral UTF-8 locale (English messages, stable formats), no tmux configuration, and no
   pager: `git log` prints its output rather than opening `less` for the agent to quit.
@@ -216,10 +216,10 @@ telling how it ended.
 Local paths are within the transfers directory: relative to it, or absolute and beginning with it.
 
 Paths are absolute or start with `~/`. What `read_window` and `read_file` return is bounded by
-the read budget of ratd (64 KiB by default, `--read-budget`): a longer output is read a range at
-a time. `list_windows`, `read_window`, `wait_window` and `read_file` only read; the others act on
-the terminals or the files, and only `send_text` and `send_keys` reach beyond RAT, through what
-runs in the terminals.
+the read budget of ratd (64 KiB by default, `--read-budget`, 20 KiB at least): a longer output is
+read a range at a time. `list_windows`, `read_window`, `wait_window` and `read_file` only read; the
+others act on the terminals or the files, and only `send_text` and `send_keys` reach beyond RAT,
+through what runs in the terminals.
 
 ## Components
 
@@ -264,6 +264,8 @@ reach each other need a Unix user each, or better, a container or a machine each
   behave differently in ways RAT relies on, and are not supported.
 - **bash 4.4 or later**, which terminals run. macOS ships bash 3.2: install a recent one
   (`brew install bash`) and make sure it comes first in the PATH of ratd.
+- **Linux or macOS for ratd**, which needs tmux. rat and rat-tool also run on Windows, where a
+  harness reaches a ratd of another machine.
 - **Go 1.27.1 or later**, only to build from source.
 
 ## Getting started
@@ -300,6 +302,9 @@ Generate the bundle of a tenant, with a client per harness:
 ```sh
 rat-tool bundle generate --tenant prod --client alice --client bob --output bundle-prod
 ```
+
+Names are plain: letters, digits, `_` and `-`, up to 32 characters. A client is not named as tmux
+names its own: `client-` and digits (`client-1`), a name beginning with `tty`, `console`.
 
 With a PKI of your own, a sub CA of it can issue them instead (see
 [A sub CA of your PKI](MANUAL.md#a-sub-ca-of-your-pki)).
@@ -366,7 +371,8 @@ whatever the Unix user running ratd can:
   the agents started, detached ones included.
 - **A directory for the transfers.** With `--transfers-dir`, agents read and replace any file of
   that directory of the machine of the harness, by a path beginning with it, and no other path; a
-  symbolic link put in it is followed: give them one of their own, never your home nor a project.
+  symbolic link among its directories is followed wherever it leads, one at the end of a path
+  refused: give them one of their own, never your home nor a project.
 
 Running ratd as a service, and deploying it safely, are in the [manual](MANUAL.md):
 [Deployment](MANUAL.md#deployment), [Security](MANUAL.md#security), and
