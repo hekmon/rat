@@ -20,6 +20,24 @@ As for a transfer, the list below is what a review checks the code against. A fi
 when it breaks a guarantee, reproduced on a local file system on Linux or macOS; otherwise it is a
 limit, a line below and no code, or nothing. A fix adds no promise.
 
+**Where two events meet.** A portal has instants where two events meet and nothing orders them: a
+command opening or leaving a pipe as its portal closes or is cut, a close or a stop arriving as a
+request returns, a stream ending as its link is cut. Each side then acts on what it saw first.
+Such an instant lasts a few system calls: a finding is in one when it is reproduced only by timing
+one event against the other, and no longer with the two a second apart. Inside it, three things
+hold, and a finding is a bug only when it breaks one of them:
+
+- **nothing told whole that is not**: Done is told of a stream delivered whole and of no other
+  (P3), and a destination file is whole or untouched (P7);
+- **nothing left** by rat nor ratd: no pipe, no temporary file, no end left open (P10);
+- **nothing waits past its bound**: a tool call 50 seconds, a stop of rat or of ratd 10 seconds,
+  the grace ratd gives its calls in flight.
+
+The rest holds outside it: what an answer tells of a command (P11), which of two outcomes is told,
+a stop delayed by nothing (P12). Inside, an answer may tell the instant before or the one after,
+and a command may be given what either gives. Such a finding is a limit, its line below (Q16 and
+Q23 are of that kind), and no code.
+
 **Guarantees.**
 
 - **P1. The pipes are the portal's.** A portal makes its pipes, at the paths named: rat the local
