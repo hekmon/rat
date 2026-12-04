@@ -6,11 +6,12 @@
 //
 // # Relay
 //
-// Rat relays JSON-RPC messages as they are, bytes untouched, in both directions, presenting the
-// certificate of the client directory it is given, which names its session. It reads inside
-// messages only to prepare the HTTP requests: the protocol version (carried by each request from
-// protocol 2026-07-28 on, negotiated by initialize before), the headers the transport derives from
-// a request, and cancellations, which end the request of the call they name. It keeps no other
+// Rat relays JSON-RPC messages as they are, in both directions, never decoding one to encode it
+// again (an answer spanning lines is compacted, and see File transfers for what it adds),
+// presenting the certificate of the client directory it is given, which names its session. It reads
+// inside messages only to prepare the HTTP requests: the protocol version (carried by each request
+// from protocol 2026-07-28 on, negotiated by initialize before), the headers the transport derives
+// from a request, and cancellations, which end the request of the call they name. It keeps no other
 // state and holds no terminal: persistence stays in ratd, and a ratd restart only fails the
 // requests sent meanwhile.
 //
@@ -19,9 +20,11 @@
 // With --transfers-dir, rat also adds what needs the machine of the harness, which ratd can not
 // reach: upload_file and download_file, which copy files by path between that directory and the
 // machine of ratd, their bytes never reaching a model. Rat adds them to the tool list of ratd, and
-// answers their calls itself, over the transfer endpoints of ratd (package connect). A transfer
-// outlasting a call goes on as a job, found again by its paths. Without the directory, rat relays
-// alone.
+// answers their calls itself, over the transfer endpoints of ratd (package connect), naming them
+// in the copy hints of the texts of ratd. A transfer outlasting a call goes on as a job, found
+// again by its paths. An end of a transfer may be a named pipe, a portal: one ratd makes on its
+// machine (remote_pipe), one rat makes in its directory (local_pipe, not on Windows), or both.
+// Without the directory, rat relays alone.
 //
 // # Errors
 //

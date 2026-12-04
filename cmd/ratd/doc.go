@@ -34,11 +34,15 @@
 // headers (package connect holds the contract). Both are all or nothing, but an upload asked in
 // place (Rat-In-Place), which writes into the file it replaces; both refuse a symbolic link at the
 // end of their path, and fail a file that changed while it was read (package internal/stamp).
+// Asked with Rat-Pipe, the end of a transfer on this machine is a named pipe ratd makes (package
+// internal/pipe), which makes it a portal: a stream to or from a command, copied as it comes,
+// until its source ends or a DELETE of the same endpoints closes it.
 //
 // # tmux server
 //
 // Ratd takes its tenant by starting the tmux server before listening, keeps it running,
 // restarting it when it dies on its own, and exits when that makes no sense: a first start
-// failing, or a server dying repeatedly. Stopping ratd closes its endpoint, then stops every
-// terminal.
+// failing, or a server dying repeatedly. Stopping ratd closes its endpoint, cutting the transfers
+// under way, then stops every terminal, then closes the pipes of the portals it held for their
+// commands.
 package main

@@ -120,8 +120,9 @@ CRLs valid for a short time bound it. The proxy comes from the environment.
 
 ratd fetches it while starting, before its terminals exist, and refuses to start without a valid
 one, or with its own certificate revoked: starting would let in the certificates the CRL
-revokes, and refusing loses no terminal. A client fetches it at its first handshake: rat
-contacts nothing before its first request.
+revokes, and refusing loses no terminal. A client fetches it at its first request, before its
+handshake (`connect.HTTPClient`), or during it when it uses `ClientConfig` alone: rat contacts
+nothing before its first request.
 
 Then each fetches it again as it is used, one fetch at a time, never on a timer: an idle side
 fetches nothing.

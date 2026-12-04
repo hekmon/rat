@@ -19,8 +19,9 @@ rat --server HOST:PORT --bundle DIR [--transfers-dir DIR] [--log-level info]
   transfers): not offered without it.
 - Nothing else: no configuration file, no environment variable.
 
-These flags are declared once, in package `internal/flags`, shared with `rat-tool check`: a
-harness command line is checked by copying it, with the same names and the same checks.
+`--server` and `--bundle` are declared once, in package `internal/flags`, shared with `rat-tool
+check`: a harness command line is checked by copying them from it, with the same names and the
+same checks.
 
 At startup, rat loads and checks its client directory (key matching the certificate, CA, role,
 validity, name, see package `mtls`): a failure is written on stderr before it exits, and the
@@ -29,7 +30,9 @@ validity, a year for a bundle (see Expiry in `mtls/README.md`), then every day w
 the certificate in use: a rat runs for weeks, and would otherwise tell nothing of a certificate
 left unrenewed until every request fails. It does not contact ratd before the first message, nor
 fetch the CRL of its CA (see Revocation in `mtls/README.md`): a ratd or a PKI briefly down does
-not fail the startup of the harness, the first request tells.
+not fail the startup of the harness, the first request tells. With `--transfers-dir`, it checks
+that the directory exists, and resolves it, links included: the path resolved is the one local
+paths begin with, an absolute path through a link naming the directory being refused.
 
 ## Relay
 
@@ -77,7 +80,8 @@ not fail the startup of the harness, the first request tells.
   apart from the cancel of the agent, a context being done once. It waits for them to remove
   their temporary files; an upload ratd already received whole may still be written, one written
   in place may be left partly written, nobody left to tell the agent, and a download rat received
-  whole is still put in place, a cancel of the agent alone stopping it then (see Cancellation). A
+  whole is still put in place, a cancel of the agent alone stopping it then (`cancel`, see File
+  transfers). A
   file system that stops answering in the transfers directory (a stale NFS mount) holds the
   transfers reading or writing it, and so the stop, until it answers: no call waits for it longer
   than its wait, and the transfers of other paths go on, each job checking its local side outside
@@ -95,8 +99,9 @@ The harness still cancels with the notification, on stdio. rat keeps the calls i
 identifier (as JSON-RPC compares them: 1 and "1" differ), registered before relaying them and
 dropped once done, and ends the request of a call canceled. Nothing is written for it, as
 JSON-RPC expects no response to a canceled request, unless rat had already taken its answer to
-write it: a call is canceled or answered, one or the other, a cancel coming too late then. The notification is relayed all the same.
-Whatever the version: before 2026-07-28, ratd lets the call finish, within its 10 seconds.
+write it: a call is canceled or answered, one or the other, a cancel coming too late then. The
+notification is relayed all the same. Whatever the version: before 2026-07-28, ratd lets the call
+finish, within its 10 seconds, and what a `wait_window` waits on top.
 
 Canceling a call ending in tmux kills its tmux client, which pastes all of a text or none of it
 (see `tmux/README.md`).
@@ -260,8 +265,9 @@ that rat offers its transfers, for ratd to write its texts accordingly, a header
   - `ratd at HOST:PORT sent an invalid response: …`.
 
   A notification has no identifier to answer: its failure is only logged.
-- **Lines it can not relay**: not JSON (-32700, `invalid JSON-RPC message: …`), over 16 MiB
-  (-32050, `message over 16 MiB, not relayed`), answered with a null identifier. rat reads on.
+- **Lines it can not relay**: not JSON (-32700, `invalid JSON-RPC message: …`), a request whose
+  identifier is not one of JSON-RPC (-32600, the same text), over 16 MiB (-32050, `message over
+  16 MiB, not relayed`), answered with a null identifier. rat reads on.
 - **Its own failures at startup**: stderr, then exit.
 
 Nothing is retried: the harness, or the agent, decides. A request gets 30 seconds, above the 10
@@ -271,7 +277,8 @@ ratd gives a tool call, so that a connection hanging is cut rather than waited f
 ## Logs
 
 `log/slog`, text handler, on stderr, which harnesses keep: startup (version, server, tenant,
-session, bundle expiry, the address of the CRL or none, the proxy or none), each newer CRL, a fetch of the CRL
+session, bundle expiry, the address of the CRL or none, the proxy or none, the transfers
+directory or none), each newer CRL, a fetch of the CRL
 failing (a warning, with when the CRL held goes stale), a renewal of its certificate (a warning
 when its key changed) and files refused (see Renewal in `mtls/README.md`), relay failures (the
 method and identifier, the error), expiry warnings, the stop and its reason, and one line per

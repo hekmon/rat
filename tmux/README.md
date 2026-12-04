@@ -490,7 +490,7 @@ The obvious way, `send-keys -l -- text`, fails agents twice:
 Text is therefore loaded into a tmux buffer from stdin, then pasted, in the same invocation:
 
 ```
-load-buffer -b rat-input-N - ; copy-mode -q -t =session:=window ; paste-buffer -t =session:=window -b rat-input-N -r -d -p ; send-keys -t =session:=window Enter
+load-buffer -b rat-input-N - ; copy-mode -q -t =session:=window ; set-option -pu -t =session:=window @rat_prompt ; set-option -p -t =session:=window @rat_input TIME ; paste-buffer -t =session:=window -b rat-input-N -r -d -p ; send-keys -t =session:=window Enter
 ```
 
 - stdin is not subject to the message limit (115 KB went through unchanged in a manual test,
@@ -503,6 +503,8 @@ load-buffer -b rat-input-N - ; copy-mode -q -t =session:=window ; paste-buffer -
 - `load-buffer` creates no buffer from an empty input, and the paste would then fail: an empty
   text only presses Enter, if asked.
 - `copy-mode -q` leaves any tmux mode, right before the paste (see Input leaves tmux modes).
+- The two `set-option` clear the prompt the window recorded and record the time of the input, for
+  rat to tell when the command sent finished (see `@rat_prompt` and `@rat_input` below).
 
 Nothing is added nor removed, and Enter is only pressed when asked, as a separate key. A text
 holding control characters is refused instead (see Control characters are refused).

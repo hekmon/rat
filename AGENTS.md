@@ -24,11 +24,13 @@ at once, and to know what they leave behind.
   is ratd's value: the plumbing (e.g. a session created on first use) stays hidden, to avoid tool
   and context bloat. It reads and writes files itself: tmux is its terminal backend, not its file
   backend. Next to MCP, it serves the file transfers of rat on two HTTP endpoints of its own, by
-  path, their bytes never reaching a model (see `cmd/ratd/README.md`).
+  path, their bytes never reaching a model (see `cmd/ratd/README.md`). An end of a transfer may
+  be a named pipe ratd makes, which makes it a portal: a stream to or from a command.
 - **`rat` (bridge)**: a stdio MCP server relaying to ratd, for harnesses that can not present a
   client certificate (most of them). It relays messages as they are, presenting the
   certificate, and adds what needs the machine of the harness, which ratd can not reach: with
-  `--transfers-dir`, the file transfers `upload_file` and `download_file`, which it runs itself.
+  `--transfers-dir`, the file transfers `upload_file` and `download_file`, which it runs itself,
+  a named pipe at their local end included, which it makes in that directory (not on Windows).
 - **`rat-tool`**: the utility. It creates and inspects bundles, and checks a running ratd end to
   end. It holds every secondary feature, so that ratd and rat keep a single mode each.
 - **`connect` package**: how a client reaches ratd: the defaults ratd and its clients share (path,
@@ -37,7 +39,13 @@ at once, and to know what they leave behind.
   directly, and the client side of the file transfers. The flags naming a ratd and a client directory are in `internal/flags`, shared by rat
   and `rat-tool check`.
 - **`cmd/ratd/tools`**: the inputs of ratd's tools (names, types, schemas), which ratd serves and
-  rat reads to build the requests it relays.
+  rat reads to build the requests it relays, and what else the two agree on: the names of rat's
+  own tools, the bounds of a wait, the copy hints of ratd's texts and what rat puts in their place.
+- **`internal`**: what the binaries share and no other program imports: the mechanics of a named
+  pipe, for the portals (`pipe`), telling that a file changed while it was read (`stamp`), the
+  names of the temporary files of a transfer (`tempname`), the flags naming a ratd and a client
+  directory (`flags`), the version (`version`), and the directories of a sub CA, for tests
+  (`testpki`).
 
 A tmux session can not exist without a window: the controller creates sessions with a first
 window named `main`, and a session disappears with its last window. ratd hides this from agents:
@@ -68,7 +76,10 @@ An agent closing all its windows simply finds a fresh `main` on its next call.
   Files are read and written on ratd's machine, as its user, never inside an ssh session or a
   container running in a terminal. Copied by path, with the file transfers of rat, their bytes
   never reach a model: ratd reads and writes them on its machine, rat on the machine of the
-  harness, by paths beginning with its transfers directory only.
+  harness, by paths beginning with its transfers directory only. A transfer may take a named
+  pipe for a file, at an end or at both (a portal): what a command writes is copied as it comes,
+  to a file or to a command reading, rat and ratd making their pipe, never starting a command
+  nor stopping one.
 - **What reaches a model is bounded.** Window captures and file reads are checked (text, a
   regular file) and bounded (the read budget) before being sent: what reaches a model's context
   can not be taken back.
@@ -109,8 +120,10 @@ tenant.
 - **Stopping rat leaves nothing behind**, in three levels:
   - **Stopping ratd closes the door**: first its endpoint, so that no call gets in anymore, then
     its tmux server, every terminal and the processes attached to them. A call waiting for a
-    command returns at once: what agents wait for never delays the stop. An admin stopping the
-    service is sure that no terminal and no way in is left, without hunting for tmux sockets.
+    command returns at once, and a transfer under way is cut with the door: what agents wait
+    for or copy never delays the stop. The pipes ratd held for commands go last, once the
+    terminals stopped. An admin stopping the service is sure that no terminal and no way in is
+    left, without hunting for tmux sockets.
   - **The service manager stops what escapes**: commands detached from their terminal (`nohup`,
     `setsid`, `disown`, daemons, what a script left in the background) survive tmux. systemd stops
     them with the service, killing every process left in its control group
@@ -129,7 +142,7 @@ tenant.
     outside the service (crontab, user services, ssh keys, files) is beyond it. A Unix user for
     rat alone lets the admin find and stop all of it at once, and lock the account. What was
     copied off the machine is beyond any level, the server key included, which ratd reads as that
-    user: only a new bundle revokes it.
+    user: only a new bundle revokes it, or the PKI of a sub CA revoking its certificate.
 - **A tmux server dying on its own is restarted** (a crash, the OOM killer, `tmux kill-server`
   typed in a terminal), by ratd, the controller only reporting the exit. Its terminals and their
   commands are lost, as when ratd stops. Repeated deaths make ratd exit, for its supervisor to
@@ -190,9 +203,9 @@ look, and enforced by tests where it can be checked.
 - **Names** carry meaning too: a name stating its concept needs less comment.
 - **The README and the manual** are for the people using rat, not its design: the README tells
   what rat is and how to try it, for a sysadmin evaluating it on a machine of their own; the
-  manual (`MANUAL.md`) how to run it in production: deployment, security, the shell
-  configuration of the terminals. What a reader needs before trying rat goes in the README, the
-  rest in the manual, keeping the README short enough to be read.
+  manual (`MANUAL.md`) how to run it in production: deployment, security, the file transfers,
+  the shell configuration of the terminals. What a reader needs before trying rat goes in the
+  README, the rest in the manual, keeping the README short enough to be read.
 
 Everywhere:
 

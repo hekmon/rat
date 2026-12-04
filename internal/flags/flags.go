@@ -1,7 +1,7 @@
 // Package flags holds the command line flags of the clients of ratd: the ratd to reach and the
 // client directory to present to it. They are declared once, for rat and rat-tool check, so that a
-// harness command line is checked by copying it, with the same names and the same checks. The
-// server has no default, as which machine to reach is the whole point of the configuration.
+// harness command line is checked by copying them from it, with the same names and the same checks.
+// The server has no default, as which machine to reach is the whole point of the configuration.
 //
 // Internal: package connect, which programs outside rat import, gets no dependency on the command
 // line library.
