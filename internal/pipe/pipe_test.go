@@ -15,12 +15,12 @@ import (
 )
 
 // TestReleaseWritesUntilThePumpLeft guards the release of a pump waiting in a read of its pipe
-// against another command reading that pipe (Q7 of the contract): the byte written to release the
-// pump may go to that command, so it is written again until the pump ended, a close and a stop
-// otherwise waiting for the command writing to write again. The other command is the test, which
-// takes every byte: Release returns only once the end of the pump is handed, having written more
-// than one meanwhile. The users of the package guard it end to end, where the byte goes to another
-// command only now and then (TestPortalCloseOtherReaders in cmd/ratd,
+// against another command reading that pipe (Q7 of What a portal promises): the byte written to
+// release the pump may go to that command, so it is written again until the pump ended, a close and
+// a stop otherwise waiting for the command writing to write again. The other command is the test,
+// which takes every byte: Release returns only once the end of the pump is handed, having written
+// more than one meanwhile. The users of the package guard it end to end, where the byte goes to
+// another command only now and then (TestPortalCloseOtherReaders in cmd/ratd,
 // TestUploadFromPipeCancelOtherReaders in cmd/rat).
 func TestReleaseWritesUntilThePumpLeft(t *testing.T) {
 	p := New(filepath.Join(t.TempDir(), "in.pipe"), PumpReads)

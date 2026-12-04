@@ -28,7 +28,7 @@ func (t *transfers) pumpOpens(p *pipe.Pipe) {
 // runDownloadIntoPipe runs j, a download into a pipe rat makes at its local path, from a remote file
 // or, with remote_pipe, from a pipe ratd makes at its remote path (a pipe into a pipe), and tells how
 // it ended. The destination pipe goes the same way whatever the source; the source tells who closes
-// ratd's side at a cancel, and the texts. The order is the contract's:
+// ratd's side at a cancel, and the texts. The order is that of What a portal promises:
 //
 //   - The pipe is made first (P1), where nothing may be, refused otherwise with nothing touched and
 //     ratd never asked; only then is ratd asked, a plain file download or a portal of its own. Its
@@ -314,7 +314,7 @@ func readingCommandText(p *pipe.Pipe, end pipe.End) string {
 
 // runUploadFromPipe runs j, an upload into a remote file of what a command writes into a pipe rat
 // makes at its local path, and tells how it ended. For ratd it is a plain file upload, whose body
-// comes as the command writes. The order is the contract's:
+// comes as the command writes. The order is that of What a portal promises:
 //
 //   - The pipe is made first (P1), where nothing may be, refused otherwise with nothing touched; only
 //     then is ratd asked, the stream upload sending the bits of the pipe (P7: 0600, minus the umask

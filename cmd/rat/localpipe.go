@@ -10,10 +10,11 @@ import (
 // command of the agent writes into a pipe ratd makes; upload_file with local_pipe copies what a
 // command of the agent writes into such a pipe to a remote file, or, with remote_pipe too, into a
 // pipe ratd makes, for a command of the agent to read there. Both pipes together make a pipe into a
-// pipe, one each way (see pipes-contract.draft.md, and runDownloadIntoPipe, runUploadFromPipe and
-// runUploadPipeToPipe in localpipe_unix.go for how they run). This file holds what every system rat
-// is built for needs of them, the texts the job machinery tells; the pipe itself is Unix only
-// (package pipe), Windows refusing local_pipe (see localpipe_other.go).
+// pipe, one each way (see What a portal promises in cmd/ratd/README.md, whose promises, P, and
+// limits, Q, the comments name, and runDownloadIntoPipe, runUploadFromPipe and runUploadPipeToPipe
+// in localpipe_unix.go for how they run). This file holds what every system rat is built for needs
+// of them, the texts the job machinery tells; the pipe itself is Unix only (package pipe), Windows
+// refusing local_pipe (see localpipe_other.go).
 
 // downloadLocalPipeDescription tells, after downloadPortalDescription, what download_file does
 // with local_pipe: the command reading runs in the background of the shell, which otherwise waits

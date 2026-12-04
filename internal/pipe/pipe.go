@@ -445,10 +445,10 @@ const releaseEvery = 20 * time.Millisecond
 // how the pump ended, received on ended, the channel given to the pump. It writes a byte into the
 // pipe, which that read takes, the pump then leaving, closing set before, the byte never copied.
 // The byte is written again every releaseEvery until the pump ended: another command reading the
-// pipe (Q7 of the contract: not prevented) may take one, and a byte written once then left the
-// pump in its read, a close and a stop waiting for the command writing to write again. Such a
-// command is given those bytes, which are not of the stream. A pipe full (the pump not waiting in
-// a read then) takes none, and what stays in the pipe is deleted with it.
+// pipe (Q7 of What a portal promises: not prevented) may take one, and a byte written once then
+// left the pump in its read, a close and a stop waiting for the command writing to write again.
+// Such a command is given those bytes, which are not of the stream. A pipe full (the pump not
+// waiting in a read then) takes none, and what stays in the pipe is deleted with it.
 //
 // It writes nothing while the pump is not past its open: the pump then leaves at its open without
 // reading, and a byte would stay in the pipe, which Close would take for a command's.
