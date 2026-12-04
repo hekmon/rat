@@ -263,7 +263,8 @@ func (d *daemon) serve(ctx context.Context, listener net.Listener) error {
 
 // checkClients serves with next the requests of clients whose certificate names a plain name, is
 // still valid, and not revoked by the CRL of the CA (mtls.Side.CheckPeer), answering 403 the
-// others, and 503 every request while ratd can have no valid CRL, the body telling why. On every
+// others, and 503 every request while ratd can have no valid CRL, as one leaving while ratd
+// fetches its CRL again, which nobody reads, the body telling why. On every
 // request, rather than during the handshake alone: a connection kept alive outlives its
 // handshake, by hours for a client calling more often than the idle timeout, and Go refuses a
 // handshake with "bad certificate" whatever the reason. Without a CRL named by its certificate,

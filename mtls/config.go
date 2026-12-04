@@ -105,7 +105,8 @@ func ClientConfig(source Source) (*tls.Config, error) {
 			if !onlyRole(state.PeerCertificates[0], Server) {
 				return fmt.Errorf("%w: the certificate of the server is not a server certificate only", ErrRole)
 			}
-			// Bounded by the timeout of a fetch: VerifyConnection is given no context.
+			// Bounded by the timeout of each fetch it waits for (see Side.CRL): VerifyConnection
+			// is given no context.
 			return source.Side().CheckRevoked(context.Background(), state.PeerCertificates[0])
 		},
 	}, nil

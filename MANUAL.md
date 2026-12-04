@@ -383,9 +383,10 @@ it in every template of the sub CA, as a side whose certificate names none refus
 certificate names one, the CA revoking what it can not check. `rat-tool bundle inspect` tells,
 offline, where each directory fetches its CRL from, or that it names none.
 
-ratd fetches it while starting, and refuses to start without a valid one; rat at its first
-request. Both fetch it again as they are used, every 15 minutes in the background, a minute after
-a fetch failing, and at once when the CRL they hold is stale.
+ratd fetches it while starting, and refuses to start without a valid one; rat at its first request.
+Both fetch it again as they are used: 15 minutes after the last fetch, a minute after a fetch
+failing, the request finding it due waiting for it, and at every request when the CRL they hold is
+stale.
 
 - **Reachable from every side.** The CRL is fetched by ratd, and by rat on every machine running a
   harness, through the proxy of their environment if any (`HTTPS_PROXY`, `HTTP_PROXY`): a laptop
@@ -396,14 +397,18 @@ a fetch failing, and at once when the CRL they hold is stale.
   that CRL's next update. A running side refuses a CRL older than the one it holds. A
   distribution point over https, or CRLs valid for a short time, bound it.
 - **Failing closed.** A side refuses everything while it can have no valid CRL: an outage of your
-  PKI longer than the validity of its CRL cuts every agent. A fetch failing is a warning in the
-  logs, and in the status of ratd, with when the CRL held goes stale: CRLs valid for days, and
-  published daily, leave time to act.
+  PKI longer than the validity of its CRL cuts every agent. Until then the CRL held answers, a
+  fetch tried again every minute, the requests finding it due waiting for it: 10 seconds at most
+  when your PKI does not answer at all. A fetch failing is a warning in the logs, and in the
+  status of ratd, with when the CRL held goes stale: CRLs valid for days, and published daily,
+  leave time to act.
 - **Revoking takes up to 15 minutes**, once your PKI publishes the CRL: a side checks every request
-  against the CRL it holds, and fetches a newer one 15 minutes after the last fetch, from the next
-  request on, which the CRL held still answers. Nothing makes ratd fetch it sooner but a restart,
-  which stops every terminal: to cut a client at once, stop the service, and start it once your
-  PKI published the CRL, which ratd fetches while starting.
+  against the CRL it holds, and fetches a newer one at the first request coming 15 minutes or more
+  after the last fetch. That request waits for it, as do those coming meanwhile, and all are checked
+  against the CRL fetched: a ratd left quiet for a night refuses a client revoked since at its first
+  request. The price is a request waiting for your PKI every 15 minutes, 10 seconds at most. Nothing
+  makes ratd fetch it sooner but a restart, which stops every terminal: to cut a client at once,
+  stop the service, and start it once your PKI published the CRL, which ratd fetches while starting.
 - **Revoking a client** cuts it at its first request once ratd holds the CRL: the answer tells the
   client why. Its terminals keep running: stop them, or the service, as needed.
 - **Revoking the server certificate** makes every client refuse that ratd, once each holds the

@@ -401,26 +401,14 @@ func crlAt(t *testing.T, ca credential, thisUpdate, nextUpdate time.Time, serial
 	return der
 }
 
-// waitRefreshed waits for the fetch in the background of r, if any, to end.
-func waitRefreshed(t *testing.T, r *revocation) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		r.mu.Lock()
-		refreshing := r.refreshing
-		r.mu.Unlock()
-		if !refreshing {
-			return
-		}
-	}
-	t.Fatal("the fetch in the background did not end")
-}
-
 // TestCRLRefresh guards when a side fetches its CRL again, told by dates rather than durations: a
 // machine asleep for days counts them, and a clock set back fetches. While the CRL held is valid,
-// a check returns at once, fetching in the background crlRefresh after the last fetch, crlRetry
-// after a failure, keeping the CRL held; a CRL older than the one held is refused. Without a
-// valid CRL, every check fetches, and fails while it can not. Each fetch succeeding, newer or
-// not, and each failure, is told to the events of the side.
+// a check returns at once, unless a fetch is due, crlRefresh after the last fetch, crlRetry after
+// a failure: it then answers once the fetch ended, with the CRL fetched, so that the first check
+// after a quiet time refuses a certificate revoked meanwhile, or with the CRL held, kept when the
+// fetch fails; a CRL older than the one held is refused. Without a valid CRL, every check
+// fetches, and fails while it can not. Each fetch succeeding, newer or not, and each failure, is
+// told to the events of the side.
 func TestCRLRefresh(t *testing.T) {
 	ca := crlCA(t, "t")
 	var mu sync.Mutex
@@ -462,7 +450,6 @@ func TestCRLRefresh(t *testing.T) {
 	check := func(step string, expectedFetches int, expectedErr error) {
 		t.Helper()
 		err := ratd.CheckRevoked(context.Background(), bob.Certificate.Leaf)
-		waitRefreshed(t, ratd.revocation)
 		if !errors.Is(err, expectedErr) || (expectedErr == nil) != (err == nil) || fetched() != expectedFetches {
 			t.Errorf("%s: expected %v after %d fetches, got %v after %d", step, expectedErr, expectedFetches, err, fetched())
 		}
@@ -477,9 +464,9 @@ func TestCRLRefresh(t *testing.T) {
 	check("within the delay", 1, nil)
 	serve(http.StatusOK, revokingBob)
 	clock = start.Add(16 * time.Minute)
-	// the CRL held answers, the new one being fetched meanwhile
-	check("delay passed", 2, nil)
-	check("new CRL", 2, ErrRevoked)
+	// the first check after the delay answers with the CRL it fetched, not with the one held
+	check("delay passed", 2, ErrRevoked)
+	check("new CRL held", 2, ErrRevoked)
 	clock = clock.Add(3 * 24 * time.Hour)
 	check("asleep for 3 days", 3, ErrRevoked)
 	clock = clock.Add(-time.Hour)
@@ -499,6 +486,15 @@ func TestCRLRefresh(t *testing.T) {
 	check("stale, the PKI down", 7, ErrCRL)
 	check("stale, fetched at each check", 8, ErrCRL)
 
+	// the events of a fetch due are told once the checks waiting for it are released
+	told := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(news) == 2 && len(succeeded) == 4 && len(failures) == 4
+	}
+	for deadline := time.Now().Add(5 * time.Second); !told() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(news) != 2 || news[1].Len() != 1 {
@@ -591,6 +587,374 @@ func TestCRLWaitersShareFailure(t *testing.T) {
 	}
 	if _, err := ratd.CRL(context.Background()); !errors.Is(err, ErrCRL) || fetches.Load() < 2 {
 		t.Errorf("a check after the failure: expected a fetch of its own, got %v after %d fetches", err, fetches.Load())
+	}
+}
+
+// pausedPKI serves the CRL of a side and counts its fetches, the next fetch, once paused, blocking
+// until released: the checks arriving meanwhile are seen waiting for it.
+type pausedPKI struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	status int
+	body   []byte
+	// fetches counts the fetches received, entered and release pause the next.
+	fetches          int
+	entered, release chan struct{}
+}
+
+// newPausedPKI returns a pausedPKI serving body.
+func newPausedPKI(t *testing.T, body []byte) *pausedPKI {
+	t.Helper()
+	p := &pausedPKI{status: http.StatusOK, body: body}
+	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		p.fetches++
+		status, body, entered, release := p.status, p.body, p.entered, p.release
+		p.entered, p.release = nil, nil
+		p.mu.Unlock()
+		if entered != nil {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(p.server.Close)
+	return p
+}
+
+// serve makes the next fetches answer status and body.
+func (p *pausedPKI) serve(status int, body []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.status, p.body = status, body
+}
+
+// pause makes the next fetch block once entered, closing entered, until release is called, at
+// the latest when the test ends.
+func (p *pausedPKI) pause(t *testing.T) (entered <-chan struct{}, release func()) {
+	t.Helper()
+	in, out := make(chan struct{}), make(chan struct{})
+	p.mu.Lock()
+	p.entered, p.release = in, out
+	p.mu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { close(out) }) }
+	t.Cleanup(release)
+	return in, release
+}
+
+// fetched returns the number of fetches received.
+func (p *pausedPKI) fetched() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fetches
+}
+
+// refreshDue returns ratd, issued by ca, holding a CRL issued an hour ago and fetched from pki,
+// whose next fetch is due: crlNow moved past crlRefresh, until the test ends. bob is a client of
+// ca, which the CRL held does not revoke.
+func refreshDue(t *testing.T) (ratd, bob *Side, pki *pausedPKI, ca credential) {
+	t.Helper()
+	ratd, bob, pki, ca, _ = refreshDueAt(t)
+	return ratd, bob, pki, ca
+}
+
+// refreshDueAt is refreshDue, returning as well the date crlNow tells, for a test to move it
+// while checks wait: the CRL held is valid for a week from its first value.
+func refreshDueAt(t *testing.T) (ratd, bob *Side, pki *pausedPKI, ca credential, clock *atomic.Pointer[time.Time]) {
+	t.Helper()
+	ca = crlCA(t, "t")
+	start := time.Now().Round(0)
+	clock = new(atomic.Pointer[time.Time])
+	clock.Store(&start)
+	now := crlNow
+	t.Cleanup(func() { crlNow = now })
+	crlNow = func() time.Time { return *clock.Load() }
+	pki = newPausedPKI(t, crlAt(t, ca, start.Add(-time.Hour), start.Add(7*24*time.Hour)))
+	ratd = crlSide(t, ca, Server, "t", pki.server.URL)
+	bob = crlSide(t, ca, Client, "bob")
+	if _, err := ratd.CRL(context.Background()); err != nil || pki.fetched() != 1 {
+		t.Fatalf("first fetch: expected a CRL after one fetch, got %v after %d", err, pki.fetched())
+	}
+	later := start.Add(crlRefresh + time.Minute)
+	clock.Store(&later)
+	return ratd, bob, pki, ca, clock
+}
+
+// checksWaiting starts n checks of bob by ratd, once entered tells the fetch they wait for is in
+// flight, and returns their results, none of which comes while the fetch is held.
+func checksWaiting(t *testing.T, ratd, bob *Side, n int, entered <-chan struct{}) <-chan error {
+	t.Helper()
+	results := make(chan error, n)
+	for range n {
+		go func() { results <- ratd.CheckRevoked(context.Background(), bob.Certificate.Leaf) }()
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no fetch started by the checks")
+	}
+	// a bounded moment for the checks to reach the wait, none returning meanwhile
+	select {
+	case err := <-results:
+		t.Fatalf("a check answered before the fetch due ended, with %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	return results
+}
+
+// collect returns the n results of results, failing the test when one does not come.
+func collect(t *testing.T, results <-chan error, n int) []error {
+	t.Helper()
+	errs := make([]error, 0, n)
+	for range n {
+		select {
+		case err := <-results:
+			errs = append(errs, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d checks of %d never answered once the fetch ended", n-len(errs), n)
+		}
+	}
+	return errs
+}
+
+// TestCRLRefreshWaiters guards that checks finding a fetch due, or in flight, all wait for it,
+// one fetch serving them all, and answer with the CRL it fetched: none passes a certificate the
+// new CRL revokes while the fetch runs.
+func TestCRLRefreshWaiters(t *testing.T) {
+	ratd, bob, pki, ca := refreshDue(t)
+	now := crlNow()
+	pki.serve(http.StatusOK, crlAt(t, ca, now.Add(-time.Minute), now.Add(7*24*time.Hour),
+		bob.Certificate.Leaf.SerialNumber))
+	entered, release := pki.pause(t)
+	const checks = 5
+	results := checksWaiting(t, ratd, bob, checks, entered)
+	release()
+	for _, err := range collect(t, results, checks) {
+		if !errors.Is(err, ErrRevoked) {
+			t.Errorf("expected ErrRevoked, from the CRL fetched, got %v", err)
+		}
+	}
+	if n := pki.fetched(); n != 2 {
+		t.Errorf("expected one fetch for all the checks waiting, got %d fetches after the first", n-1)
+	}
+}
+
+// TestCRLRefreshFailing guards that checks waiting for a fetch due that fails, the PKI erring or
+// serving a CRL older than the one held, answer with the CRL held, once the fetch ended only,
+// and that the failure is told once, not once per check.
+func TestCRLRefreshFailing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		serve func(t *testing.T, ca credential, bob *Side) (int, []byte)
+	}{
+		{"HTTP error", func(*testing.T, credential, *Side) (int, []byte) {
+			return http.StatusInternalServerError, nil
+		}},
+		{"older CRL", func(t *testing.T, ca credential, bob *Side) (int, []byte) {
+			now := crlNow()
+			return http.StatusOK, crlAt(t, ca, now.Add(-2*time.Hour), now.Add(7*24*time.Hour),
+				bob.Certificate.Leaf.SerialNumber)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ratd, bob, pki, ca := refreshDue(t)
+			failures := make(chan error, 16)
+			ratd.OnCRL(CRLEvents{Failed: func(err error, _ *CRL) { failures <- err }})
+			pki.serve(tc.serve(t, ca, bob))
+			entered, release := pki.pause(t)
+			const checks = 5
+			results := checksWaiting(t, ratd, bob, checks, entered)
+			release()
+			for _, err := range collect(t, results, checks) {
+				if err != nil {
+					t.Errorf("expected bob accepted by the CRL held, got %v", err)
+				}
+			}
+			select {
+			case <-failures:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the failure was never told")
+			}
+			if n := pki.fetched(); n != 2 || len(failures) != 0 {
+				t.Errorf("expected the failure of one fetch told once, got %d more after %d fetches",
+					len(failures), n-1)
+			}
+		})
+	}
+}
+
+// TestCRLRefreshStaleMeanwhile guards a check waiting for a fetch due that fails, the CRL held
+// going stale while it waits: the CRL kept is no longer valid, so the check accepts nothing with
+// it and fetches as any check without a valid CRL, failing as that fetch does.
+func TestCRLRefreshStaleMeanwhile(t *testing.T) {
+	ratd, bob, pki, _, clock := refreshDueAt(t)
+	pki.serve(http.StatusInternalServerError, nil)
+	entered, release := pki.pause(t)
+	results := checksWaiting(t, ratd, bob, 1, entered)
+	stale := crlNow().Add(8 * 24 * time.Hour)
+	clock.Store(&stale)
+	release()
+	if err := collect(t, results, 1)[0]; !errors.Is(err, ErrCRL) {
+		t.Errorf("expected ErrCRL, the CRL kept being stale and the PKI failing, got %v", err)
+	}
+	if n := pki.fetched(); n != 3 {
+		t.Errorf("expected the fetch due, then one of the check for lack of a valid CRL, got %d "+
+			"fetches after the first", n-1)
+	}
+}
+
+// TestCRLRefreshOtherFetchLeft guards that the checks waiting for a fetch due are released by that
+// fetch alone, never by the fetch of a check lacking a valid CRL, which runs under the context of
+// that check: such a check leaving, its fetch fails, and the CRL held would answer those waiting,
+// then every check until the fetch due ended. The two fetches meet with the clock set back while
+// the first runs: the CRL held stale, a check fetches; the clock back, the CRL is valid again, a
+// fetch due, which waits for the first to end.
+func TestCRLRefreshOtherFetchLeft(t *testing.T) {
+	ratd, bob, pki, ca, clock := refreshDueAt(t)
+	due := crlNow()
+	pki.serve(http.StatusOK, crlAt(t, ca, due.Add(-time.Minute), due.Add(7*24*time.Hour),
+		bob.Certificate.Leaf.SerialNumber))
+	stale := due.Add(8 * 24 * time.Hour)
+	clock.Store(&stale)
+	enteredOther, _ := pki.pause(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	other := make(chan error, 1)
+	go func() { other <- ratd.CheckRevoked(ctx, bob.Certificate.Leaf) }()
+	select {
+	case <-enteredOther:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no fetch started by the check lacking a valid CRL")
+	}
+	// the clock back: the next fetch is the fetch due, held behind the first
+	enteredDue, releaseDue := pki.pause(t)
+	clock.Store(&due)
+	results := make(chan error, 1)
+	go func() { results <- ratd.CheckRevoked(context.Background(), bob.Certificate.Leaf) }()
+	// the check found the fetch due and started it, before the other leaves: coming after, it
+	// would find the failure of the other recorded, and no fetch due
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		ratd.revocation.mu.Lock()
+		started := ratd.revocation.refreshed != nil
+		ratd.revocation.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no fetch due started by the check")
+		}
+	}
+	cancel()
+	// its fetch failed: what it answers, the CRL held being valid again, is not the matter here
+	collect(t, other, 1)
+	select {
+	case <-enteredDue:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the fetch due never ran, the other ended")
+	}
+	select {
+	case err := <-results:
+		t.Fatalf("a check answered as another fetch failed, before the fetch due ended, with %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseDue()
+	if err := collect(t, results, 1)[0]; !errors.Is(err, ErrRevoked) {
+		t.Errorf("expected ErrRevoked, from the CRL the fetch due fetched, got %v", err)
+	}
+}
+
+// TestCRLRefreshEventsReentrant guards that an event of a fetch due may check the side again, the
+// fetch succeeding or failing: the checks waiting for it are released where its outcome is
+// recorded, before its events are told, an event otherwise waiting for the fetch telling it.
+func TestCRLRefreshEventsReentrant(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ratd, bob, pki, ca := refreshDue(t)
+			now := crlNow()
+			pki.serve(status, crlAt(t, ca, now.Add(-time.Minute), now.Add(7*24*time.Hour)))
+			again := make(chan error, 3)
+			check := func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, err := ratd.CRL(ctx)
+				again <- err
+			}
+			ratd.OnCRL(CRLEvents{
+				Fetched:   func(*CRL) { check() },
+				Succeeded: func(*CRL) { check() },
+				Failed:    func(error, *CRL) { check() },
+			})
+			if err := ratd.CheckRevoked(context.Background(), bob.Certificate.Leaf); err != nil {
+				t.Errorf("expected bob accepted, got %v", err)
+			}
+			// a newer CRL is told twice (Fetched, Succeeded), a failure once
+			events := 2
+			if status != http.StatusOK {
+				events = 1
+			}
+			for _, err := range collect(t, again, events) {
+				if err != nil {
+					t.Errorf("an event checking the side again: expected its CRL, got %v", err)
+				}
+			}
+			if n := pki.fetched(); n != 2 {
+				t.Errorf("expected the checks of the events answered with the CRL held, got %d "+
+					"fetches after the first", n-1)
+			}
+		})
+	}
+}
+
+// TestCRLRefreshCheckLeaves guards that a check whose context ends while it waits for a fetch due
+// returns at once, accepting nothing, with ErrCRL and the cause of its context, and that the fetch
+// is not cut by it: if it were, its failure recorded, the CRL held would keep answering for
+// crlRetry, a revoked client passing by canceling its own request.
+func TestCRLRefreshCheckLeaves(t *testing.T) {
+	ratd, bob, pki, ca := refreshDue(t)
+	now := crlNow()
+	pki.serve(http.StatusOK, crlAt(t, ca, now.Add(-time.Minute), now.Add(7*24*time.Hour),
+		bob.Certificate.Leaf.SerialNumber))
+	entered, release := pki.pause(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- ratd.CheckRevoked(ctx, bob.Certificate.Leaf) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no fetch started by the check")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrCRL) || !errors.Is(err, context.Canceled) ||
+			!strings.Contains(err.Error(), pki.server.URL) {
+			t.Errorf("expected ErrCRL, context.Canceled and the address of the CRL, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check did not return when its context ended")
+	}
+	release()
+	// the fetch, still in flight or ended, revokes bob
+	result = make(chan error, 1)
+	go func() { result <- ratd.CheckRevoked(context.Background(), bob.Certificate.Leaf) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrRevoked) {
+			t.Errorf("a later check: expected ErrRevoked, from the fetch the first left, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a later check never answered")
+	}
+	if n := pki.fetched(); n != 2 {
+		t.Errorf("expected the fetch the first check left to serve the later one, got %d fetches "+
+			"after the first", n-1)
 	}
 }
 

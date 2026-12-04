@@ -126,9 +126,14 @@ contacts nothing before its first request.
 Then each fetches it again as it is used, one fetch at a time, never on a timer: an idle side
 fetches nothing.
 
-- **While the CRL held is valid**, a check answers with it at once, and starts a fetch in the
-  background 15 minutes after the last one (a certificate revoked is refused within 15 minutes of
-  the PKI publishing it), or a minute after a fetch failing, the CRL held kept meanwhile.
+- **While the CRL held is valid**, a check answers with it at once, until a fetch is due: 15 minutes
+  after the last one, or a minute after a fetch failing. The check finding it due starts it and
+  waits for it, as do the checks coming meanwhile, each then answering with the CRL held: the one
+  fetched or, the fetch failing, the one kept. A certificate revoked is refused within 15 minutes of
+  the PKI publishing it, the time of a fetch aside, on a side left idle as on a busy one, for as
+  long as the PKI answers. The
+  fetch is not the check's: it runs under a context of its own, up to 10 seconds, and a check
+  leaving meanwhile (its request canceled) gets no answer, without ending the fetch.
 - **Without a valid CRL** (none yet, or the one held stale), every check fetches, and accepts no
   certificate while it can not: a side waking from sleep recovers as soon as its network does.
   Checks waiting on a fetch in flight take its result, the CRL or the failure: during an outage
@@ -136,7 +141,9 @@ fetches nothing.
 - **Delays are told by dates**, the CRL held being judged stale by its next update: the
   monotonic clock of Go, which durations use, stops on some systems while the machine sleeps,
   and a laptop asleep for days would count only the minutes it was awake. A clock set back makes
-  a fetch due, the delay being unknown.
+  a fetch due, the delay being unknown, but for one set back while a check lacking a valid CRL
+  fetches, that check leaving: its failure is recorded at the new date, and the CRL held, valid
+  again by that date, answers for a minute.
 - **A CRL older than the one held is refused**, the one held kept: a CRL replayed would un-revoke
   the certificates revoked since. Issued at the same date, it is the same CRL.
 
@@ -163,7 +170,9 @@ than its peers refusing it:
   than their idle timeout: before each request, it gets the CRL, which refreshes it; on a newer
   CRL, it closes its idle connections, for the next request to check the server during its
   handshake; and after each response, it checks the server of the connection used, still valid and
-  not revoked.
+  not revoked. A request that waited for the fetch of the CRL revoking the server may itself
+  still go out on a connection kept alive, those being closed as the newer CRL is told, after the
+  checks waiting for it are released: its response is dropped.
 
 A side whose certificate names no CRL refuses a peer whose certificate names one: the CA
 revokes, and the side could not check it, its certificate issued from another template than the
@@ -178,6 +187,12 @@ Rejected:
   choose an address for ratd to fetch.
 - **Fetching on a timer**: an idle side would fetch for nothing, a laptop asleep would miss its
   turns, and a side in use needs a fetch on use anyway.
+- **Answering with the CRL held while the fetch due runs**, in the background: no check would wait
+  for the PKI, but the first request reaching a side left idle would be checked against a CRL as old
+  as its idleness, a client revoked getting a command typed or a file written however long after,
+  and so would the requests coming before the fetch ended.
+- **Fetching under the context of the check**: a client leaving its request would fail the fetch,
+  the CRL held then answering its next request, for the minute before another fetch.
 - **Conditional requests** (`If-Modified-Since`): state to keep for little, at four fetches an
   hour of a small CRL.
 - **Warning in the last tenth of the validity of the CRL**, as of certificates: with a fetch every

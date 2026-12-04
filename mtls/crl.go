@@ -19,7 +19,8 @@ import (
 var (
 	// ErrCRL is returned when no valid CRL of the CA of a side can be had: its certificate names
 	// distribution points none of which is over HTTP, or the CRL could not be fetched, is refused,
-	// or is stale.
+	// or is stale. It is also returned to a check leaving while it waits for a fetch due, the CRL
+	// held valid: none it may answer with could be had in its time.
 	ErrCRL = errors.New("no valid CRL of the CA")
 	// ErrRevoked is returned for a certificate the CRL of its CA revokes.
 	ErrRevoked = errors.New("certificate revoked")
@@ -80,14 +81,16 @@ func crlAddress(cert *x509.Certificate) (string, error) {
 	return "", nil
 }
 
-// crlRefresh is how long a CRL held is used before fetching it again, in the background: a
-// certificate revoked is refused within crlRefresh of the PKI publishing it, and an idle side
-// fetches nothing.
+// crlRefresh is how long a CRL held is used before fetching it again, by the first check coming
+// after, which waits for the fetch: a certificate revoked is refused within crlRefresh of the PKI
+// publishing it, the time of a fetch aside, by a side left idle too, which fetches nothing
+// meanwhile.
 const crlRefresh = 15 * time.Minute
 
-// crlRetry is how long after a fetch failing in the background it is tried again, the CRL held
-// staying valid meanwhile. Without a valid CRL, every check fetches, those waiting on a fetch in
-// flight taking its result: a side waking from sleep recovers as soon as its network does.
+// crlRetry is how long after a fetch failing, the CRL held still valid, it is tried again, the
+// checks meanwhile answered with the CRL held. Without a valid CRL, every check fetches, those
+// waiting on a fetch in flight taking its result: a side waking from sleep recovers as soon as its
+// network does.
 const crlRetry = time.Minute
 
 // crlNow returns the current time without its monotonic reading, for tests to move: delays
@@ -110,8 +113,8 @@ type CRLEvents struct {
 }
 
 // revocation is the CRL of the CA of a side, fetched from the distribution point of the
-// certificate of the side when first needed, again in the background crlRefresh after, and at
-// once when the one held is stale.
+// certificate of the side when first needed, again by the first check coming crlRefresh after,
+// the checks waiting for that fetch, and at once when the one held is stale.
 type revocation struct {
 	// address is where the CRL is fetched from: the distribution point of own, never of a peer,
 	// which would let a client choose an address for ratd to fetch.
@@ -131,8 +134,9 @@ type revocation struct {
 	// attempts counts the fetches ended, lastErr is the error of the last, nil after a success
 	attempts int
 	lastErr  error
-	// refreshing tells a fetch in the background is running.
-	refreshing bool
+	// refreshed is what the checks wait on while a fetch due, started by one of them, runs: closed
+	// by that fetch recording its outcome, nil when no such fetch runs.
+	refreshed chan struct{}
 	// events are told what happens to the CRL.
 	events []CRLEvents
 }
@@ -159,13 +163,18 @@ func (s *Side) CRLURL() string {
 }
 
 // CRL returns the CRL of the CA of the side, valid now: the one held, or fetched from the
-// distribution point of the certificate of the side (see CRLURL) when none is held yet or the
-// one held is stale, so that a side contacts nothing before needing it. It returns nil when the
-// certificate names no distribution point.
+// distribution point of the certificate of the side (see CRLURL) when none is held yet, when the
+// one held is stale, or when a fetch is due (15 minutes after the last, a minute after a
+// failure), so that a side contacts nothing before needing it. It returns nil when the
+// certificate names no distribution point. It may thus wait for the PKI, each fetch bounded by
+// its timeout, and for more than one: a fetch due failing as the CRL held goes stale, another
+// call fetching ahead of it. ctx ending while a fetch due runs, it returns at once, that fetch
+// going on for the next calls.
 //
-// The error wraps ErrCRL when no valid CRL can be had, and ErrRevoked when the CRL revokes the
-// certificate of the side itself: a side revoked tells it, rather than its peers refusing it. A
-// Side built otherwise than by Load or Parse fetches none.
+// The error wraps ErrCRL when no valid CRL can be had or ctx ended while waiting for a fetch,
+// and ErrRevoked when the CRL revokes the certificate of the side itself: a side revoked tells
+// it, rather than its peers refusing it. A Side built otherwise than by Load or Parse fetches
+// none.
 func (s *Side) CRL(ctx context.Context) (*CRL, error) {
 	if s.revocation == nil {
 		return nil, nil
@@ -197,25 +206,48 @@ func (s *Side) CheckRevoked(ctx context.Context, cert *x509.Certificate) error {
 	return nil
 }
 
-// current returns the CRL held, valid now, starting a fetch in the background once due (see
-// crlRefresh, crlRetry), or fetching it first when none valid is held, each call fetching then.
+// current returns the CRL valid now. With a valid CRL held, it returns it at once, unless a fetch
+// is due (see crlRefresh, crlRetry) or in flight: it then waits for that fetch, starting it when
+// due, and returns the CRL held once it ended, fetched or kept, or an error wrapping ErrCRL and
+// the cause of ctx, ctx ending first. Without a valid CRL held, it fetches it first, each call
+// fetching then.
 func (r *revocation) current(ctx context.Context) (*CRL, error) {
 	now := crlNow()
 	r.mu.Lock()
 	crl := r.crl
-	if crl != nil && now.Before(crl.NextUpdate) {
-		if !r.refreshing && r.due(now) {
-			r.refreshing = true
-			// not the context of the call, which ends with it
+	valid := crl != nil && now.Before(crl.NextUpdate)
+	var refreshed chan struct{}
+	if valid {
+		if r.refreshed == nil && r.due(now) {
+			r.refreshed = make(chan struct{})
+			// Not under ctx: a check leaving would fail the fetch, the failure recorded leaving
+			// the CRL held to answer until crlRetry after. A revoked client canceling its own
+			// request would pass with the next.
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), crlTimeout)
 				defer cancel()
 				_, _ = r.refresh(ctx, false)
 			}()
 		}
+		refreshed = r.refreshed
+	}
+	r.mu.Unlock()
+	// Waiting rather than answering with the CRL held while the fetch runs: the first request
+	// after a quiet time would pass, however long after the revocation.
+	if refreshed != nil {
+		select {
+		case <-refreshed:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: waiting for the CRL fetched from %s: %w", ErrCRL, r.address,
+				context.Cause(ctx))
+		}
+		r.mu.Lock()
+		crl = r.crl
 		r.mu.Unlock()
-	} else {
-		r.mu.Unlock()
+		// the fetch failed, and the CRL kept went stale meanwhile
+		valid = crlNow().Before(crl.NextUpdate)
+	}
+	if !valid {
 		var err error
 		if crl, err = r.refresh(ctx, true); err != nil {
 			return nil, err
@@ -305,8 +337,17 @@ func (r *revocation) fetchAndRecord(ctx context.Context, waiting bool) (held, fe
 	}
 	now := crlNow()
 	r.mu.Lock()
-	r.attempted, r.failed, r.refreshing = now, err != nil, false
+	r.attempted, r.failed = now, err != nil
 	r.attempts, r.lastErr = r.attempts+1, err
+	// The checks waiting for a fetch due are released here, not once the events are told: an
+	// event checking the side again would wait for its own fetch. By that fetch alone, never by
+	// one of a check lacking a valid CRL, run under the context of that check: the check leaving,
+	// its failure would leave the CRL held to answer those waiting. The two only meet around the
+	// date the CRL held goes stale, or with the clock set back.
+	if !waiting && r.refreshed != nil {
+		close(r.refreshed)
+		r.refreshed = nil
+	}
 	newer = err == nil && (held == nil || fetched.ThisUpdate.After(held.ThisUpdate))
 	if err == nil {
 		r.crl = fetched
