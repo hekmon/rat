@@ -91,8 +91,9 @@ mode does not use. Names in the code say which one they mean.
 
 The tmux session of a request is the name in the client certificate presenting it: a session is
 a client of the tenant, named when the bundle is generated. Agents never see it nor choose it
-(no tool mentions sessions), and a client can only reach its own session. Agents meant to share
-terminals share a client certificate; agents meant to be apart get one each.
+(no tool takes one; an agent meets the word once, refused a path a portal of another session
+holds), and a client can only reach its own session. Agents meant to share terminals share a client
+certificate; agents meant to be apart get one each.
 
 The stateless handler asks for a server with each request (`getServer`, given the HTTP request):
 ratd reads the client name from the TLS connection there, and returns a server whose tools are
@@ -125,6 +126,12 @@ certificate from the bundle of the tenant (package `mtls`: a closed bundle gener
 `rat-tool`, or issued by a sub CA of another PKI), and ratd presents the server certificate of
 that bundle. The client name, which is its session, is logged with each call along with the
 address it connects from, telling which client did what, and from where (see Logs).
+
+The certificate of a client is checked at every request, not at its handshake alone, a connection
+kept alive outliving it by hours: its name, its validity, and the CRL of the CA when the server
+certificate names one (403 for the client, 503 for every client while ratd has no valid CRL). A
+renewed server certificate and a newer CRL are taken while running, without a restart. The design
+of both is in `mtls/README.md`.
 
 Rejected: a bearer token. It is a secret stored next to the terminals, in a file or an
 environment that agents, running as the same user, can read; with mTLS, nothing on the server
@@ -601,9 +608,10 @@ message tells an outcome the agent may act upon, such as nothing to close.
 | control character in a text | yes | the character and its line, `send_keys` for keys, `write_file` for content |
 | tmux restarting | yes | every window was lost, retry in a few seconds to find a fresh `main` |
 | tmux not answering in time | yes | logged, retrying may work |
-| file refused (not regular, not text, missing, denied, relative path, naming a directory, a range too far into a huge file to reach in time) | yes | why, and the terminal when it can do better |
+| file refused (not regular, not text, missing, denied, relative path, a NUL byte in its path, naming a directory, a range too far into a huge file to reach in time) | yes | why, and the terminal when it can do better |
 | file system failing (no space left, read-only…) | yes | the reason of the system, and whether the file may be partial |
 | file system not answering in time, or a write waiting past its call for another into the file | yes | logged, the file may still be written: check it before writing again |
+| ratd stopping while a call waits (`wait_window`, a `write_file` waiting for another into its file) | yes | ratd is stopping: the terminals stop with it, the file was not written |
 | anything else | yes | internal error, logged, retrying may work |
 | nothing to close | no | nothing to close |
 | window already existing | no | not created, what it runs and where |
@@ -638,9 +646,11 @@ stays MCP only. The contract is declared in package `connect`, with both sides o
   permission bits in `Rat-Mode` and its size in `Rat-Size`. HEAD answers the headers alone.
 - The answers of both endpoints carry `Rat-Version`, the version of ratd: a 404 without it comes
   from a ratd older than the transfers, whose mux serves `/mcp` alone, one with it from a missing
-  file. A refusal is a status (400, 403, 404, 409, 412, 415, 507, or 500 for a failure of the
-  system without a status of its own, an I/O error) with a sentence for the agent, which rat
-  relays, as it relays the 503 of every request while ratd has no valid CRL.
+  file. A client refused before any endpoint (403, or 503 without a valid CRL: see Authentication)
+  gets neither that header nor the echo of `Rat-Pipe`. A refusal is a status (400, 403, 404, 409,
+  412, 415, 507, or 500 for a failure of the system without a status of its own, an I/O error) with
+  a sentence for the agent, which rat relays, as it relays the 503 of every request while ratd has
+  no valid CRL.
 
 HTTP as designed: the URL names the endpoint, headers describe the file, the body is the file.
 Rejected: the path as a query parameter (`?path=`), a function call dressed as HTTP; the path in
@@ -695,37 +705,38 @@ from it, and what it reads is the upload. One request is the portal: its headers
 only its body waits, for the command. A portal whose only pipe is local, which rat makes on its
 machine, is the transfer of a file to ratd, and none of this. On the wire:
 
-- **`GET /download` with `Rat-Pipe: true`**: ratd makes a named pipe (mode 0600) at the path
-  `Rat-Path` names, where nothing may be (409 otherwise, touching nothing; a missing directory is
-  refused as the system tells it, none created; a path naming a directory by its form, 400, as
-  for the file of an upload), and answers 200 at once, flushed, before any
-  command: the headers say ready, the pipe existing and nothing having flowed. The answer carries
-  no `Rat-Size` nor `Rat-Mode` (a pipe has no size, and a file made from one takes 0600), and every answer to such a request, a
-  refusal included, echoes `Rat-Pipe: true`: one without it comes from a ratd older than the
-  portals, which took the request for a file download. The body is then what the command writes,
-  flushed as it comes. It ends cleanly, without `Rat-Error`, once the command closed its end, all
-  of it sent; a close asked, ratd stopping, or a read of the pipe failing end it with `Rat-Error`
-  telling why (or the connection cut). HEAD with `Rat-Pipe` is refused (400).
-- **`POST /upload` with `Rat-Pipe: true`**, a chunked body, and no `Expect: 100-continue`: ratd
-  makes the pipe as for a download, refusing alike, and answers 200 at once, flushed, with
-  `Trailer: Rat-Error` and the `Rat-Pipe` echo, **before it reads any byte of the body**: the
-  headers say ready, the body waits. Once a command opened the pipe for reading, ratd writes the
-  body into it as it comes, as fast as the command reads. How the portal ended is told after the
-  stream, in the trailer, the status being sent by then: a clean end without `Rat-Error` is done,
-  the body ended and all of it written into the pipe, whose end ratd then closes, the command
-  seeing the end of its input; `Rat-Error` tells the command reading left before the end (a write
-  of the pipe failing with a broken pipe), a close asked, ratd stopping, or a write failing. `Rat-Overwrite`,
-  `Rat-In-Place` and `Rat-Mode` mean nothing for a pipe made where nothing is, and are not read.
-  A body cut (the link lost, or the client failing it, its file having changed) once a command
-  opened the pipe holds the portal: its pipe deleted, its end kept open, the command seeing no
-  end, until `DELETE`.
-- **`DELETE /download`** and **`DELETE /upload`** close the portal ratd holds at the path
-  `Rat-Path` names, either one whichever way the portal goes, the path alone naming it, for the
-  session of the client certificate, and answer once it packed up: 200 with a sentence telling
-  what the command at the pipe saw, or 404, with `Rat-Version`, when it holds none there for that
-  session (a portal of another session is none, and that session, opening one at its path, is
-  told another session holds it), or 400 for a path naming a directory by its form, which names
-  no pipe. A ratd older than the portals answers 405, its mux knowing no DELETE.
+- **`GET /download` with `Rat-Pipe: true`**: ratd makes a named pipe (mode 0600, minus the umask) at
+  the path `Rat-Path` names, where nothing may be (409 otherwise, touching nothing; a missing
+  directory is refused as the system tells it, none created; a path naming a directory by its form,
+  400, as for the file of an upload), and answers 200 at once, flushed, before any command: the
+  headers say ready, the pipe existing and nothing having flowed. The answer carries no `Rat-Size`
+  nor `Rat-Mode` (a pipe has no size, and a file made from one takes the bits of the pipe), and
+  every answer of the endpoint to such a request, a refusal included, echoes `Rat-Pipe: true`: one
+  carrying `Rat-Version` without it comes from a ratd older than the portals, which took the request
+  for a file download. The body is then what the command writes, flushed as it comes. It ends
+  cleanly, without `Rat-Error`, once the command closed its end, all of it sent; a close asked, ratd
+  stopping, or a read of the pipe failing end it with `Rat-Error` telling why (or the connection
+  cut). HEAD with `Rat-Pipe` is refused (400).
+- **`POST /upload` with `Rat-Pipe: true`**, a chunked body, `Connection: close`, and no
+  `Expect: 100-continue`: ratd makes the pipe as for a download, refusing alike, and answers 200 at
+  once, flushed, with `Trailer: Rat-Error` and the `Rat-Pipe` echo, **before it reads any byte of
+  the body**: the headers say ready, the body waits. Once a command opened the pipe for reading,
+  ratd writes the body into it as it comes, as fast as the command reads. How the portal ended is
+  told after the stream, in the trailer, the status being sent by then: a clean end without
+  `Rat-Error` is done, the body ended and all of it written into the pipe, whose end ratd then
+  closes, the command seeing the end of its input; `Rat-Error` tells the command reading left before
+  the end (a write of the pipe failing with a broken pipe), a close asked, ratd stopping, or a write
+  failing. `Rat-Overwrite`, `Rat-In-Place` and `Rat-Mode` mean nothing for a pipe made where nothing
+  is, and are not read. A body cut (the link lost, or the client failing it, its file having
+  changed) once a command opened the pipe holds the portal: its pipe deleted, its end kept open, the
+  command seeing no end, until `DELETE`, or until ratd stopped its terminals.
+- **`DELETE /download`** and **`DELETE /upload`** close the portal ratd holds at the path `Rat-Path`
+  names, either one whichever way the portal goes, the path alone naming it, for the session of the
+  client certificate, and answer once it packed up: 200 with a sentence telling what the command at
+  the pipe saw, or 404, with `Rat-Version`, when it holds none there for that session (a portal of
+  another session is none, and that session, opening one at its path, is told another session holds
+  it), or 400 for a path naming a directory by its form, which names no pipe. A ratd older than the
+  portals answers 405, its mux knowing no DELETE.
 
 **An answer before its body.** An upload answered before ratd reads its body is the one unusual
 thing a portal does on the wire: HTTP/1.1 allows an answer starting before its request was sent
@@ -738,6 +749,11 @@ answer where Go's client waits for a `100 Continue` makes it send no body at all
 carries no `Rat-Mode` either, which a file upload requires: a ratd older than the portals, which
 reads no `Rat-Pipe` and takes the request for a file upload, refuses it before reading its body,
 writing nothing, where with it the body sent at once would be written at the path as a file.
+And it asks for its connection to be closed (`Connection: close`), for a refusal to be answered at
+once: Go's server, answering a request whose body it did not read, first reads more of it, up to
+256 KiB, unless the request asked for that, and the refusal of a stream nobody writes into yet
+(something at the path, a missing directory) would wait for its writer, which waits for the portal
+to be ready. Nothing is lost: the connection of a portal carries it alone, and ends with it.
 Rejected: an interim answer (`100 Continue`, or `102`) saying ready, the final answer at the end,
 which gives an upload and a download two ways to say ready. The limit: a proxy between rat and
 ratd may hold the answer until the body ended, and ready with it; a portal is promised on a direct
@@ -749,7 +765,9 @@ write, a command reading sees the end of its input, and one coming later finds n
 events keep the end of a command reading open instead, as no end of input must come of them: the
 body of an upload cut once a command opened the pipe, and ratd stopping, whose terminals stop the
 command after the door; the portal is then held, known by its path (another portal there
-refused), until a close, or until the terminals stopped. The design is in `portals.go`.
+refused), until a close, or until the terminals stopped. The design is in `portals.go`, and the
+mechanics of a pipe (making it, its two ends, the pump, leaving a wait) in package
+`internal/pipe`.
 
 ### What a transfer promises
 
@@ -940,12 +958,12 @@ Go's default, past which the body would leave unasked, a check slower than that 
 to answer) then refusing once bytes had left, and a file written in place emptied by bytes whose
 go-ahead never reached rat, which would tell ratd unreachable. Waiting costs nothing: ratd reads no
 body before its go-ahead. The headers alone refuse an existing file without overwrite (412), a
-symbolic link or what is not a regular file (409), a relative path or a header ratd can not read
-(400), a path naming a directory by its form (a final slash, or a last part `.` or `..`, which
-cleaning would turn into the name of a file: 400), a body declared other than bytes (415:
-`curl -d @file`, for one, strips the new lines of the file), and a path the system fails to look at
-or refuses, told as it tells it (a name too long, or not UTF-8 on APFS: 400). Measured: without the
-go-ahead, a refusal came once 384 KiB of the file had left.
+symbolic link or what is not a regular file (409), a relative path, a path holding a NUL byte or
+a header ratd can not read (400), a path naming a directory by its form (a final slash, or a last
+part `.` or `..`, which cleaning would turn into the name of a file: 400), a body declared other
+than bytes (415: `curl -d @file`, for one, strips the new lines of the file), and a path the system
+fails to look at or refuses, told as it tells it (a name too long, or not UTF-8 on APFS: 400).
+Measured: without the go-ahead, a refusal came once 384 KiB of the file had left.
 
 **Symbolic links.** A link at the end of the path is refused, naming its target, every link
 resolved (for a link leading nowhere, its target as written): a rename would replace the link
@@ -1030,8 +1048,9 @@ hold, and a finding is a bug only when it breaks one of them:
 - **nothing told whole that is not**: Done is told of a stream delivered whole and of no other
   (P3), and a destination file is whole or untouched (P7);
 - **nothing left** by rat nor ratd: no pipe, no temporary file, no end left open (P10);
-- **nothing waits past its bound**: a tool call 50 seconds, a stop of rat or of ratd 10 seconds,
-  the grace ratd gives its calls in flight.
+- **nothing waits past its bound**: a tool call 50 seconds; a stop of ratd 10 seconds, the grace
+  it gives its calls in flight; a stop of rat the time its transfers, cut, take to pack up, rat
+  keeping no timer of its own.
 
 The rest holds outside it: what an answer tells of a command (P11), which of two outcomes is told,
 a stop delayed by nothing (P12). Inside, an answer may tell the instant before or the one after,
@@ -1060,8 +1079,8 @@ Q23 are of that kind), and no code.
   pipe closes its end: the command gets a broken pipe.
 - **P7. A file end is a file.** A destination file is whole or untouched (G3), written in place
   when asked (G7), replaced only with `overwrite` (G4), with its nine bits (G6): the file end keeps
-  every option it has today. A new file made from a pipe takes the bits of that source as from any
-  other, those of the pipe, 0600, minus the umask.
+  every option of the transfer of a file. A new file made from a pipe takes the bits of that source
+  as from any other, those of the pipe, 0600, minus the umask.
 - **P8. A close packs up.** `cancel` closes the portal of its paths: each side closes its end and
   deletes its pipe. The paths alone name it: it works after a cut and, for a portal ratd holds (a
   remote pipe), from a rat started again and from another rat of the session (a cut rat has not
@@ -1249,7 +1268,7 @@ it closes. Its headers say ready, and only its body waits. A download does so al
 answers its headers, then the body comes as the command writes. An upload does the same the
 other way: ratd answers its headers before it reads any byte of the body, which then waits for
 the command reading. The status being sent by then, how the portal ended is told after the
-stream, in a trailer, as a download tells a failure today.
+stream, in a trailer, as the download of a file tells a failure.
 
 Measured on 2026-11-25 with Go's server and client, HTTP/1.1, without TLS: the headers of the
 answer reach the client at once, 3 MiB of body sent after them arrive whole, and the trailer
@@ -1260,19 +1279,19 @@ a final answer cancels, the client then sending no body at all.
 For an upload this means an answer that starts before its request was sent whole. HTTP/1.1
 allows it, and few programs expect it: it is the one unusual thing a portal does on the wire,
 and the reason it is written here at length. Rejected: an interim answer (`100 Continue`, as the
-go-ahead of a file upload today, or `102`) saying ready, the real answer coming at the end. It is
-the common path, but it gives an upload and a download two different ways to say ready, where
-"the headers say ready, the body waits" is one rule for both. It stays the way back if this one
-meets an obstacle. Confirmed on 2026-11-25 over mutual TLS, on the real pair: ready comes back
-before ratd read any byte of the body, and 8 MiB sent after it arrive whole.
+go-ahead of a file upload, or `102`) saying ready, the real answer coming at the end. It is the
+common path, but it gives an upload and a download two different ways to say ready, where "the
+headers say ready, the body waits" is one rule for both. Confirmed on 2026-11-25 over mutual TLS,
+on the real pair: ready comes back before ratd read any byte of the body, and 8 MiB sent after it
+arrive whole.
 
 #### Confirmed
 
-No design question is left open, and the two facts the design leans on were checked on the real
-stack, over TLS: an upload answered before its body is sent (see The link), and a side touching a
-connection whose other end is gone getting an error in a bounded time, with no timeout and no
-heartbeat of ours: a portal waits to be used or closed, and a side needs to know the other is
-gone only when it has something to do with it, which is when the connection tells.
+The two facts the design leans on were checked on the real stack, over TLS: an upload answered
+before its body is sent (see The link), and a side touching a connection whose other end is gone
+getting an error in a bounded time, with no timeout and no heartbeat of ours: a portal waits to be
+used or closed, and a side needs to know the other is gone only when it has something to do with it,
+which is when the connection tells.
 
 Measured on 2026-11-26 on Linux 7.0 with Go 1.27, a connection set up as ratd and its clients
 set theirs up, every packet between the two sides then dropped, neither a close nor a reset
@@ -1473,7 +1492,13 @@ done with its request, as `net/http` still reads the rest of an upload once ratd
 closes the TCP connection under TLS rather than the TLS one, whose close alert would wait 5
 seconds for a client taking nothing more. An upload cut drops its temporary file, or leaves a
 file written in place partly written. The kill switch does not depend on what agents wait for,
-nor on what they copy.
+nor on what they copy. One wait is not ratd's to cut: a request waiting for the CRL of a PKI that
+does not answer (see `mtls/README.md`) holds the door for its fetch, 10 seconds at most, within
+the grace.
+
+Last, once the terminals stopped, ratd packs up the portals it held for their commands
+(`portals.release`): a command reading the pipe of one stops with its terminal, never handed the
+end of its input by the stop (Q5). The status shows no step for it.
 
 The controller terminates its server when the context it was started with ends: ratd starts it
 with a context the signal does not cancel, which would otherwise stop the terminals with the
@@ -1532,12 +1557,15 @@ size of a screen refused), the path and size of a file. Never the content: neith
 keys (they can spell a password one key at a time), not even a key name refused, told by its
 position (an agent mistaking `send_keys` for `send_text` may give a password as a key name), nor
 files. One line per file transfer as well: the session, the address, the direction, the outcome,
-the duration, the path, the bytes and the HTTP status, never the content. And the lifecycle: startup
-(version, tenant, address, read budget, bundle expiry, the CRL fetched), the check of the
-terminals, tmux exits and restarts, the crash budget, shutdown. A request refused (a client
-misnamed, revoked or expired, or no valid CRL) is a warning, with the session, the address and
-why; so is a fetch of the CRL failing, with when the CRL held goes stale, and each newer CRL is
-logged. A renewal of the server certificate is logged, a warning when its key changed; so are
+the duration, the path, the bytes and the HTTP status, never the content. A portal logs that
+line with `pipe`, whether a command opened its pipe (`opened`), and `held` when ratd keeps it
+past its request; a close asked logs a line of its own (`portal close`), and so does a portal
+held once it packed up (`held portal packed up`). And the lifecycle: startup (version, tenant,
+address, read budget, bundle expiry, the CRL fetched), the check of the terminals, tmux exits and
+restarts, the crash budget, shutdown. A request refused (a client misnamed, revoked or expired, no
+valid CRL, or a client leaving while ratd fetches its CRL again) is a warning, with the session, the
+address and why; so is a fetch of the CRL failing, with when the CRL held goes stale, and each newer
+CRL is logged. A renewal of the server certificate is logged, a warning when its key changed; so are
 bundle files changed and refused, and restored (see Renewal in `mtls/README.md`).
 
 The address tells apart the agents sharing a client certificate, and shows a certificate used from
