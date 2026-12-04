@@ -408,6 +408,10 @@ func TestPortalClose(t *testing.T) {
 		expectRefused(t, "a close naming a directory", closed, text, nil, http.StatusBadRequest,
 			`Path "`+path+`/" names a directory`)
 		expectPipe(t, path)
+		closed, text = pt.closeUpload(t, pt.alice, path+"/")
+		expectRefused(t, "a close naming a directory, on the endpoint of an upload", closed, text, nil,
+			http.StatusBadRequest, `Path "`+path+`/" names a directory`)
+		expectPipe(t, path)
 		closed, text = pt.closePortal(t, pt.alice, path)
 		if closed.StatusCode != http.StatusOK ||
 			text != "Closed the portal at "+path+": the pipe is deleted. No command had opened it." {

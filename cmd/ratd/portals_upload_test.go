@@ -349,7 +349,10 @@ func TestPortalUploadRefused(t *testing.T) {
 		req.Header.Del("Expect")
 		req.Header.Set("Content-Type", tc.contentType)
 		req.Header.Set(connect.HeaderPipe, "true")
-		resp, body, err := sendTransfer(pt.alice, req)
+		// bounded: a portal opened where it should be refused waits for its command
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resp, body, err := sendTransfer(pt.alice, req.WithContext(ctx))
+		cancel()
 		expectRefused(t, tc.what, resp, body, err, tc.status, tc.text)
 		if err == nil && resp.Header.Get(connect.HeaderPipe) != "true" {
 			t.Errorf("%s: expected Rat-Pipe echoed, got %v", tc.what, resp.Header)

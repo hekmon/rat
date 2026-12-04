@@ -1098,7 +1098,9 @@ func TestUploadWriteFailed(t *testing.T) {
 
 // TestDownload guards downloads: exactly the bytes of the file, binary included, its permission
 // bits and size told in headers, the body chunked and complete, without the Rat-Error trailer;
-// HEAD telling the headers alone; and one log line per download telling the path and the size.
+// HEAD telling the headers alone; and one log line per download telling the path and the size. A
+// path naming a directory by its form is cleaned as given (see connect.NamesDirectory), not refused
+// as the path of a file to write is: ratd makes nothing at the path of a file it reads.
 func TestDownload(t *testing.T) {
 	r, client, home := transferRatd(t)
 	content := randomContent(t, 1<<20)
@@ -1128,8 +1130,12 @@ func TestDownload(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusOK || body != "" || resp.Header.Get(connect.HeaderSize) != strconv.Itoa(len(content)) {
 		t.Errorf("HEAD: expected 200 with the size and no body, got %v, %v: %d bytes", resp, err, len(body))
 	}
+	resp, body, err = sendTransfer(client, newDownload(t, r.addr, path+"/"))
+	if err != nil || resp.StatusCode != http.StatusOK || body != string(content) {
+		t.Errorf("a path naming a directory: expected 200 with the content, got %v, %v (%d bytes)", resp, err, len(body))
+	}
 	logged := "direction=download outcome=ok"
-	eventually(t, "the downloads logged", func() bool { return strings.Count(r.logs.String(), logged) == 2 })
+	eventually(t, "the downloads logged", func() bool { return strings.Count(r.logs.String(), logged) == 3 })
 	if !strings.Contains(r.logs.String(), "path="+path+" status=200 bytes="+strconv.Itoa(len(content))) {
 		t.Errorf("expected the path and size of the download logged:\n%s", r.logs)
 	}
