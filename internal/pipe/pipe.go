@@ -414,6 +414,12 @@ func (p *Pipe) OtherEnd() *Other {
 // openMade opens p by its path for flag, without blocking, and returns the descriptor, or false if
 // the path does not name the pipe made: looked at before the open, another pipe put there not being
 // opened even for an instant, and checked once opened, the path possibly taken in between.
+//
+// That last check holds for the instant between the look and the open alone. Without it, a file
+// put at the path then is taken for the other end: Release writes its byte into it, again and
+// again, for as long as the pump waits for its command, and whoever leaves waits with it (measured
+// on 2026-12-04, a hook between the look and the open). No test guards it: reaching that instant
+// takes such a hook.
 func (p *Pipe) openMade(flag int) (int, bool) {
 	if info, err := os.Lstat(p.path); err != nil || !os.SameFile(info, p.made) {
 		return -1, false

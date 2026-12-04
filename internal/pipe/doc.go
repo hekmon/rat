@@ -70,6 +70,7 @@
 //
 // Two commands are still told as none: for a pipe the pump writes into, one arriving between the
 // look and the deletion of the name, let in by the other end, which sees the end of its input (a
-// few system calls); for a pipe the pump reads, one that opened it and left without writing, whose
-// open leaves nothing to read.
+// few system calls here, up to a few hundred microseconds for the open of that command on macOS);
+// for a pipe the pump reads, one that opened it and left without writing, whose open leaves
+// nothing to read.
 package pipe

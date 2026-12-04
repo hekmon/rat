@@ -535,7 +535,8 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		// without an end of the pump (it found no pipe, or was abandoned), nothing is there to hold
 		if cause == errStopping && p.pipe.Opened() && end.File != nil {
 			// Q5: the command reading stops with its terminal, after the door; its input is not
-			// ended before, the end of the pump kept open
+			// ended before, the end of the pump kept open. One arriving after the look of the other
+			// end is not seen, nor held (Q23).
 			held = true
 			d.hold(p, end.File)
 			w.Header().Set(connect.HeaderError, connect.EncodeError(stoppingText(path)))

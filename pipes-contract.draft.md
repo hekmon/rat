@@ -23,8 +23,10 @@ limit, a line below and no code, or nothing. A fix adds no promise.
 **Where two events meet.** A portal has instants where two events meet and nothing orders them: a
 command opening or leaving a pipe as its portal closes or is cut, a close or a stop arriving as a
 request returns, a stream ending as its link is cut. Each side then acts on what it saw first.
-Such an instant lasts a few system calls: a finding is in one when it is reproduced only by timing
-one event against the other, and no longer with the two a second apart. Inside it, three things
+Such an instant lasts a few system calls on the side acting, and up to a few hundred microseconds
+for a command meeting it (600 µs measured on macOS, where the open of a pipe is slow): a finding
+is in one when it is reproduced only by timing one event against the other, and no longer with
+the two a second apart. Inside it, three things
 hold, and a finding is a bug only when it breaks one of them:
 
 - **nothing told whole that is not**: Done is told of a stream delivered whole and of no other
@@ -112,7 +114,7 @@ aside, which tells that ratd's side is not known.
   the command made of it is its own, told by its exit status.
 - **Q5. rat stopping closes its side.** A local command reading then takes what it got for the
   whole, and nobody tells it otherwise. ratd stops its terminals before its pipes, so its side
-  has no such case.
+  has no such case, but for a command arriving as ratd stops (Q23).
 - **Q6. A portal nobody closes** stays: one ready and unused, or one broken, until ratd stops. rat
   stopping ends one case only, a download ready and unused, which ratd sees leave: an upload no
   command reads is not seen (Q15), and a broken portal stays whoever leaves. No time limit.
@@ -193,7 +195,12 @@ aside, which tells that ratd's side is not known.
   writing and left without writing leaves nothing to find: told as none too. One that wrote and
   left in that instant is found by its bytes, none of them taken, and told as one still writing: a
   broken pipe at its next write, after 0 B read from it. It has no next write and saw nothing
-  wrong: the 0 B is its account.
+  wrong: the 0 B is its account. A stop of ratd looks for a command the same way: a command
+  reading that arrives between that look and the deletion of the name is given the end of its
+  input after 0 B before its terminal stops, the portal not held (Q5), or, on macOS, waits in its
+  open as at a close, until its terminal stops (measured on 2026-12-04: 58 stops of 150 on macOS
+  for an open issued within 600 µs of the stop, 12 of 150 on Linux within 300 µs; none with the
+  two a second apart).
 - **Q24. A close of a download cuts the write under way.** Closing a portal from a remote pipe,
   ratd cuts the write of its answer it is in, which a client taking nothing more would hold, and
   the connection is lost with it: the client finds it failing ("tls: bad record MAC") or closed,
