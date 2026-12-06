@@ -8,12 +8,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # A new tmux or bash reaches Fedora, Homebrew and the runners without a commit here.
+  # A new tmux, bash or patch of Go reaches Fedora, Homebrew and the runners without a commit here.
   schedule:
     - cron: "23 4 * * 1"
 
 permissions:
   contents: read
+
+env:
+  # The line of Go of the tests, taken at its latest patch at each run (check-latest), as the
+  # releases are built (see release.yml): what is released is built with what is tested here.
+  # Not the version of go.mod, which is the oldest Go rat builds with: setup-go installs that
+  # very patch, and the fixes of the standard library since, security ones included, with it.
+  GO_LINE: "1.27"
 
 concurrency:
   group: tests-${{ github.ref }}
@@ -30,7 +37,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_LINE }}
+          check-latest: true
       - name: Install tmux
         run: |
           sudo apt-get update -qq
@@ -77,7 +85,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_LINE }}
+          check-latest: true
       - name: Build the tests relying on tmux
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/tests/tmux.test" ./tmux
@@ -97,7 +106,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_LINE }}
+          check-latest: true
       # macOS ships bash 3.2, which rat refuses
       - name: Install tmux and a recent bash
         run: |

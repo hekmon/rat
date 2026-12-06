@@ -1,0 +1,85 @@
+# The zips of a release are built here, from its tag, on a machine holding nothing else, and
+# attached to a draft of the release: its notes and its publishing stay a human's.
+name: release
+
+on:
+  push:
+    # a version and nothing else: a tag such as vtest opens no draft
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  # By hand: the zips are built and kept with the run, without a release. What a change to
+  # build.sh or to this file is tried with, a tag being spent otherwise.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The line of Go of the tests (see tests.yml), taken at its latest patch when the release is
+  # built: a release never carries a standard library known vulnerable when it was made, whatever
+  # the patch go.mod names as the oldest rat builds with.
+  GO_LINE: "1.27"
+
+jobs:
+  build:
+    name: Build the zips
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_LINE }}
+          check-latest: true
+          # nothing an earlier run left: the modules are downloaded and checked against go.sum
+          cache: false
+      # go version: the Go of the release is read in the log of its run
+      - name: Build
+        run: |
+          go version
+          ./build.sh
+          ls -l rat*
+      # build.sh names its files after the version Go stamped, which is the tag only when the
+      # checkout is on it, unmodified: files named otherwise are not the ones of this tag
+      - name: Check the files carry the tag
+        if: github.event_name == 'push'
+        run: test -f "rat_${GITHUB_REF_NAME}_SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zips
+          path: |
+            rat*.zip
+            rat_*_SHA256SUMS
+          if-no-files-found: error
+          # zips already
+          compression-level: 0
+          retention-days: 7
+
+  draft:
+    name: Draft the release
+    # a pushed tag only: a run by hand stops at its zips
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # The only job allowed to write, and it runs nothing of the repository: no checkout, gh on
+    # the files the build left. In a single job, build.sh would run next to that permission.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zips
+      - name: Check the sums
+        run: shasum -a 256 -c "rat_${GITHUB_REF_NAME}_SHA256SUMS"
+      # A draft, which nobody else sees: publishing it is a human's, once its notes written. It
+      # fails where a release of this tag exists, never replacing one.
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "RAT - $GITHUB_REF_NAME" --notes "" \
+            rat*_"${GITHUB_REF_NAME}"_*.zip "rat_${GITHUB_REF_NAME}_SHA256SUMS"
