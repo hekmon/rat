@@ -13,7 +13,8 @@ at once, and to know what they leave behind.
 - **`tmux` package (controller)**: low level Go API over tmux, explicit (sessions are created
   and destroyed manually, no automatic behavior) but opinionated for agent usage: it exposes
   what agents need, not all of tmux, and enforces the invariants below. Its naming rule is a
-  package of its own (`tmux/names`), shared with mtls.
+  package of its own (`tmux/names`), shared with mtls and with the file naming several servers
+  (`internal/servers`).
 - **`mtls` package**: the TLS contract between ratd and its clients: a CA, a server named after
   its tenant and clients named after their session, generated together as a closed bundle by
   rat-tool, or issued by a sub CA of another PKI, whose CRL each side fetches and checks, and
@@ -32,20 +33,22 @@ at once, and to know what they leave behind.
   `--transfers-dir`, the file transfers `upload_file` and `download_file`, which it runs itself,
   a named pipe at their local end included, which it makes in that directory (not on Windows).
 - **`rat-tool`**: the utility. It creates and inspects bundles, and checks a running ratd end to
-  end. It holds every secondary feature, so that ratd and rat keep a single mode each.
+  end, or every ratd a servers file names. It holds every secondary feature, so that ratd and rat
+  keep a single mode each.
 - **`connect` package**: how a client reaches ratd: the defaults ratd and its clients share (path,
   port, the contract of the file transfers), the HTTP client presenting a client certificate and
   checking the CRL of its CA around every request, for rat, rat-tool and Go harnesses connecting
   directly, and the client side of the file transfers. The flags naming a ratd and a client directory are in `internal/flags`, shared by rat
-  and `rat-tool check`.
+  and `rat-tool check`, with the flag of `rat-tool check` naming a servers file instead
+  (`--servers`) and the rule saying which flags go together.
 - **`cmd/ratd/tools`**: the inputs of ratd's tools (names, types, schemas), which ratd serves and
   rat reads to build the requests it relays, and what else the two agree on: the names of rat's
   own tools, the bounds of a wait, the copy hints of ratd's texts and what rat puts in their place.
 - **`internal`**: what the binaries share and no other program imports: the mechanics of a named
   pipe, for the portals (`pipe`), telling that a file changed while it was read (`stamp`), the
   names of the temporary files of a transfer (`tempname`), the flags naming a ratd and a client
-  directory (`flags`), the version (`version`), and the directories of a sub CA, for tests
-  (`testpki`).
+  directory (`flags`), the file naming several servers (`servers`), the version (`version`), and
+  the directories of a sub CA, for tests (`testpki`).
 
 A tmux session can not exist without a window: the controller creates sessions with a first
 window named `main`, and a session disappears with its last window. ratd hides this from agents:

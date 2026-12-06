@@ -14,6 +14,8 @@
 //
 // It is a package of its own so that packages naming tenants and sessions without driving tmux
 // apply the same rule without depending on the controller: package mtls, whose certificates
-// carry these names, and whose clients (the rat bridge) run where tmux is not needed. The tmux
+// carry these names, and whose clients (the rat bridge) run where tmux is not needed; and package
+// internal/servers, whose file names the servers a client reaches by plain names too, for one rule
+// in the project. The tmux
 // pitfalls behind the rule are described in the README of package tmux.
 package names

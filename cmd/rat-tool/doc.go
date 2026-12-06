@@ -13,5 +13,7 @@
 //
 // It checks a running ratd from a client directory, step by step, as a harness would reach it:
 // files, network, TLS, MCP initialization, tools. It calls no tool, leaving nothing behind on the
-// server.
+// server. Given a file naming several servers (package internal/servers), it checks each of them
+// in turn, as alone, going on after a failure, and warns when a ratd runs a version other than its
+// own.
 package main

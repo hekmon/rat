@@ -11,6 +11,7 @@ by a human, command after command.
 rat-tool bundle generate --tenant NAME --client NAME [--client NAME…] --output DIR
 rat-tool bundle inspect DIR [DIR…]
 rat-tool check --server HOST:PORT --bundle DIR
+rat-tool check --servers FILE
 ```
 
 ## bundle generate
@@ -103,6 +104,74 @@ own (see the README of `cmd/rat`).
 
 Rejected: a `--check` mode in rat, which would test the configuration actually used by the
 harness, but give the bridge a second mode. Sharing the flags gets the same result.
+
+### Several servers
+
+`--servers FILE` names the servers in a file instead, each with the address of its ratd and the
+client directory to present to it, and checks every one of them:
+
+```toml
+# the build machine
+[servers.build]
+address = "build.example.net:7281"
+bundle = "bundles/build/clients/alice"
+
+[servers.web]
+address = "10.0.0.2:7281"
+bundle = '/etc/rat/web/clients/alice'
+```
+
+Each name is a plain name, as tenants and sessions are (letters, digits, `_` and `-`, up to 32
+characters); `address` is what `--server` accepts; `bundle` is a client directory, a relative one
+taken from the directory of the file, so that a directory holding the file and its bundles is
+deployed as one unit. A Windows path is written between single quotes, as TOML takes it as
+written (`'C:\Users\me\rat\clients\alice'`): between double quotes, a backslash starts an escape,
+and the path is refused, or read with a character it did not mean. The file is read strictly,
+and refused whole, before any server is reached: a key misspelled, in another case, or missing, a
+key or a server written twice, a server without a plain name; the error names the file, and the
+line, or the server and the key at fault. A client directory that does not load is not a mistake
+of the file: the Files step of its server fails.
+
+rat does not take `--servers` yet: a harness command line holds `--server` and `--bundle`, which
+are checked by copying them. `--servers` goes alone, without `--server` nor `--bundle`: one way of
+naming servers per command line.
+
+The servers are checked one after another, in name order, each as it is checked alone, after
+the line `Server NAME`, an empty line between two of them. A server failing does not stop the
+next ones: the admin sees every problem in one run. When the MCP step of a server finds its ratd
+telling a version other than rat-tool's, a warning says so before the Tools step, without
+failing the check: rat lists the tools of its own release whatever each ratd runs. With the
+file above in `/etc/rat`:
+
+```
+Server build
+Files: /etc/rat/bundles/build/clients/alice
+  …
+ratd at build.example.net:7281 serves this client.
+
+Server web
+Files: /etc/rat/web/clients/alice
+  …
+MCP
+  ok    ratd v0.3.0, "rat prod on web", protocol 2026-07-28
+  instructions:
+    …
+  WARNING: ratd is version "v0.3.0", this rat-tool "v0.4.0"
+Tools
+  …
+ratd at 10.0.0.2:7281 serves this client.
+```
+
+The exit code is not zero when a server failed its check, the error naming each with its failing
+step: `2 of 5 servers failed their check: build (Network), web (TLS)`. The check of a single
+server prints no version warning, its output unchanged for the scripts reading it.
+
+Rejected: an option checking one name of the file, which `--server` and `--bundle` already do;
+JSON for the file, whose Go decoder silently keeps the last of a key written twice.
+
+A peer answering the MCP handshake without its server information (its name and version) fails
+the MCP step, with either form: the Go SDK accepts such an answer, and one peer must not end a
+check of several servers.
 
 ## Later
 

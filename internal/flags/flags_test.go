@@ -2,6 +2,7 @@ package flags
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -61,6 +62,32 @@ func TestFlagsOnce(t *testing.T) {
 	for _, args := range [][]string{{"-s", "a:1", "-s", "b:2", "-b", "dir"}, {"-s", "a:1", "-b", "one", "--bundle", "two"}} {
 		if _, err := parse(args...); err == nil || !strings.Contains(err.Error(), "can't duplicate this flag") {
 			t.Errorf("%v: expected the repeated flag refused, got %v", args, err)
+		}
+	}
+}
+
+// TestFlagsOfRat guards the flags rat takes: --server and --bundle, both required, with their
+// aliases and usage texts, and not --servers, which rat gives no meaning yet; rat-tool check
+// taking them, not required, leaves those of rat required.
+func TestFlagsOfRat(t *testing.T) {
+	_ = CheckFlags()
+	expected := []struct{ name, alias, usage string }{
+		{ServerFlag, "s", "the address of ratd, HOST:PORT (an IPv6 address between brackets)"},
+		{BundleFlag, "b", "the client directory of a bundle, which names the session (clients/NAME, from rat-tool bundle generate)"},
+	}
+	ratFlags := Flags()
+	if len(ratFlags) != len(expected) {
+		t.Fatalf("expected %d flags, got %d", len(expected), len(ratFlags))
+	}
+	for i, flag := range ratFlags {
+		stringFlag, ok := flag.(*cli.StringFlag)
+		if !ok || stringFlag.Name != expected[i].name || !slices.Equal(stringFlag.Aliases, []string{expected[i].alias}) ||
+			stringFlag.Usage != expected[i].usage || !stringFlag.Required || !stringFlag.OnlyOnce {
+			t.Errorf("expected --%s, -%s, required, given once, %q, got %+v", expected[i].name, expected[i].alias,
+				expected[i].usage, flag)
+		}
+		if slices.Contains(flag.Names(), ServersFlag) {
+			t.Errorf("rat takes --%s", ServersFlag)
 		}
 	}
 }

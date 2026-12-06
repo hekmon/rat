@@ -16,6 +16,7 @@ import (
 
 	"github.com/hekmon/rat/connect"
 	"github.com/hekmon/rat/internal/flags"
+	"github.com/hekmon/rat/internal/servers"
 	"github.com/hekmon/rat/internal/version"
 	"github.com/hekmon/rat/mtls"
 
@@ -32,16 +33,17 @@ const (
 	textWidth = 100
 )
 
-// checkCommand returns the command checking a running ratd.
+// checkCommand returns the command checking a running ratd, or every ratd a servers file names.
 func checkCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "check",
-		Usage: "check a running ratd from a client directory, as a harness reaches it",
+		Usage: "check a running ratd from a client directory, as a harness reaches it, or every ratd a servers file names",
 		Description: "Takes the flags of rat naming ratd and the client directory (--server, --bundle): copy them " +
 			"from the command line of a harness to check it. Checks step by step, stopping at the first failure: " +
 			"the files of the client directory, the network, TLS, MCP, the tools. It calls no tool, leaving nothing " +
-			"behind on the server.",
-		Flags:  flags.Flags(),
+			"behind on the server. With --servers instead, checks every server of the file, in name order, each " +
+			"as alone, and fails if any failed.",
+		Flags:  flags.CheckFlags(),
 		Action: checkRatd,
 	}
 }
@@ -50,6 +52,8 @@ func checkCommand() *cli.Command {
 type checker struct {
 	out    io.Writer
 	target flags.Target
+	// tellVersion has the MCP step warn when ratd tells a version other than this rat-tool's
+	tellVersion bool
 	// side is the client directory, loaded by the files step
 	side *mtls.Side
 	// reached is what the request of the network step got, which the TLS step tells
@@ -58,10 +62,59 @@ type checker struct {
 	session *mcp.ClientSession
 }
 
-// checkRatd checks the ratd the flags of cmd name, step by step, stopping at the first failure,
-// and fails naming the step: scripts rely on the exit code.
+// checkRatd checks the ratd the flags of cmd name, or every server of the file --servers names,
+// and fails naming the step, or each server failing with its step: scripts rely on the exit code.
+// Flags that do not go together are refused before anything is read or reached.
 func checkRatd(ctx context.Context, cmd *cli.Command) error {
-	c := &checker{out: cmd.Root().Writer, target: flags.FromCommand(cmd)}
+	target, file, err := flags.ForCheck(cmd)
+	if err != nil {
+		return err
+	}
+	out := cmd.Root().Writer
+	if target != nil {
+		if step := (&checker{out: out, target: *target}).run(ctx); step != "" {
+			return fmt.Errorf("check failed: %s", step)
+		}
+		return nil
+	}
+	return checkServers(ctx, out, file)
+}
+
+// checkServers checks every server of the servers file, in name order, one after another: each
+// block of output is the line "Server NAME", then what the check of that server alone prints, the
+// blocks separated by an empty line. A server failing does not stop the others, so that the admin
+// sees every problem in one run, and the error names each failing server with its step. A wrong
+// file is refused whole, before any server is reached.
+//
+// The version ratd tells is compared with this rat-tool's here only: a rat of several servers
+// lists the tools of its own release whatever each ratd runs, and the check of a single server
+// keeps printing what it printed.
+func checkServers(ctx context.Context, out io.Writer, file string) error {
+	list, err := servers.Read(file)
+	if err != nil {
+		return err
+	}
+	var failed []string
+	for i, server := range list {
+		if i > 0 {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintf(out, "Server %s\n", server.Name)
+		c := &checker{out: out, target: flags.Target{Server: server.Address, Bundle: server.Bundle}, tellVersion: true}
+		if step := c.run(ctx); step != "" {
+			failed = append(failed, fmt.Sprintf("%s (%s)", server.Name, step))
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%d of %d servers failed their check: %s", len(failed), len(list), strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// run checks the ratd of the target step by step, stopping at the first failure, and returns the
+// name of the step failing, or "" when every step passes and the closing line is printed. The MCP
+// session it opened is closed when it returns.
+func (c *checker) run(ctx context.Context) string {
 	defer func() {
 		if c.session != nil {
 			_ = c.session.Close()
@@ -78,11 +131,11 @@ func checkRatd(ctx context.Context, cmd *cli.Command) error {
 		{"Tools", c.tools},
 	} {
 		if !step.check(ctx) {
-			return fmt.Errorf("check failed: %s", step.name)
+			return step.name
 		}
 	}
 	fmt.Fprintf(c.out, "ratd at %s serves this client.\n", c.target.Server)
-	return nil
+	return ""
 }
 
 // ok prints a check passed, fail a check failed.
@@ -236,7 +289,9 @@ func handshakeFailure(err error) string {
 
 // mcp checks ratd answers as an MCP server, with the Go SDK a harness author would use, and shows
 // what it tells clients: its information, the protocol version, the instructions (with the
-// bracketed paste warning, when ratd has one).
+// bracketed paste warning, when ratd has one), and, when asked to (tellVersion), a warning when
+// its version is not this rat-tool's. A peer answering without its information fails the step:
+// the SDK accepts such an answer, and a check must fail, not end the program.
 func (c *checker) mcp(ctx context.Context) bool {
 	fmt.Fprintln(c.out, "MCP")
 	transport, err := connect.Transport(c.side, c.target.Server)
@@ -250,10 +305,16 @@ func (c *checker) mcp(ctx context.Context) bool {
 		return c.fail("%v", err)
 	}
 	result := c.session.InitializeResult()
+	if result == nil || result.ServerInfo == nil {
+		return c.fail("the server answered without its information (name, version)")
+	}
 	info := result.ServerInfo
 	c.ok("%s %s, %q, protocol %s", info.Name, info.Version, info.Title, result.ProtocolVersion)
 	fmt.Fprintln(c.out, "  instructions:")
 	fmt.Fprint(c.out, wrap(result.Instructions, "    ", "    "))
+	if mine := version.Module(); c.tellVersion && info.Version != mine {
+		fmt.Fprintf(c.out, "  WARNING: ratd is version %q, this rat-tool %q\n", info.Version, mine)
+	}
 	return true
 }
 

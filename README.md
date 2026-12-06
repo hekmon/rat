@@ -237,7 +237,8 @@ through what runs in the terminals.
   today): a stdio MCP server, started by the harness, relaying to ratd over HTTPS and presenting
   the client certificate in its place. With `--transfers-dir`, it also adds what needs the machine
   of the harness, which ratd can not reach: the file transfers.
-- **rat-tool**: creates and inspects certificate bundles, and checks a running ratd.
+- **rat-tool**: creates and inspects certificate bundles, and checks a running ratd, or every ratd
+  a file of servers names.
 
 A Go program can reach ratd directly with package `connect`, which builds the transport of the Go
 MCP SDK from a client directory (package `mtls` loads it, or parses credentials from elsewhere).
@@ -350,6 +351,11 @@ Check it works, with the same `--server` and `--bundle` flags as rat, before the
 ```sh
 rat-tool check --server host:7281 --bundle /home/you/.config/rat/prod/alice
 ```
+
+Several machines are checked in one run with a file naming them, each with its address and its
+client directory: `rat-tool check --servers FILE` checks every one, goes on after a failure, and
+fails if any failed (the form of the file is in [`cmd/rat-tool/README.md`](cmd/rat-tool/README.md)).
+rat does not take `--servers` yet: a harness command line holds `--server` and `--bundle`.
 
 A harness able to present a client certificate, and to accept the server without checking its
 host name, can target `https://host:7281/mcp` directly, without rat.

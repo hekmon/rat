@@ -46,7 +46,13 @@ func (b *syncBuffer) String() string {
 // them.
 func fakeRatd(t *testing.T, bundle string, clientCA *x509.Certificate) (string, *atomic.Int32, *syncBuffer) {
 	t.Helper()
-	server := mcp.NewServer(&mcp.Implementation{Name: "ratd", Title: "rat t on host", Version: "v1.2.0"},
+	return fakeRatdOfVersion(t, bundle, clientCA, "v1.2.0")
+}
+
+// fakeRatdOfVersion is fakeRatd, its server information telling version.
+func fakeRatdOfVersion(t *testing.T, bundle string, clientCA *x509.Certificate, version string) (string, *atomic.Int32, *syncBuffer) {
+	t.Helper()
+	server := mcp.NewServer(&mcp.Implementation{Name: "ratd", Title: "rat t on host", Version: version},
 		&mcp.ServerOptions{Instructions: "rat gives you persistent terminals on host."})
 	mcp.AddTool(server, &mcp.Tool{Name: "list_windows", Description: "List your terminals."},
 		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
