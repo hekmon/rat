@@ -18,18 +18,11 @@ import (
 // learns its terminals did not exist, rather than finding a lone main.
 const freshMainHeader = "[your terminals did not exist: main was just created, bash is starting]"
 
-// addScreenTools adds the tool reading the windows of session. It reads rat's terminals only: no
-// open world.
+// addScreenTools adds the tool reading the windows of session, as its definition tells (see
+// tools.Definitions).
 func (d *daemon) addScreenTools(server *mcp.Server, session string, logger *slog.Logger) {
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        tools.ReadWindow,
-		InputSchema: d.inputSchemas[tools.ReadWindow],
-		Description: fmt.Sprintf("Read what a window displays now: its screen (%d columns, %d rows), preceded by up to "+
-			"scrollback_rows rows of history (0 by default). The result holds at most %s: for a long output, run the "+
-			"command with | tee /tmp/name.log and use read_file.", tmux.ScreenColumns, tmux.ScreenRows,
-			sizeText(d.readBudget)),
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},
-	}, tool(logger, tools.ReadWindow, func(in tools.ReadWindowInput) string { return in.Window },
+	mcp.AddTool(server, d.definitions[tools.ReadWindow], tool(logger, tools.ReadWindow,
+		func(in tools.ReadWindowInput) string { return in.Window },
 		func(ctx context.Context, in tools.ReadWindowInput) result { return d.readWindow(ctx, session, in) }))
 }
 

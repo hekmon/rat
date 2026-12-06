@@ -24,48 +24,18 @@ var waitPollInterval = 250 * time.Millisecond
 // command still runs, that it may be waiting for input. A variable for tests.
 var quietHint = 10 * time.Second
 
-// noPromptsText tells why wait_window can not wait, where the terminals record no prompt (see
-// checkTerminals), and what to use instead.
-const noPromptsText = "rat can not tell when a command finishes on this machine: bash startup files replace " +
-	"the PROMPT_COMMAND it relies on. Check windows with list_windows and read_window instead."
-
-// addWaitTool adds the tool waiting for the command sent last to a window of session to finish. It
-// reads rat's terminals only: no open world. Where the terminals record no prompt, it is offered
-// all the same, telling why it can not wait: an agent is better told than left wondering where a
-// tool went.
+// addWaitTool adds the tool waiting for the command sent last to a window of session to finish, as
+// its definition tells (see tools.Definitions). Where the terminals record no prompt, it is offered
+// all the same, and fails at once telling why it can not wait (see waitWindow).
 func (d *daemon) addWaitTool(server *mcp.Server, session string, logger *slog.Logger) {
-	description := fmt.Sprintf("Wait until the command sent last to a window finished: bash is back at its "+
-		"prompt. Returns as soon as it is, or after max_seconds (%d by default, %d at most), in one line: how the "+
-		"command exited, or what still runs and since when. To wait longer, call it again once it returns: several "+
-		"calls at once on a window wait together, no longer than one. read_window shows the screen. Not seen as "+
-		"finished: a program waiting for input (y/n, a password), and what runs within ssh or an interpreter. Seen "+
-		"as finished at once: a command run in the background (&, nohup).",
-		tools.DefaultWaitSeconds, tools.MaxWaitSeconds)
-	description += d.pipelineHint()
-	if !d.terminals.Prompts {
-		description = "Wait until the command sent last to a window finished. Unavailable: " + noPromptsText
-	}
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        tools.WaitWindow,
-		InputSchema: d.inputSchemas[tools.WaitWindow],
-		Description: description,
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},
-	}, timedTool(logger, tools.WaitWindow, func(in tools.WaitWindowInput) string { return in.Window },
+	mcp.AddTool(server, d.definitions[tools.WaitWindow], timedTool(logger, tools.WaitWindow,
+		func(in tools.WaitWindowInput) string { return in.Window },
 		func(in tools.WaitWindowInput) time.Duration { return waitOf(in) },
 		func(ctx context.Context, in tools.WaitWindowInput) result {
 			d.status.waitStarted()
 			defer d.status.waitEnded()
 			return d.waitWindow(ctx, session, in)
 		}))
-}
-
-// promptTool names the tool an agent waits for the prompt of a window with: wait_window where it
-// is offered, read_window otherwise.
-func (d *daemon) promptTool() string {
-	if d.terminals.Prompts {
-		return tools.WaitWindow
-	}
-	return tools.ReadWindow
 }
 
 // waitOf returns how long a call of wait_window with in waits at most.
@@ -87,7 +57,7 @@ func (d *daemon) waitWindow(ctx context.Context, session string, in tools.WaitWi
 	wait := waitOf(in)
 	attrs := []any{"max_seconds", int(wait / time.Second)}
 	if !d.terminals.Prompts {
-		return result{outcome: failed, attrs: attrs, text: noPromptsText}
+		return result{outcome: failed, attrs: attrs, text: tools.NoPromptsText}
 	}
 	start := time.Now()
 	deadline := time.NewTimer(wait)

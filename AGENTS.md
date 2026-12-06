@@ -41,9 +41,10 @@ at once, and to know what they leave behind.
   directly, and the client side of the file transfers. The flags naming a ratd and a client directory are in `internal/flags`, shared by rat
   and `rat-tool check`, with the flag of `rat-tool check` naming a servers file instead
   (`--servers`) and the rule saying which flags go together.
-- **`cmd/ratd/tools`**: the inputs of ratd's tools (names, types, schemas), which ratd serves and
-  rat reads to build the requests it relays, and what else the two agree on: the names of rat's
-  own tools, the bounds of a wait, the copy hints of ratd's texts and what rat puts in their place.
+- **`cmd/ratd/tools`**: the definitions of ratd's tools (names, types, schemas, descriptions and
+  annotations, for the facts of a machine handed as plain values), which ratd serves and rat
+  reads to build the requests it relays, and what else the two agree on: the names of rat's own
+  tools, the bounds of a wait, the copy hints of ratd's texts and what rat puts in their place.
 - **`internal`**: what the binaries share and no other program imports: the mechanics of a named
   pipe, for the portals (`pipe`), telling that a file changed while it was read (`stamp`), the
   names of the temporary files of a transfer (`tempname`), the flags naming a ratd and a client

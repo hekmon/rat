@@ -430,6 +430,11 @@ func TestToolsAnnotations(t *testing.T) {
 	}
 }
 
+// ptr returns a pointer to v, for the optional fields of the tool annotations.
+func ptr[T any](v T) *T {
+	return &v
+}
+
 // equalHint tells whether two optional hints are equal, unset ones included.
 func equalHint(a, b *bool) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)

@@ -22,7 +22,6 @@ import (
 	"github.com/hekmon/rat/mtls"
 	"github.com/hekmon/rat/tmux"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -78,11 +77,6 @@ func checkingText(terminals tmux.TerminalsCheck) string {
 	}
 }
 
-// pasteWarning ends the instructions, and replaces what the description of send_text tells of pasted
-// text, when bash startup files defeat bracketed paste, or when that could not be checked (see
-// checkTerminals).
-const pasteWarning = `Multi-line text may run line by line even at a prompt: send one line at a time.`
-
 // daemon is ratd serving a tenant: what every request needs, fixed at startup. Terminals are not
 // held here: tmux is their only source of truth.
 type daemon struct {
@@ -108,9 +102,9 @@ type daemon struct {
 	// readBudget bounds what a read sends back, in bytes: once in the context of a model, it can
 	// not be taken back
 	readBudget int
-	// inputSchemas are the input schemas of the tools, by name, built once: the schema cache keys
-	// them by pointer
-	inputSchemas map[string]*jsonschema.Schema
+	// definitions are the definitions of the tools, by name, built once for the facts of the
+	// machine (see tools.Definitions): the schema cache keys their input schemas by pointer
+	definitions map[string]*mcp.Tool
 	// schemas spares resolving the schemas of the tools again for each request, which builds its
 	// own MCP server
 	schemas *mcp.SchemaCache
@@ -138,9 +132,15 @@ func newDaemon(logger *slog.Logger, source mtls.Source, controller *tmux.Control
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the host name: %w", err)
 	}
-	inputSchemas, err := tools.Schemas()
+	definitions, err := tools.Definitions(tools.Facts{BracketedPaste: terminals.BracketedPaste,
+		Prompts: terminals.Prompts, Statuses: terminals.Statuses, Pipelines: terminals.Pipelines,
+		ReadBudget: sizeText(readBudget), ScreenColumns: tmux.ScreenColumns, ScreenRows: tmux.ScreenRows})
 	if err != nil {
 		return nil, err
+	}
+	byName := make(map[string]*mcp.Tool, len(definitions))
+	for _, definition := range definitions {
+		byName[definition.Name] = definition
 	}
 	username := strconv.Itoa(os.Getuid())
 	if u, err := user.Current(); err == nil {
@@ -148,7 +148,7 @@ func newDaemon(logger *slog.Logger, source mtls.Source, controller *tmux.Control
 	}
 	instructions := fmt.Sprintf(instructionsFormat, host, checkingText(terminals))
 	if !terminals.BracketedPaste {
-		instructions += " " + pasteWarning
+		instructions += " " + tools.PasteWarning
 	}
 	// The SDK logs every stateless request at info level (a session connecting, then
 	// disconnecting): only its warnings and errors are kept, unless ratd logs at debug level.
@@ -158,7 +158,7 @@ func newDaemon(logger *slog.Logger, source mtls.Source, controller *tmux.Control
 	}
 	return &daemon{logger: logger, sdkLogger: sdkLogger, side: source.Side(), source: source, controller: controller,
 		host: host, user: username,
-		terminals: terminals, instructions: instructions, readBudget: readBudget, inputSchemas: inputSchemas,
+		terminals: terminals, instructions: instructions, readBudget: readBudget, definitions: byName,
 		schemas: mcp.NewSchemaCache(), status: newStatus(logger)}, nil
 }
 

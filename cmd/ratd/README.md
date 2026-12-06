@@ -352,11 +352,20 @@ once.
   ratd to answer. Rejected: a wait without parameter, which an agent can not shorten to check on a
   command it expects to ask something; a longer maximum, which more harnesses would cut.
 
-The inputs of the tools (names, types, JSON schemas) are declared in package `cmd/ratd/tools`,
-which rat imports: from protocol 2026-07-28 on, an argument whose schema carries an
+The definitions of the tools are declared in package `cmd/ratd/tools`, which rat imports: their
+inputs (names, types, JSON schemas), and their descriptions and annotations, written for the facts
+of a machine handed as plain values (what holds in its terminals, the read budget as ratd writes
+it, the size of a screen). From protocol 2026-07-28 on, an argument whose schema carries an
 `x-mcp-header` annotation travels in an HTTP header too (SEP-2243), which rat computes from the
 same schemas. A rat and a ratd of the same version agree on them, and rat never learns the tools
-from ratd. ratd builds the schemas once, at startup, and serves the same ones to every request.
+from ratd: given the facts of a machine, it can list the tools of its ratd from its own code. ratd
+builds the definitions once, at startup, for the facts of its machine, and serves the same ones to
+every request. The instructions stay in ratd, which alone writes them: only the texts they share
+with a tool (the warning about pasted text) are declared with the tools, one text reached from
+both. The tests of ratd compare its tool lists, for every value of the check of its terminals and
+two read budgets, and its instructions with a record (`testdata`), written by
+`go test ./cmd/ratd -run 'TestToolListRecorded|TestInstructionsRecorded' -record`: a change of
+one byte of what clients receive shows there.
 
 Text and keys are two tools rather than one `send_input` taking either: JSON Schema can not say
 "exactly one of", so a small model would learn it by failing, where two tools each have a schema

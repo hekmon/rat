@@ -122,8 +122,3 @@ func (d *daemon) createSession(ctx context.Context, session string) (created boo
 	}
 	return err == nil, err
 }
-
-// ptr returns a pointer to v, for the optional fields of the tool annotations.
-func ptr[T any](v T) *T {
-	return &v
-}

@@ -9,12 +9,6 @@ import (
 	"github.com/hekmon/rat/tmux"
 )
 
-// pipelineSentence tells, in the descriptions of the tools telling how commands exited, what they
-// tell of a pipeline: ratd itself recommends command 2>&1 | tee log, whose status is tee's. Told
-// before the agent meets it, as two statuses for one command can be misread.
-const pipelineSentence = "A pipeline (command | tee log) exits with the status of its last command, as in bash: " +
-	"when a command before it failed, the status of each is told."
-
 // sigpipeStatus is the status of a command killed by SIGPIPE: the command after it in the pipeline
 // stopped reading (yes | head), usually normal.
 const sigpipeStatus = 141

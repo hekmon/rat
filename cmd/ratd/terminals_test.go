@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hekmon/rat/cmd/ratd/tools"
 	"github.com/hekmon/rat/connect"
 	"github.com/hekmon/rat/mtls"
 	"github.com/hekmon/rat/tmux"
@@ -287,7 +288,7 @@ func TestRunTerminalsWarnings(t *testing.T) {
 				t.Fatalf("%v\n%s", err, logs)
 			}
 			defer session.Close()
-			if warned := strings.HasSuffix(session.InitializeResult().Instructions, " "+pasteWarning); warned != tc.pasteWarning {
+			if warned := strings.HasSuffix(session.InitializeResult().Instructions, " "+tools.PasteWarning); warned != tc.pasteWarning {
 				t.Errorf("expected the instructions to warn about pasted text: %v, got %q", tc.pasteWarning,
 					session.InitializeResult().Instructions)
 			}
@@ -299,7 +300,7 @@ func TestRunTerminalsWarnings(t *testing.T) {
 				if tool.Name != "send_text" {
 					continue
 				}
-				warned := strings.Contains(tool.Description, pasteWarning)
+				warned := strings.Contains(tool.Description, tools.PasteWarning)
 				waits := strings.Contains(tool.Description, "nothing runs until Enter")
 				if warned != tc.pasteWarning || waits == tc.pasteWarning {
 					t.Errorf("expected send_text to warn about pasted text: %v, got %q", tc.pasteWarning, tool.Description)

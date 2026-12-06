@@ -26,67 +26,18 @@ var firstPromptWait = 5 * time.Second
 // takes tens of milliseconds.
 const firstPromptPoll = 25 * time.Millisecond
 
-// addWindowTools adds the tools listing, creating and closing the windows of session. They act on
-// rat's terminals only: no open world.
+// addWindowTools adds the tools listing, creating and closing the windows of session, as their
+// definitions tell (see tools.Definitions).
 func (d *daemon) addWindowTools(server *mcp.Server, session string, logger *slog.Logger) {
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        tools.ListWindows,
-		InputSchema: d.inputSchemas[tools.ListWindows],
-		Description: d.listWindowsDescription(),
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},
-	}, tool(logger, tools.ListWindows, func(tools.NoInput) string { return "" },
+	mcp.AddTool(server, d.definitions[tools.ListWindows], tool(logger, tools.ListWindows,
+		func(tools.NoInput) string { return "" },
 		func(ctx context.Context, _ tools.NoInput) result { return d.listWindows(ctx, session) }))
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        tools.CreateWindow,
-		InputSchema: d.inputSchemas[tools.CreateWindow],
-		Description: d.createWindowDescription(),
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), IdempotentHint: true, OpenWorldHint: ptr(false)},
-	}, tool(logger, tools.CreateWindow, func(in tools.NameInput) string { return in.Name },
+	mcp.AddTool(server, d.definitions[tools.CreateWindow], tool(logger, tools.CreateWindow,
+		func(in tools.NameInput) string { return in.Name },
 		func(ctx context.Context, in tools.NameInput) result { return d.createWindow(ctx, session, in.Name) }))
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        tools.CloseWindow,
-		InputSchema: d.inputSchemas[tools.CloseWindow],
-		Description: "Close a window, terminating what runs in it. Keeps running until you kill it: a command " +
-			"detached from the window (nohup, setsid, disown), or left in the background by a script.",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true), IdempotentHint: true, OpenWorldHint: ptr(false)},
-	}, tool(logger, tools.CloseWindow, func(in tools.NameInput) string { return in.Name },
+	mcp.AddTool(server, d.definitions[tools.CloseWindow], tool(logger, tools.CloseWindow,
+		func(in tools.NameInput) string { return in.Name },
 		func(ctx context.Context, in tools.NameInput) result { return d.closeWindow(ctx, session, in.Name) }))
-}
-
-// createWindowDescription returns the description of create_window: a new window is ready for input
-// where the terminals record prompts (see createWindow), and is to be waited for where they do not.
-func (d *daemon) createWindowDescription() string {
-	description := "Create a terminal: a window running bash, in your home directory, one per long running " +
-		"command. Windows persist across your restarts: call list_windows first, a window named main already " +
-		"exists, and close the windows you are done with (close_window)."
-	if d.terminals.Prompts {
-		return description + " Returns once bash shows its prompt, ready for input."
-	}
-	return description + " Wait for the prompt of a new window (" + d.promptTool() + ") before sending text to it."
-}
-
-// pipelineHint returns what the descriptions of the tools telling how commands exited add for
-// pipelines, where the terminals record their statuses (see pipelineSentence).
-func (d *daemon) pipelineHint() string {
-	if !d.terminals.Pipelines {
-		return ""
-	}
-	return " " + pipelineSentence
-}
-
-// listWindowsDescription returns the description of list_windows, telling the exit status of commands
-// only where the terminals record it, and of the commands of a pipeline where they record those.
-func (d *daemon) listWindowsDescription() string {
-	if d.terminals.Statuses {
-		return "List your terminals: each window with its foreground command, working directory, last activity, " +
-			"and how its last command exited once bash is back at its prompt. The cheap way to check whether a " +
-			"command finished: an exit status shows it did (ssh shows as ssh even when idle, and what runs within " +
-			"it shows no exit status)." + d.pipelineHint()
-	}
-	return "List your terminals: each window with its foreground command, working directory and last " +
-		"activity. The cheap way to check whether a command finished: bash in the foreground means the " +
-		"terminal waits for input (bash scripts, builtins and loops show as bash too, and ssh shows as ssh even " +
-		"when idle)."
 }
 
 // listWindows lists the windows of session, one per line. A missing session is created, the

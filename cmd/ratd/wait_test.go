@@ -164,13 +164,13 @@ func TestWaitWindowWithoutPrompts(t *testing.T) {
 	listed := false
 	for _, tool := range list.Tools {
 		if tool.Name == "wait_window" {
-			listed = strings.Contains(tool.Description, "Unavailable: "+noPromptsText)
+			listed = strings.Contains(tool.Description, "Unavailable: "+tools.NoPromptsText)
 		}
 	}
 	if !listed {
 		t.Errorf("expected wait_window to tell why it is unavailable:\n%+v", list.Tools)
 	}
-	expectTool(t, session, "wait_window", map[string]any{"window": "main"}, true, noPromptsText)
+	expectTool(t, session, "wait_window", map[string]any{"window": "main"}, true, tools.NoPromptsText)
 	if instructions := session.InitializeResult().Instructions; !strings.Contains(instructions,
 		"rat can not tell when a command finishes on this machine (wait_window tells why)") {
 		t.Errorf("expected the instructions to tell rat can not tell when commands finish, got %q", instructions)
@@ -282,7 +282,7 @@ func TestWaitWindowPipeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tool := range list.Tools {
-		if (tool.Name == "wait_window" || tool.Name == "list_windows") && !strings.Contains(tool.Description, pipelineSentence) {
+		if (tool.Name == "wait_window" || tool.Name == "list_windows") && !strings.Contains(tool.Description, tools.PipelineSentence) {
 			t.Errorf("expected %s to tell how pipelines exit, got %q", tool.Name, tool.Description)
 		}
 	}
@@ -301,7 +301,7 @@ func TestWaitWindowPipeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tool := range list.Tools {
-		if strings.Contains(tool.Description, pipelineSentence) {
+		if strings.Contains(tool.Description, tools.PipelineSentence) {
 			t.Errorf("expected %s not to tell how pipelines exit where they are not recorded, got %q", tool.Name,
 				tool.Description)
 		}
