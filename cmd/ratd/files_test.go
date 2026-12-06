@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -50,6 +51,70 @@ func umask() fs.FileMode {
 	mask := syscall.Umask(0)
 	syscall.Umask(mask)
 	return fs.FileMode(mask)
+}
+
+// fileSizeLimitChild names, in the environment of the process lowerFileSizeLimit starts, the test
+// it is started for.
+const fileSizeLimitChild = "RATD_TEST_FILE_SIZE_LIMIT"
+
+// fileSizeLimitLowering is what lowerFileSizeLimit logs in the process whose limit it lowers, for
+// the process that started it to know it did.
+const fileSizeLimitLowering = "lowering the file size limit of this process to 4 bytes"
+
+// lowerFileSizeLimit lowers the file size limit of the process to 4 bytes until restore is called,
+// for a test to have the system refuse a write of ratd, which these tests run inside the test
+// process (file too large, which Go makes a failed write rather than a signal). It never lowers it
+// in the process go test started, only in one started for that test alone. Called in the former, it
+// runs the test again in a child process, fails the test, with the output of the child, unless
+// that output tells both that the child lowered its limit and that the test passed there, and
+// returns false: the test has nothing left to check, and returns. Called in the child, where the
+// test ran again up to the same call, it lowers the limit, and the test goes on under it.
+//
+// A test lowers this limit through here, never by itself. The limit is the one of a whole process,
+// and the process go test starts writes more than the files of the tests: when go test can cache a
+// result, it has that process write a log of the files and variables the tests read, through a
+// buffer. A buffer written out while the limit was lowered failed, and the package with it, once
+// every test had passed ("testing: can't write .../testlog.txt: file too large"): on the runs
+// where the buffer happened to fill at that moment, which all that was logged before decides (the
+// tests of the package, PATH, TMPDIR). A child is given the arguments written here and no other:
+// it is asked for no log, and under the lowered limit it writes nothing but what the test has ratd
+// write.
+//
+// Rejected: a seam in ratd returning the error, which leaves the refusal of the system untested,
+// for one more thing only tests set in the program; a limit above the size of the log, a margin to
+// keep as the tests grow; emptying the flag asking for the log, which belongs to the go command,
+// and keeps the package out of the test cache; running the tests with -count=1, which asks for no
+// log: a plain go test would still fail; moving or renaming these tests, which only moves what the
+// buffer holds when the limit is lowered, for the next change to move it back onto a boundary.
+func lowerFileSizeLimit(t *testing.T) (restore func(), lowered bool) {
+	t.Helper()
+	if os.Getenv(fileSizeLimitChild) != t.Name() {
+		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+		child.Env = append(os.Environ(), fileSizeLimitChild+"="+t.Name())
+		out, err := child.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), fileSizeLimitLowering) ||
+			!strings.Contains(string(out), "--- PASS: "+t.Name()+" (") {
+			t.Errorf("in a process of its own, its file size limit lowered: %v\n%s", err, out)
+		}
+		return nil, false
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	small := limit
+	small.Cur = 4
+	// told first: under the limit, the process is to write nothing but what the test has ratd write
+	t.Log(fileSizeLimitLowering)
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &small); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+			t.Fatal(err)
+		}
+	}, true
 }
 
 // TestWriteFileDanglingLink guards write_file through a symbolic link whose target is missing: the
@@ -212,7 +277,7 @@ func TestPathRefusalNoHome(t *testing.T) {
 // created (which it names), a directory, a FIFO (without blocking on it), a device, a path under a
 // file, a denied permission naming the user, and a write failing midway, leaving the file partial
 // (here over the file size limit of the process, which Go makes a failed write rather than a
-// signal).
+// signal, lowered in a process started for it: see lowerFileSizeLimit).
 func TestWriteFileRefused(t *testing.T) {
 	session, _, home := connectFiles(t)
 	expectTool(t, session, "write_file", map[string]any{"path": "notes.txt", "content": "x"}, true,
@@ -267,19 +332,12 @@ func TestWriteFileRefused(t *testing.T) {
 			"Permission denied: "+locked+"/a.txt can not be written by "+me.Username+", the user the terminals run as.")
 	}
 
-	var limit syscall.Rlimit
-	if err = syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
-		t.Fatal(err)
-	}
-	small := limit
-	small.Cur = 4
-	if err = syscall.Setrlimit(syscall.RLIMIT_FSIZE, &small); err != nil {
-		t.Fatal(err)
+	restore, lowered := lowerFileSizeLimit(t)
+	if !lowered {
+		return
 	}
 	text, isError := callTool(t, session, "write_file", map[string]any{"path": file, "content": "longer than the limit"})
-	if err = syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	if !isError || text != "Writing "+file+" failed: file too large. The file may be partial: write it again once fixed." {
 		t.Errorf("expected a partial write, got %v: %s", isError, text)
 	}

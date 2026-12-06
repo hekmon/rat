@@ -1069,28 +1069,22 @@ func TestUploadMovedAtOnce(t *testing.T) {
 }
 
 // TestUploadWriteFailed guards an upload failing to write (no space left, here over the file size
-// limit of the process, which Go makes a failed write rather than a signal): 507 telling why, the
-// file it was to replace kept as it was, and no temporary file left.
+// limit of the process, which Go makes a failed write rather than a signal, lowered in a process
+// started for it: see lowerFileSizeLimit): 507 telling why, the file it was to replace kept as it
+// was, and no temporary file left.
 func TestUploadWriteFailed(t *testing.T) {
 	r, client, home := transferRatd(t)
 	path := filepath.Join(home, "app.bin")
 	if err := os.WriteFile(path, []byte("previous"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var limit syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
-		t.Fatal(err)
-	}
-	small := limit
-	small.Cur = 4
-	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &small); err != nil {
-		t.Fatal(err)
+	restore, lowered := lowerFileSizeLimit(t)
+	if !lowered {
+		return
 	}
 	resp, body, err := sendTransfer(client, newUpload(t, r.addr, path, &fileBody{content: bytes.Repeat([]byte("x"), 64<<10)},
 		"0644", true))
-	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	expectRefused(t, "write failed", resp, body, err, http.StatusInsufficientStorage, "Writing "+path+" failed: file too large.")
 	expectFile(t, path, "previous", 0o600)
 	expectNoTemporary(t, home)
