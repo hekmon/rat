@@ -439,7 +439,11 @@ func (p *Pipe) openMade(flag int) (int, bool) {
 }
 
 // releaseEvery is how long Release waits for the pump to leave before it writes its byte again.
-const releaseEvery = 20 * time.Millisecond
+// Each byte is one try, which another command waiting at the pipe may win, and wins most of the
+// time where it waits in a splice rather than in a read, as the cat of coreutils 9.11 does: the
+// tries must come fast for a close not to take seconds. A pump alone at its pipe takes the first
+// byte and leaves well within it.
+const releaseEvery = 2 * time.Millisecond
 
 // Release releases the pump of the pipe, which reads it, from a read waiting for data, and returns
 // how the pump ended, received on ended, the channel given to the pump. It writes a byte into the
