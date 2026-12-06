@@ -40,3 +40,8 @@ go.work.sum
 /rat-tool
 /rat*.zip
 /rat_*_SHA256SUMS
+
+# Personal AI agents flow
+AGENTS_REVIEW.md
+AGENT_CONDUCTOR.md
+.conductor/
