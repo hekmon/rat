@@ -260,6 +260,10 @@ type textCase struct {
 // payloadItself is the argument of a spot that is the payload itself.
 func payloadItself(payload, _ string) string { return payload }
 
+// bundlePathCase is the name of the case of the path of a bundle, which tests give by the servers
+// file too.
+const bundlePathCase = "the path of a bundle"
+
 // textCases returns the cases of a text from outside, but for the proxy, which needs a process of
 // its own (see proxyTexts).
 func textCases() []textCase {
@@ -277,27 +281,27 @@ func textCases() []textCase {
 		return servePeer(t, pki.server, mcpPeer(ratdTexts())), pki.dir
 	}
 	return []textCase{
-		{"A: the name of the server", five, peer(func(p string) peerTexts {
+		{"the name of the server", five, peer(func(p string) peerTexts {
 			texts := ratdTexts()
 			texts.name = p
 			return texts
 		}), []spot{{"MCP\n  ok    ", payloadItself}}},
-		{"B: the version of the server", five, peer(func(p string) peerTexts {
+		{"the version of the server", five, peer(func(p string) peerTexts {
 			texts := ratdTexts()
 			texts.version = p
 			return texts
 		}), []spot{{"MCP\n  ok    ratd ", payloadItself}}},
-		{"C: an error of the handshake", five, peer(func(p string) peerTexts {
+		{"an error of the handshake", five, peer(func(p string) peerTexts {
 			texts := ratdTexts()
 			texts.failing = map[string]string{"server/discover": p, "initialize": p}
 			return texts
 		}), []spot{{"MCP\n  FAIL  ", nil}}},
-		{"D: an error listing the tools", five, peer(func(p string) peerTexts {
+		{"an error listing the tools", five, peer(func(p string) peerTexts {
 			texts := ratdTexts()
 			texts.failing = map[string]string{"tools/list": p}
 			return texts
 		}), []spot{{"Tools\n  FAIL  ", nil}}},
-		{"E: an answer that is not JSON", []string{payloadLines, payloadESC, payloadNUL, payloadBytes},
+		{"an answer that is not JSON", []string{payloadLines, payloadESC, payloadNUL, payloadBytes},
 			func(t *testing.T, payload string) (string, string) {
 				bundle := newBundle(t)
 				return servePeer(t, bundleConfig(t, bundle), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -305,11 +309,11 @@ func textCases() []textCase {
 					_, _ = io.WriteString(w, payload)
 				})), mtls.ClientDir(bundle, "alice")
 			}, []spot{{"MCP\n  FAIL  ", nil}}},
-		{"F: the name of the server certificate", five, func(t *testing.T, payload string) (string, string) {
+		{"the name of the server certificate", five, func(t *testing.T, payload string) (string, string) {
 			pki := newTextPKI(t, payload, "")
 			return servePeer(t, pki.server, mcpPeer(ratdTexts())), pki.dir
 		}, []spot{{"TLS\n  ok    ratd serves tenant ", payloadItself}}},
-		{"G: a CRL revoking the server", []string{payloadLines}, func(t *testing.T, payload string) (string, string) {
+		{"a CRL revoking the server", []string{payloadLines}, func(t *testing.T, payload string) (string, string) {
 			var crl []byte
 			crlServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write(crl)
@@ -319,28 +323,28 @@ func textCases() []textCase {
 			crl = pki.revokingServer(t)
 			return servePeer(t, pki.server, mcpPeer(ratdTexts())), pki.dir
 		}, []spot{{"TLS\n  FAIL  this client checked the CRL of its CA: ", nil}}},
-		{"H: the body of a refusal", []string{payloadCR, payloadESC, payloadNUL, payloadBytes, payloadBidi},
+		{"the body of a refusal", []string{payloadCR, payloadESC, payloadNUL, payloadBytes, payloadBidi},
 			func(t *testing.T, payload string) (string, string) {
 				bundle := newBundle(t)
 				return refusingRatd(t, bundle, http.StatusForbidden, payload), mtls.ClientDir(bundle, "alice")
 			}, []spot{{"TLS\n  FAIL  ratd refused this client: HTTP 403: ", payloadItself}}},
-		{"J: the reason of the server of a CRL", []string{payloadCR, payloadESC, payloadNUL, payloadBytes, payloadBidi},
+		{"the reason of the server of a CRL", []string{payloadCR, payloadESC, payloadNUL, payloadBytes, payloadBidi},
 			func(t *testing.T, payload string) (string, string) {
 				return crlServer(t, func(string) string {
 					return "HTTP/1.1 503 " + payload + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 				})
 			}, []spot{{"TLS\n  FAIL  this client checked the CRL of its CA: ", nil}}},
-		{"K: the PEM type of a CRL", []string{payloadCR, payloadESC, payloadNUL, payloadBytes},
+		{"the PEM type of a CRL", []string{payloadCR, payloadESC, payloadNUL, payloadBytes},
 			func(t *testing.T, payload string) (string, string) {
 				return crlServer(t, func(string) string {
 					body := "-----BEGIN " + payload + "-----\nAAAA\n-----END " + payload + "-----\n"
 					return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 				})
 			}, []spot{{"TLS\n  FAIL  this client checked the CRL of its CA: ", nil}}},
-		{"L: the address of a CRL", []string{payloadBytes, payloadBidi}, func(t *testing.T, payload string) (string, string) {
+		{"the address of a CRL", []string{payloadBytes, payloadBidi}, func(t *testing.T, payload string) (string, string) {
 			return closedAddress(t), newTextPKI(t, "prod", "http://127.0.0.1:1/"+payload).dir
 		}, []spot{{"\n  revocation: CRL fetched from ", func(payload, _ string) string { return "http://127.0.0.1:1/" + payload }}}},
-		{"M: the path of a bundle", []string{payloadLines, payloadCR, payloadESC, payloadBidi},
+		{bundlePathCase, []string{payloadLines, payloadCR, payloadESC, payloadBidi},
 			func(t *testing.T, payload string) (string, string) {
 				return closedAddress(t), filepath.Join(t.TempDir(), payload)
 			}, []spot{{"Files: ", func(_, dir string) string { return dir }}, {"\n  FAIL  files of a side: ", nil}}},
@@ -407,8 +411,8 @@ func quotedAt(out, prefix string) (string, bool) {
 	return value, err == nil
 }
 
-// outputFault returns what in out G4 refuses, or "" when out is valid UTF-8 whose every rune is a
-// line end or one strconv.IsPrint accepts.
+// outputFault returns what in out could reach the terminal as other than printable text, or ""
+// when out is valid UTF-8 whose every rune is a line end or one strconv.IsPrint accepts.
 func outputFault(out string) string {
 	if !utf8.ValidString(out) {
 		return "bytes that are not UTF-8"
@@ -425,15 +429,15 @@ func outputFault(out string) string {
 // proxy refusing every CONNECT with the reason phrase of a payload, to the bundle checked.
 const proxyChildBundleEnv = "RAT_TEST_CHECK_TEXTS_BUNDLE"
 
-// proxyPayloads are the payloads the reason phrase of the proxy carries: case I.
+// proxyPayloads are the payloads the reason phrase of the proxy carries.
 var proxyPayloads = []string{payloadCR, payloadESC, payloadNUL, payloadBytes, payloadBidi}
 
-// proxyTexts runs the check of the case I, a proxy refusing ratd with a reason phrase carrying a
-// payload, handing each output to inspect with its payload and the URL of the proxy. Go reads the
-// proxy of the environment once per process (see TestCheckProxy): the test named test runs itself
-// in a process of its own, with the proxy in its environment, where proxyTexts runs the checks
-// and returns true, for the test to stop there; in the process of the test, it returns false once
-// that process passed.
+// proxyTexts runs the checks of the reason of a proxy, a proxy refusing ratd with a reason phrase
+// carrying a payload, handing each output to inspect with its payload and the URL of the proxy. Go
+// reads the proxy of the environment once per process (see TestCheckProxy): the test named test
+// runs itself in a process of its own, with the proxy in its environment, where proxyTexts runs the
+// checks and returns true, for the test to stop there; in the process of the test, it returns
+// false once that process passed.
 func proxyTexts(t *testing.T, test string, inspect func(t *testing.T, payload, proxy, out string)) bool {
 	if bundle := os.Getenv(proxyChildBundleEnv); bundle != "" {
 		for i, payload := range proxyPayloads {
@@ -457,35 +461,51 @@ func proxyTexts(t *testing.T, test string, inspect func(t *testing.T, payload, p
 	child.Env = append(env, proxyChildBundleEnv+"="+newBundle(t), "HTTPS_PROXY="+proxy)
 	out, err := child.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "--- PASS: "+test) {
-		t.Errorf("I: in a process with the proxy in its environment: %v\n%s", err, out)
+		t.Errorf("the reason of a proxy: in a process with the proxy in its environment: %v\n%s", err, out)
 	}
 	return false
 }
 
 // TestCheckCleanTexts guards that a clean text from outside, quotes, backslash and letters beyond
-// ASCII included, is written as received, byte for byte, unquoted: the name of the server (A), the
-// error of the handshake (C), the body of a refusal (H), the path of a bundle (M). What the check
-// of a ratd writes stays as scripts and people read it (TestCheck and the others guard the rest).
+// ASCII included, is written as received, byte for byte, unquoted: the name of the server, the
+// error of the handshake, the body of a refusal, the path of a bundle, given by --bundle and by the
+// servers file. What the check of a ratd writes stays as scripts and people read it (TestCheck and
+// the others guard the rest).
 func TestCheckCleanTexts(t *testing.T) {
+	picked := []string{"the name of the server", "an error of the handshake", "the body of a refusal", bundlePathCase}
+	ran := 0
 	for _, tc := range textCases() {
-		if letter, _, _ := strings.Cut(tc.name, ":"); !slices.Contains([]string{"A", "C", "H", "M"}, letter) {
+		if !slices.Contains(picked, tc.name) {
 			continue
 		}
+		ran++
 		addr, dir := tc.target(t, cleanValue)
-		out, _ := run(t, "check", "-s", addr, "-b", dir)
-		for _, at := range tc.spots {
-			rest, found := after(out, at.prefix)
-			line, _, _ := strings.Cut(rest, "\n")
-			// right after the prefix when the test knows the argument whole, within its line otherwise
-			if at.whole != nil {
-				found = found && strings.HasPrefix(line, at.whole(cleanValue, dir))
-			} else {
-				found = found && strings.Contains(line, cleanValue)
-			}
-			if !found || strings.Contains(out, strconv.Quote(cleanValue)) {
-				t.Errorf("%s: expected %s unquoted on the line beginning with %q:\n%s", tc.name, cleanValue, at.prefix, out)
+		outs := map[string]string{}
+		if tc.name == bundlePathCase {
+			outs["--bundle"], outs["--servers"] = checkForms(t, addr, dir, 1)
+		} else {
+			outs["--bundle"], _ = run(t, "check", "-s", addr, "-b", dir)
+		}
+		for form, out := range outs {
+			for _, at := range tc.spots {
+				rest, found := after(out, at.prefix)
+				line, _, _ := strings.Cut(rest, "\n")
+				// right after the prefix when the test knows the argument whole, within its line otherwise
+				if at.whole != nil {
+					found = found && strings.HasPrefix(line, at.whole(cleanValue, dir))
+				} else {
+					found = found && strings.Contains(line, cleanValue)
+				}
+				if !found || strings.Contains(out, strconv.Quote(cleanValue)) {
+					t.Errorf("%s, %s: expected %s unquoted on the line beginning with %q:\n%s", tc.name, form, cleanValue,
+						at.prefix, out)
+				}
 			}
 		}
+	}
+	// a case renamed in textCases would otherwise leave this test silently
+	if ran != len(picked) {
+		t.Errorf("expected the cases %q in textCases, found %d of them", picked, ran)
 	}
 }
 
@@ -494,34 +514,49 @@ func TestCheckCleanTexts(t *testing.T) {
 // version, the message of an error, an answer that is not JSON, the body of a refusal), a
 // certificate (the name of the server, the address of a CRL), a CRL revoking the server, the
 // server of a CRL (the reason of its refusal, the type of its PEM block), a proxy (the reason of
-// its refusal), a path. Quoted, the text can not pass for a line of rat-tool, and stays exact.
+// its refusal), a path, given by --bundle and by the servers file. Quoted, the text can not pass
+// for a line of rat-tool, and stays exact.
 func TestCheckQuotedTexts(t *testing.T) {
 	if proxyTexts(t, "TestCheckQuotedTexts", func(t *testing.T, payload, proxy, out string) {
 		prefix := fmt.Sprintf("Network\n  FAIL  p%d.invalid:7281 does not answer through the proxy %s: ",
 			slices.Index(proxyPayloads, payload), proxy)
 		if value, ok := quotedAt(out, prefix); !ok || value != payload {
-			t.Errorf("I %q: expected it quoted after %q, got %q:\n%s", payload, prefix, value, out)
+			t.Errorf("the reason of a proxy %q: expected it quoted after %q, got %q:\n%s", payload, prefix, value, out)
 		}
 	}) {
 		return
 	}
+	bundlePathRan := false
 	for _, tc := range textCases() {
 		for _, payload := range tc.payloads {
 			addr, dir := tc.target(t, payload)
-			out, _ := run(t, "check", "-s", addr, "-b", dir)
-			for _, at := range tc.spots {
-				value, ok := quotedAt(out, at.prefix)
-				switch {
-				case !ok:
-					t.Errorf("%s %q: expected a quoted text after %q:\n%s", tc.name, payload, at.prefix, out)
-				case at.whole == nil && !strings.Contains(value, payload):
-					t.Errorf("%s %q: expected the quoted text after %q to hold it, got %q:\n%s", tc.name, payload, at.prefix, value, out)
-				case at.whole != nil && value != at.whole(payload, dir):
-					t.Errorf("%s %q: expected %q quoted after %q, got %q:\n%s", tc.name, payload, at.whole(payload, dir), at.prefix,
-						value, out)
+			outs := map[string]string{}
+			if tc.name == bundlePathCase {
+				bundlePathRan = true
+				outs["--bundle"], outs["--servers"] = checkForms(t, addr, dir, 1)
+			} else {
+				outs["--bundle"], _ = run(t, "check", "-s", addr, "-b", dir)
+			}
+			for form, out := range outs {
+				for _, at := range tc.spots {
+					value, ok := quotedAt(out, at.prefix)
+					switch {
+					case !ok:
+						t.Errorf("%s %q, %s: expected a quoted text after %q:\n%s", tc.name, payload, form, at.prefix, out)
+					case at.whole == nil && !strings.Contains(value, payload):
+						t.Errorf("%s %q, %s: expected the quoted text after %q to hold it, got %q:\n%s", tc.name, payload, form,
+							at.prefix, value, out)
+					case at.whole != nil && value != at.whole(payload, dir):
+						t.Errorf("%s %q, %s: expected %q quoted after %q, got %q:\n%s", tc.name, payload, form,
+							at.whole(payload, dir), at.prefix, value, out)
+					}
 				}
 			}
 		}
+	}
+	// a case renamed in textCases would otherwise leave the servers file untested
+	if !bundlePathRan {
+		t.Errorf("expected the case %q in textCases", bundlePathCase)
 	}
 }
 
@@ -533,8 +568,8 @@ type wrappedCase struct {
 	expected string
 }
 
-// TestCheckWrappedTexts guards the instructions (N) and the line of each tool, its name (O) and its
-// description (P): each word that is not clean is quoted, the colon after the name of a tool with
+// TestCheckWrappedTexts guards the instructions and the line of each tool, its name and its
+// description: each word that is not clean is quoted, the colon after the name of a tool with
 // its last word, each clean word written as is, a line end or a carriage return between words
 // becoming a space; the lines broken at the width, each word counted as written, quoted or not,
 // clean instructions of 250 letters and spaces wrapped as before.
@@ -569,22 +604,22 @@ func TestCheckWrappedTexts(t *testing.T) {
 	} {
 		words := strings.Join(tc.words, " ")
 		cases = append(cases,
-			wrappedCase{"N " + q(tc.payload), instructions(tc.payload), "  instructions:\n    " + words + "\nTools\n"},
-			wrappedCase{"P " + q(tc.payload), toolDescription(tc.payload), "  ok    1 tool\n    list_windows: " + words + "\nratd at "})
+			wrappedCase{"the instructions " + q(tc.payload), instructions(tc.payload), "  instructions:\n    " + words + "\nTools\n"},
+			wrappedCase{"the description of a tool " + q(tc.payload), toolDescription(tc.payload), "  ok    1 tool\n    list_windows: " + words + "\nratd at "})
 		// the colon ends the last word of the name, quoted with it when that word is not clean
 		last := tc.payload[strings.LastIndexAny(tc.payload, " \n\r")+1:] + ":"
 		nameWords := append(slices.Clone(tc.words[:len(tc.words)-1]), shownWord(last))
-		cases = append(cases, wrappedCase{"O " + q(tc.payload), toolName(tc.payload),
+		cases = append(cases, wrappedCase{"the name of a tool " + q(tc.payload), toolName(tc.payload),
 			"  ok    1 tool\n    " + strings.Join(nameWords, " ") + " List your terminals.\nratd at "})
 	}
 	// 250 letters and spaces, nine words a line: the tenth would make 103 characters
 	long := strings.Repeat("abcdefghi ", 24) + "abcdefghij"
-	cases = append(cases, wrappedCase{"N clean, 250 characters", instructions(long), "  instructions:\n" +
+	cases = append(cases, wrappedCase{"the instructions, clean, 250 characters", instructions(long), "  instructions:\n" +
 		"    " + strings.TrimSpace(nine) + "\n    " + strings.TrimSpace(nine) + "\n    " +
 		strings.TrimSpace(strings.Repeat("abcdefghi ", 6)) + " abcdefghij\nTools\n"})
 	// eight words make 83 characters: the payload fits after them raw (96), not quoted (105)
 	eight := strings.TrimSpace(strings.Repeat("abcdefghi ", 8))
-	cases = append(cases, wrappedCase{"N counted quoted", instructions(eight + " " + payloadESC),
+	cases = append(cases, wrappedCase{"the instructions, counted quoted", instructions(eight + " " + payloadESC),
 		"  instructions:\n    " + eight + "\n    " + q(payloadESC) + "\nTools\n"})
 	for _, tc := range cases {
 		bundle := newBundle(t)
@@ -611,7 +646,7 @@ func shownWord(word string) string {
 func TestCheckOutputPrintable(t *testing.T) {
 	if proxyTexts(t, "TestCheckOutputPrintable", func(t *testing.T, payload, _, out string) {
 		if fault := outputFault(out); fault != "" {
-			t.Errorf("I %q: the output holds %s:\n%q", payload, fault, out)
+			t.Errorf("the reason of a proxy %q: the output holds %s:\n%q", payload, fault, out)
 		}
 	}) {
 		return
@@ -621,9 +656,9 @@ func TestCheckOutputPrintable(t *testing.T) {
 		name  string
 		texts func(string) peerTexts
 	}{
-		{"N: the instructions", func(p string) peerTexts { texts := ratdTexts(); texts.instructions = p; return texts }},
-		{"O: the name of a tool", func(p string) peerTexts { texts := ratdTexts(); texts.toolName = p; return texts }},
-		{"P: the description of a tool", func(p string) peerTexts {
+		{"the instructions", func(p string) peerTexts { texts := ratdTexts(); texts.instructions = p; return texts }},
+		{"the name of a tool", func(p string) peerTexts { texts := ratdTexts(); texts.toolName = p; return texts }},
+		{"the description of a tool", func(p string) peerTexts {
 			texts := ratdTexts()
 			texts.toolDescription = p
 			return texts

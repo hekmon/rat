@@ -100,7 +100,7 @@ instructions, the names and descriptions of its tools), the message of an error,
 refusal, the reason a proxy or the server of a CRL gives, a name or the address of a CRL in a
 certificate, a path, an address. A text that is clean (valid UTF-8, every character one Go's
 `strconv.IsPrint` accepts, the space included) is written as received. One that is not is written
-quoted, as Go quotes a string (`"v\nServer x"`, `"v\x1b[2K"`, `"v‮w"`), exact, where it
+quoted, as Go quotes a string (`"v\nServer x"`, `"v\x1b[2K"`, `"v\u202ew"`), exact, where it
 stood, its step passing or failing as it would: a line end, a carriage return, an escape sequence,
 a bidirectional mark or bytes that are not UTF-8 can not write a line that reads as rat-tool's,
 nor reach the terminal. An error is quoted whole, the words of the package that composed it
