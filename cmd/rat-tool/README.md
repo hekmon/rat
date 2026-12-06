@@ -35,7 +35,8 @@ valid now, plain names, the server naming the tenant of its CA, a CRL distributi
 http if any, of a CA signing CRLs), then which side it is (from its certificate), its name (the
 tenant, or the client, which is its session), the CA fingerprint, where the CRL of its CA is
 fetched from or that its certificate names none, the remaining validity, with a warning in its
-last tenth.
+last tenth. In those lines, a text that is not clean (a path in an error, the address of a CRL) is
+quoted, as `check` quotes it (see below).
 
 Given several directories, it tells whether they belong to the same bundle (the same CA): mixing
 the files of two bundles is the likeliest mistake, and a handshake only reports it as an opaque
@@ -93,6 +94,30 @@ Tools
     list_windows: List your terminals: …
 ratd at host:7281 serves this client.
 ```
+
+Among its own words, it writes texts it did not write: what the server tells (its name, version,
+instructions, the names and descriptions of its tools), the message of an error, the body of a
+refusal, the reason a proxy or the server of a CRL gives, a name or the address of a CRL in a
+certificate, a path, an address. A text that is clean (valid UTF-8, every character one Go's
+`strconv.IsPrint` accepts, the space included) is written as received. One that is not is written
+quoted, as Go quotes a string (`"v\nServer x"`, `"v\x1b[2K"`, `"v‮w"`), exact, where it
+stood, its step passing or failing as it would: a line end, a carriage return, an escape sequence,
+a bidirectional mark or bytes that are not UTF-8 can not write a line that reads as rat-tool's,
+nor reach the terminal. An error is quoted whole, the words of the package that composed it
+included. The instructions and the line of each tool are wrapped: there the rule applies word by
+word, each word counted as written, the colon after the name of a tool quoted with the last word of
+the name, so that one odd character does not hide a paragraph meant to be read. The line
+`rat-tool: …` telling the error of any command follows the same rule.
+
+Quoted rather than refused: the values of a failing step can only be shown, and one rule covers
+those of a step passing too; whether a server serves the client stays a matter of its certificate
+and its answers. Quoted rather than stripped: the value stays exact, to be looked for where it
+came from. Every source alike, the admin's own paths and addresses included: telling sources apart
+would be a classification to keep right, and a path copied from elsewhere is not always the
+admin's own. Stricter than control characters alone: a bidirectional or zero-width mark, or a
+no-break space, misleads a human reading the output as much. A clean text is never quoted: the
+check of a ratd writes what it wrote before, for the scripts and people reading it. No size is
+bounded: a flood is seen for what it is.
 
 It calls no tool: listing windows, for instance, would create the session. Its exit code is not
 zero on failure, for scripts. It warns in the last tenth of the validity, a year for a bundle

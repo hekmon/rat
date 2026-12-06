@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hekmon/rat/connect"
 	"github.com/hekmon/rat/internal/flags"
@@ -99,7 +101,7 @@ func checkServers(ctx context.Context, out io.Writer, file string) error {
 		if i > 0 {
 			fmt.Fprintln(out)
 		}
-		fmt.Fprintf(out, "Server %s\n", server.Name)
+		fmt.Fprintf(out, "Server %s\n", shown(server.Name))
 		c := &checker{out: out, target: flags.Target{Server: server.Address, Bundle: server.Bundle}, tellVersion: true}
 		if step := c.run(ctx); step != "" {
 			failed = append(failed, fmt.Sprintf("%s (%s)", server.Name, step))
@@ -134,11 +136,12 @@ func (c *checker) run(ctx context.Context) string {
 			return step.name
 		}
 	}
-	fmt.Fprintf(c.out, "ratd at %s serves this client.\n", c.target.Server)
+	fmt.Fprintf(c.out, "ratd at %s serves this client.\n", shown(c.target.Server))
 	return ""
 }
 
-// ok prints a check passed, fail a check failed.
+// ok prints a check passed, fail a check failed. The caller passes each argument a format writes
+// with %s or %v through shown; what a format writes with %q is quoted already, and goes as it is.
 func (c *checker) ok(format string, args ...any) {
 	fmt.Fprintf(c.out, "  ok    "+format+"\n", args...)
 }
@@ -150,7 +153,7 @@ func (c *checker) fail(format string, args ...any) bool {
 
 // files checks the client directory as rat does at startup (bundle inspect), a client's.
 func (c *checker) files(context.Context) bool {
-	fmt.Fprintf(c.out, "Files: %s\n", c.target.Bundle)
+	fmt.Fprintf(c.out, "Files: %s\n", shown(c.target.Bundle))
 	if c.side = inspectSide(c.out, c.target.Bundle); c.side == nil {
 		return false
 	}
@@ -178,16 +181,16 @@ func (c *checker) network(ctx context.Context) bool {
 	fmt.Fprintln(c.out, "Network")
 	proxy, err := connect.Proxy(c.target.Server)
 	if err != nil {
-		return c.fail("invalid proxy in the environment: %v", err)
+		return c.fail("invalid proxy in the environment: %v", shown(err.Error()))
 	}
 	through := ""
 	if proxy != nil {
 		// its password, if any, never told
-		through = " through the proxy " + proxy.Redacted()
+		through = " through the proxy " + shown(proxy.Redacted())
 	}
 	config, err := mtls.ClientConfig(c.side)
 	if err != nil {
-		return c.fail("%v", err)
+		return c.fail("%v", shown(err.Error()))
 	}
 	config.NextProtos = []string{"http/1.1"}
 	// The transport of rat (connect.HTTPClient), but for its checks around requests, before the
@@ -208,7 +211,7 @@ func (c *checker) network(ctx context.Context) bool {
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet,
 		connect.Endpoint(c.target.Server), nil)
 	if err != nil {
-		return c.fail("%v", err)
+		return c.fail("%v", shown(err.Error()))
 	}
 	resp, err := (&http.Client{Transport: transport}).Do(req)
 	// the error of the request, not the URL it was for
@@ -221,7 +224,7 @@ func (c *checker) network(ctx context.Context) bool {
 			err = errors.New("no TLS handshake")
 		}
 		// a proxy refusing ratd only says "Forbidden"
-		return c.fail("%s does not answer%s: %s", c.target.Server, through, innermost(err))
+		return c.fail("%s does not answer%s: %s", shown(c.target.Server), shown(through), shown(innermost(err)))
 	}
 	c.reached = reached{resp: resp, err: err}
 	if resp != nil {
@@ -229,9 +232,9 @@ func (c *checker) network(ctx context.Context) bool {
 		_ = resp.Body.Close()
 	}
 	if proxy != nil {
-		c.ok("%s answers%s (%d ms)", c.target.Server, through, handshake.Sub(start).Milliseconds())
+		c.ok("%s answers%s (%d ms)", shown(c.target.Server), shown(through), handshake.Sub(start).Milliseconds())
 	} else {
-		c.ok("%s answers (TCP, %d ms)", c.target.Server, handshake.Sub(start).Milliseconds())
+		c.ok("%s answers (TCP, %d ms)", shown(c.target.Server), handshake.Sub(start).Milliseconds())
 	}
 	return true
 }
@@ -243,14 +246,14 @@ func (c *checker) tls(context.Context) bool {
 	fmt.Fprintln(c.out, "TLS")
 	r := c.reached
 	if r.err != nil {
-		return c.fail("%s", handshakeFailure(r.err))
+		return c.fail("%s", shown(handshakeFailure(r.err)))
 	}
 	// ratd checks clients on every request: it refuses a client revoked or expired, or every client
 	// while it has no valid CRL, with an answer telling why, not with an alert
 	if r.resp.StatusCode == http.StatusForbidden || r.resp.StatusCode == http.StatusServiceUnavailable {
-		return c.fail("ratd refused this client: HTTP %d: %s", r.resp.StatusCode, strings.TrimSpace(r.line))
+		return c.fail("ratd refused this client: HTTP %d: %s", r.resp.StatusCode, shown(strings.TrimSpace(r.line)))
 	}
-	c.ok("ratd serves tenant %s, and accepts this client as session %s", mtls.PeerName(*r.resp.TLS), c.side.Name)
+	c.ok("ratd serves tenant %s, and accepts this client as session %s", shown(mtls.PeerName(*r.resp.TLS)), shown(c.side.Name))
 	return true
 }
 
@@ -264,27 +267,28 @@ var clientRefusals = map[string]string{
 
 // handshakeFailure tells why ratd and this client did not accept each other: ratd refusing the
 // client (a TLS alert, explained), this client refusing the server (package mtls tells why), or
-// the handshake failing otherwise.
+// the handshake failing otherwise. The error is written as shown writes it, after rat-tool's own
+// words: a name in a certificate, or what the server of a CRL answered, may be in it.
 func handshakeFailure(err error) string {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "remote error" {
 		alert := opErr.Err.Error()
 		if why, ok := clientRefusals[alert]; ok {
-			return fmt.Sprintf("ratd refused this client: %s (%v)", why, opErr)
+			return fmt.Sprintf("ratd refused this client: %s (%v)", why, shown(opErr.Error()))
 		}
-		return fmt.Sprintf("ratd refused this client (%v)", opErr)
+		return fmt.Sprintf("ratd refused this client (%v)", shown(opErr.Error()))
 	}
 	// the CRL of the CA revoking the server or this client, or not to be had: the error tells which
 	if errors.Is(err, mtls.ErrRevoked) || errors.Is(err, mtls.ErrCRL) {
-		return fmt.Sprintf("this client checked the CRL of its CA: %v", err)
+		return fmt.Sprintf("this client checked the CRL of its CA: %v", shown(err.Error()))
 	}
 	var unknownAuthority x509.UnknownAuthorityError
 	var invalid x509.CertificateInvalidError
 	if errors.Is(err, mtls.ErrNotSignedByCA) || errors.Is(err, mtls.ErrValidity) || errors.Is(err, mtls.ErrRole) ||
 		errors.As(err, &unknownAuthority) || errors.As(err, &invalid) {
-		return fmt.Sprintf("this client refused the server: %v", err)
+		return fmt.Sprintf("this client refused the server: %v", shown(err.Error()))
 	}
-	return fmt.Sprintf("TLS handshake failed: %v", err)
+	return fmt.Sprintf("TLS handshake failed: %v", shown(err.Error()))
 }
 
 // mcp checks ratd answers as an MCP server, with the Go SDK a harness author would use, and shows
@@ -296,20 +300,21 @@ func (c *checker) mcp(ctx context.Context) bool {
 	fmt.Fprintln(c.out, "MCP")
 	transport, err := connect.Transport(c.side, c.target.Server)
 	if err != nil {
-		return c.fail("%v", err)
+		return c.fail("%v", shown(err.Error()))
 	}
 	ctx, cancel := context.WithTimeout(ctx, mcpTimeout)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "rat-tool", Version: version.Module()}, nil)
 	if c.session, err = client.Connect(ctx, transport, nil); err != nil {
-		return c.fail("%v", err)
+		return c.fail("%v", shown(err.Error()))
 	}
 	result := c.session.InitializeResult()
 	if result == nil || result.ServerInfo == nil {
 		return c.fail("the server answered without its information (name, version)")
 	}
 	info := result.ServerInfo
-	c.ok("%s %s, %q, protocol %s", info.Name, info.Version, info.Title, result.ProtocolVersion)
+	// the title goes to %q as received: quoted once, never twice
+	c.ok("%s %s, %q, protocol %s", shown(info.Name), shown(info.Version), info.Title, shown(result.ProtocolVersion))
 	fmt.Fprintln(c.out, "  instructions:")
 	fmt.Fprint(c.out, wrap(result.Instructions, "    ", "    "))
 	if mine := version.Module(); c.tellVersion && info.Version != mine {
@@ -326,7 +331,7 @@ func (c *checker) tools(ctx context.Context) bool {
 	defer cancel()
 	result, err := c.session.ListTools(ctx, nil)
 	if err != nil {
-		return c.fail("%v", err)
+		return c.fail("%v", shown(err.Error()))
 	}
 	if len(result.Tools) == 1 {
 		c.ok("1 tool")
@@ -339,11 +344,19 @@ func (c *checker) tools(ctx context.Context) bool {
 	return true
 }
 
-// wrap returns text wrapped to textWidth, its first line indented by first, the others by rest.
+// wrap returns text wrapped to textWidth, its first line indented by first, the others by rest,
+// each word written as shown writes it, and counted as written.
+//
+// Word by word rather than the text whole: instructions and descriptions are paragraphs meant to
+// be read, which quoting whole for one odd character would hide. Splitting on spaces already turns
+// every line end, tab and space between words into one space: only what stays inside a word is
+// left for shown. In the line of a tool, its name and description joined, the colon after the
+// name ends the last word of the name, and is quoted with it.
 func wrap(text, first, rest string) string {
 	var out strings.Builder
 	line := first
 	for _, word := range strings.Fields(text) {
+		word = shown(word)
 		if len(line)+1+len(word) > textWidth && strings.TrimSpace(line) != "" {
 			out.WriteString(line + "\n")
 			line = rest
@@ -365,4 +378,32 @@ func innermost(err error) string {
 		}
 		err = next
 	}
+}
+
+// shown returns value as the output writes it: as is when it is clean (valid UTF-8, every rune
+// one strconv.IsPrint accepts, the space included), quoted as strconv.Quote quotes it otherwise.
+// Every text rat-tool writes inside a line of its own and did not write itself goes through it,
+// whether a peer sent it (a name, a version, the message of an error, the body of an answer), a
+// proxy or the server of a CRL, a certificate carries it, or the admin typed it (an address, a
+// path): telling those sources apart would be a classification to keep right, and a path copied
+// from elsewhere is not always the admin's own. Unquoted, a line end in such a text writes lines
+// that read as rat-tool's (a step passing, the line of another server), and an escape sequence
+// reaches the terminal.
+//
+// Quoted rather than refused: the step a value belongs to passes or fails as it would without it,
+// and a value of a step failing can only be shown, so one rule covers both. Quoted rather than
+// stripped: the value stays exact, to be looked for where it came from. Clean is stricter than
+// free of control characters: a bidirectional or zero-width mark, or a no-break space, misleads a
+// human reading the output as much. A clean value is never quoted, so that what the check of a
+// ratd writes stays as scripts and people read it.
+//
+// An error is shown as its whole text, the words of the package that composed it included:
+// quoting only what came from outside would take changing every package composing such a text.
+// What shown returns is clean, so a text composed of values it returned, passed through it
+// again, is written as is.
+func shown(value string) string {
+	if utf8.ValidString(value) && !strings.ContainsFunc(value, func(r rune) bool { return !strconv.IsPrint(r) }) {
+		return value
+	}
+	return strconv.Quote(value)
 }

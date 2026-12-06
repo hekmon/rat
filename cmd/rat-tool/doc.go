@@ -16,4 +16,10 @@
 // server. Given a file naming several servers (package internal/servers), it checks each of them
 // in turn, as alone, going on after a failure, and warns when a ratd runs a version other than its
 // own.
+//
+// What it shows and did not write itself (what a server tells, an error, a name in a certificate,
+// a path) is written as received when it is valid UTF-8 and printable, and quoted as Go quotes a
+// string otherwise, word by word in the instructions and the tools, which are wrapped: no server
+// can write a line that reads as rat-tool's, nor reach the terminal with an escape sequence. The
+// line telling the error of a command follows the same rule.
 package main

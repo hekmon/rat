@@ -139,7 +139,9 @@ func inspectBundle(_ context.Context, cmd *cli.Command) error {
 
 // inspectSide loads dir as ratd and rat do, printing one line per check until one fails, then what
 // the directory is for, below a title the caller printed. It returns the side, or nil if a check
-// failed.
+// failed. What it writes from the directory and its certificates (a name, the address of a CRL, an
+// error holding a path) goes through shown, as every text of the check does: a certificate is not
+// always made by bundle generate, nor a path typed by hand.
 func inspectSide(out io.Writer, dir string) *mtls.Side {
 	side, err := mtls.Load(dir)
 	checks := mtls.Checks()
@@ -149,32 +151,32 @@ func inspectSide(out io.Writer, dir string) *mtls.Side {
 		passed = slices.IndexFunc(checks, func(check mtls.Check) bool { return errors.Is(err, check.Err) })
 	}
 	for _, check := range checks[:max(passed, 0)] {
-		fmt.Fprintf(out, "  ok    %s\n", check.Name)
+		fmt.Fprintf(out, "  ok    %s\n", shown(check.Name))
 	}
 	if err != nil {
 		if passed >= 0 {
-			fmt.Fprintf(out, "  FAIL  %s: %v\n", checks[passed].Name, err)
+			fmt.Fprintf(out, "  FAIL  %s: %v\n", shown(checks[passed].Name), shown(err.Error()))
 		} else {
 			// matching no check: Load does not fail so (guarded by its tests), but the error is shown
-			fmt.Fprintf(out, "  FAIL  %v\n", err)
+			fmt.Fprintf(out, "  FAIL  %v\n", shown(err.Error()))
 		}
 		return nil
 	}
 	if side.Role == mtls.Server {
-		fmt.Fprintf(out, "  ratd, serving tenant %s\n", side.Tenant)
+		fmt.Fprintf(out, "  ratd, serving tenant %s\n", shown(side.Tenant))
 	} else {
-		fmt.Fprintf(out, "  client %s of tenant %s, working in session %s\n", side.Name, side.Tenant, side.Name)
+		fmt.Fprintf(out, "  client %s of tenant %s, working in session %s\n", shown(side.Name), shown(side.Tenant), shown(side.Name))
 	}
-	fmt.Fprintf(out, "  CA fingerprint %s\n", mtls.Fingerprint(side.CA))
+	fmt.Fprintf(out, "  CA fingerprint %s\n", shown(mtls.Fingerprint(side.CA)))
 	// offline: where the CRL is fetched from, not whether it can be (rat-tool check fetches it)
 	if address := side.CRLURL(); address != "" {
-		fmt.Fprintf(out, "  revocation: CRL fetched from %s\n", address)
+		fmt.Fprintf(out, "  revocation: CRL fetched from %s\n", shown(address))
 	} else {
 		fmt.Fprintln(out, "  revocation: none, the certificate names no CRL distribution point")
 	}
-	fmt.Fprintf(out, "  valid until %s\n", validity(side.NotAfter()))
+	fmt.Fprintf(out, "  valid until %s\n", shown(validity(side.NotAfter())))
 	if now := time.Now(); side.ExpiresSoon(now) {
-		fmt.Fprintln(out, "  WARNING: "+side.ExpiryWarning(now))
+		fmt.Fprintln(out, "  WARNING: "+shown(side.ExpiryWarning(now)))
 	}
 	return side
 }
