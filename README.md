@@ -2,6 +2,8 @@
 
 Shell access for AI agents, over MCP, as you get yours with ssh and tmux: persistent terminals on a
 remote machine, which agents drive as a human does, and which a human operator can cut at once.
+Files go to and from that machine as with scp: by path, of any size, their content never reaching
+the model.
 
 - **What it does:** [What it is](#what-it-is) · [The name](#the-name) ·
   [Not a tmux MCP server](#not-a-tmux-mcp-server) ·
@@ -12,6 +14,7 @@ remote machine, which agents drive as a human does, and which a human operator c
   [Getting started](#getting-started)
 - **Deploying it:** [Security, in short](#security-in-short), then in the [manual](MANUAL.md):
   [Deployment](MANUAL.md#deployment) · [Security](MANUAL.md#security) ·
+  [File transfers](MANUAL.md#file-transfers) ·
   [Your shell configuration](MANUAL.md#your-shell-configuration)
 
 ## What it is
@@ -157,7 +160,8 @@ itself, in every session, or miss:
   and the machine of ratd, their content never entering the context of the model. All or nothing,
   unless the agent asks to write a file in place: a copy cut leaves the previous version whole,
   and a file still being written is refused rather than copied torn. A copy longer than a call
-  goes on, the agent told its progress.
+  goes on, the agent told its progress. An end may be a named pipe rat or ratd makes: what a
+  command writes on one machine goes, as it comes, to a file or to a command reading on the other.
 - **Every answer tells what happened, and what to do next.** Errors included: an agent never
   gets a bare error code nor a tmux message to decipher, but a sentence saying what was done or
   not, why, and how to go on, naming the tool or the parameter to use. An unknown key lists the
