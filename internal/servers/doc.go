@@ -17,10 +17,10 @@
 //
 // A file is read whole and refused whole: a typo must not silently drop a machine, and a reader can
 // not tell what was meant. One top-level key, servers, holding at least one server; each server
-// named by a plain name (package tmux/names: a name goes in sentences, and is the enum of the
-// server argument of the tools of rat), holding exactly address and bundle, in lower case, both
-// strings; address as the flag --server accepts it (internal/flags, by the same code); bundle not
-// empty.
+// named by a plain name (package tmux/names: a name goes in sentences, and is one of the values
+// the tools of rat accept for their server argument), holding exactly address and bundle, in lower
+// case, both strings; address as the flag --server accepts it (internal/flags, by the same code);
+// bundle not empty.
 //
 // TOML is what github.com/BurntSushi/toml decodes, rather than a version of the specification:
 // the library reads TOML 1.1 with no switch for 1.0, and a definition the code can not keep is
