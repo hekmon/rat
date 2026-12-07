@@ -157,9 +157,9 @@ key or a server written twice, a server without a plain name; the error names th
 line, or the server and the key at fault. A client directory that does not load is not a mistake
 of the file: the Files step of its server fails.
 
-rat takes `--servers` too. A harness command line holds `--server` and `--bundle`, which
-are checked by copying them. `--servers` goes alone, without `--server` nor `--bundle`: one way of
-naming servers per command line.
+rat takes `--servers` too. A harness command line holds either `--server` and `--bundle`, or
+`--servers`, each of them checked by copying it. `--servers` goes alone, without `--server` nor
+`--bundle`: one way of naming servers per command line.
 
 The servers are checked one after another, in name order, each as it is checked alone, after
 the line `Server NAME`, an empty line between two of them. A server failing does not stop the

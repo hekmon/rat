@@ -1,6 +1,6 @@
 // Package servers reads the file naming several ratd servers: for each, a name, the address of
 // ratd and the client directory of a bundle to present to it. rat-tool check reads it (--servers),
-// checking every server it names; rat reads it too (--servers), and serves all of them.
+// checking every server it names; rat reads it too, and its tools reach every server it names.
 //
 // The file is TOML, each server a table under servers:
 //
@@ -15,11 +15,12 @@
 //
 // # Read strictly
 //
-// A file is read whole and refused whole: a typo must not silently drop a machine, and a reader
-// can not tell what was meant. One top-level key, servers, holding at least one server; each
-// server named by a plain name (package tmux/names: a name goes in sentences, and will go in a
-// tool schema), holding exactly address and bundle, in lower case, both strings; address as the
-// flag --server accepts it (internal/flags, by the same code); bundle not empty.
+// A file is read whole and refused whole: a typo must not silently drop a machine, and a reader can
+// not tell what was meant. One top-level key, servers, holding at least one server; each server
+// named by a plain name (package tmux/names: a name goes in sentences, and is the enum of the
+// server argument of the tools of rat), holding exactly address and bundle, in lower case, both
+// strings; address as the flag --server accepts it (internal/flags, by the same code); bundle not
+// empty.
 //
 // TOML is what github.com/BurntSushi/toml decodes, rather than a version of the specification:
 // the library reads TOML 1.1 with no switch for 1.0, and a definition the code can not keep is
@@ -38,7 +39,7 @@
 //
 //   - [servers.NAME] rather than [NAME]: room for settings beside the servers later, without
 //     breaking the files written now.
-//   - address rather than server: in the tools of rat, server will be the name of a server, and
+//   - address rather than server: in the tools of rat, server is the name of a server, and
 //     one word must not mean both.
 //   - A relative bundle is resolved against the directory of the file, as the path of the file was
 //     given, its symbolic links not resolved: a directory holding the file and its bundles is

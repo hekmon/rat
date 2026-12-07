@@ -63,11 +63,11 @@ the handshake, the tool list and every call: the bridge interprets nothing of th
   whitespace aside. It writes the body ratd answers on a line of its own, trimmed of the
   whitespace at its two ends, and compacted when line ends are left inside it (every
   insignificant whitespace byte outside the strings removed, not only the line ends), but not
-  decoded and encoded again: not the stdio transport of the SDK, which does. It
-  reads inside a message only to prepare its request, never to rewrite it. With a transfers
-  directory, three exceptions: rat adds its two tools to the answer of ratd to `tools/list`
-  (decoded and encoded again, the last page only), answers their calls itself, never relaying
-  them, and names them in the copy hints of the texts of ratd (see File transfers).
+  decoded and encoded again: not the stdio transport of the SDK, which does. It reads inside a
+  message only to prepare its request, never to rewrite it. With a transfers directory, three
+  exceptions: rat adds its two tools to the answer of ratd to `tools/list` (decoded and encoded
+  again, the last page only), answers their calls itself, never relaying them, and names them in the
+  copy hints of the texts of ratd (see File transfers).
 - **HTTP side**: a client of its own for the Streamable HTTP transport, reduced to what a
   stateless ratd answering in JSON needs: one POST to `https://HOST:PORT/mcp` per message,
   answered by a JSON body (a response) or by 202 (a notification).
@@ -207,11 +207,11 @@ them.
 - **The bytes of a server's result reach the harness as they are**, compacted, always (the
   whitespace between the values removed, the space inside a string kept) and nothing else of them
   changed, whatever fields they hold. The result type of the library drops the fields it does not
-  know at every level, reorders its keys, re-escapes some characters, passes
-  its numbers through float64 and fails altogether on a content type it does not know (measured):
-  the handler leaves the bytes for a receiving middleware, which hands the library a result type of
-  its own, written as it is. From protocol 2026-07-28 on the library adds its own `_meta` and the
-  kind of the result to a result it writes itself; a result of a server carries the server's.
+  know at every level, reorders its keys, re-escapes some characters, passes its numbers through
+  float64 and fails altogether on a content type it does not know (measured): the handler leaves the
+  bytes for a receiving middleware, which hands the library a result type of its own, written as it
+  is. From protocol 2026-07-28 on the library adds its own `_meta` and the kind of the result to a
+  result it writes itself; a result of a server carries the server's.
 - **A value of a server that rat writes inside a line of its own** (the version a server tells, the
   message of an error it answered, the sentence saying why it did not answer) is written as it is
   when it is clean (valid UTF-8, every rune printable), and as `strconv.Quote` writes it otherwise,
