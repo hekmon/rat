@@ -339,17 +339,23 @@ func startTransfersAt(t *testing.T, local string) *transferTest {
 		bundle: bundle}
 }
 
-// call calls tool with args, and returns the text of its result and whether it is an error.
+// call calls tool with args, and returns the text of its result and whether it is an error. It is
+// bounded by what a call of a transfer tool answers within whatever its transfer does
+// (transferWait, which a test may have lowered), and a little more: unbounded, a call left
+// unanswered would hang the test until the test binary's own timeout, which tells nothing of what
+// never came.
 func (tt *transferTest) call(t *testing.T, tool string, args map[string]any) (string, bool) {
 	t.Helper()
-	return tt.callContext(t, context.Background(), tool, args)
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait+exchangeBound)
+	defer cancel()
+	return tt.callContext(t, ctx, tool, args)
 }
 
 func (tt *transferTest) callContext(t *testing.T, ctx context.Context, tool string, args map[string]any) (string, bool) {
 	t.Helper()
 	result, err := tt.session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
-		t.Fatalf("%s %v: %v\n%s", tool, args, err, tt.rat.logs)
+		t.Fatalf("no answer to %s %v: %v\n%s", tool, args, err, tt.rat.logs)
 	}
 	var text strings.Builder
 	for _, content := range result.Content {

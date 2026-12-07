@@ -195,31 +195,97 @@ func startProcess(t *testing.T, level slog.Level,
 	return p
 }
 
+// exchangeBound is how long a test waits for rat to take a line of its input, to write the next
+// line of its output, or to answer the handshake. The pipes a test speaks to rat over end nothing
+// on their own: a rat that stopped reads nothing of its input, and one that never answers writes
+// nothing, so a test waiting on them without a bound hangs until the test binary's own timeout,
+// where the run says only that something never came, minutes later and with no expectation named.
+// It is the bound returnsSoon gives a transfer, and it is far above the slowest answer a test waits
+// for here: a call a test bounds by lowering requestTimeout, and a call a real ratd serves.
+const exchangeBound = 10 * time.Second
+
 // exchange writes line to rat, and returns the next line it writes.
 func (p *ratProcess) exchange(t *testing.T, line string) string {
 	t.Helper()
-	if _, err := io.WriteString(p.stdin, line+"\n"); err != nil {
-		t.Fatal(err)
+	p.write(t, line)
+	return p.answer(t, line)
+}
+
+// write writes line to rat, failing the test when rat has not read it within exchangeBound.
+func (p *ratProcess) write(t *testing.T, line string) {
+	t.Helper()
+	// in a goroutine, the write left blocked rather than cut: it ends with the pipe, which the end
+	// of the test closes, and the test says what it was waiting for from its own goroutine
+	written := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(p.stdin, line+"\n")
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatalf("writing %s: %v\n%s", line, err, p.logs)
+		}
+	case <-time.After(exchangeBound):
+		t.Fatalf("rat did not read %s within %s\n%s", line, exchangeBound, p.logs)
 	}
-	answer, err := p.stdout.ReadString('\n')
-	if err != nil {
-		t.Fatalf("no answer to %s: %v\n%s", line, err, p.logs)
+}
+
+// answer returns the next line rat writes, without its end of line, failing the test when rat
+// writes none within exchangeBound. to names the message that line answers, for the failure to
+// tell which answer never came.
+func (p *ratProcess) answer(t *testing.T, to string) string {
+	t.Helper()
+	type line struct {
+		text string
+		err  error
 	}
-	return strings.TrimSuffix(answer, "\n")
+	read := make(chan line, 1)
+	go func() {
+		text, err := p.stdout.ReadString('\n')
+		read <- line{text: text, err: err}
+	}()
+	var got line
+	select {
+	case got = <-read:
+	case <-time.After(exchangeBound):
+		t.Fatalf("no answer to %s within %s\n%s", to, exchangeBound, p.logs)
+	}
+	if got.err != nil {
+		t.Fatalf("no answer to %s: %v\n%s", to, got.err, p.logs)
+	}
+	return strings.TrimSuffix(got.text, "\n")
 }
 
 // connectHarness connects an MCP client of the SDK to rat, speaking protocol version (its default
-// when empty), and returns its session.
+// when empty), and returns its session. The connection is bounded as an exchange is: a rat that
+// answers nothing of the handshake leaves the client of the SDK waiting for ever. Its context is
+// not what bounds it: the session reads and writes with that context for as long as it lives.
 func connectHarness(t *testing.T, p *ratProcess, version string) *mcp.ClientSession {
 	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "harness", Version: "1"}, nil)
-	session, err := client.Connect(context.Background(), &mcp.IOTransport{Reader: p.stdoutReader, Writer: p.stdin},
-		&mcp.ClientSessionOptions{ProtocolVersion: version})
-	if err != nil {
-		t.Fatalf("%v\n%s", err, p.logs)
+	type connected struct {
+		session *mcp.ClientSession
+		err     error
 	}
-	t.Cleanup(func() { _ = session.Close() })
-	return session
+	done := make(chan connected, 1)
+	go func() {
+		session, err := client.Connect(context.Background(),
+			&mcp.IOTransport{Reader: p.stdoutReader, Writer: p.stdin},
+			&mcp.ClientSessionOptions{ProtocolVersion: version})
+		done <- connected{session: session, err: err}
+	}()
+	var got connected
+	select {
+	case got = <-done:
+	case <-time.After(exchangeBound):
+		t.Fatalf("rat did not answer the handshake within %s\n%s", exchangeBound, p.logs)
+	}
+	if got.err != nil {
+		t.Fatalf("%v\n%s", got.err, p.logs)
+	}
+	t.Cleanup(func() { _ = got.session.Close() })
+	return got.session
 }
 
 // TestRelay guards that a harness reaches ratd through rat, whatever the protocol version: from
@@ -283,9 +349,7 @@ func TestRelayCancelTooLate(t *testing.T) {
 	p := startRat(t, bundle, fakeRatd(t, bundle, newMCPServer().handler, nil), slog.LevelDebug)
 	send := func(line string) {
 		t.Helper()
-		if _, err := io.WriteString(p.stdin, line+"\n"); err != nil {
-			t.Fatal(err)
-		}
+		p.write(t, line)
 	}
 	logged := func(text string) {
 		t.Helper()
@@ -301,9 +365,9 @@ func TestRelayCancelTooLate(t *testing.T) {
 	logged("method=tools/call")
 	send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
 	logged("call canceled too late")
-	line, err := p.stdout.ReadString('\n')
-	if err != nil || !strings.Contains(line, `"id":1`) || !strings.Contains(line, "relayed") {
-		t.Errorf("expected the answer of the call written, got %q, %v", line, err)
+	line := p.answer(t, "the call")
+	if !strings.Contains(line, `"id":1`) || !strings.Contains(line, "relayed") {
+		t.Errorf("expected the answer of the call written, got %q", line)
 	}
 	if logs := p.logs.String(); strings.Contains(logs, `msg="call canceled" `) {
 		t.Errorf("expected the call not taken as canceled, its answer written:\n%s", logs)

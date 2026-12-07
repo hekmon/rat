@@ -415,9 +415,13 @@ func TestRelayToolListOfOneServer(t *testing.T) {
 	bundle := newBundle(t)
 	p := startRat(t, bundle, fakeRatd(t, bundle, newMCPServer().handler, nil), slog.LevelInfo)
 	session := connectHarness(t, p, "")
-	result, err := session.ListTools(context.Background(), nil)
+	// bounded as an exchange is: relayed to ratd, the list is answered by it, and a list never
+	// answered must tell so rather than leave the test waiting
+	ctx, cancel := context.WithTimeout(context.Background(), exchangeBound)
+	defer cancel()
+	result, err := session.ListTools(ctx, nil)
 	if err != nil {
-		t.Fatalf("%v\n%s", err, p.logs)
+		t.Fatalf("expected the tool list of ratd: %v\n%s", err, p.logs)
 	}
 	for _, tool := range result.Tools {
 		if tool.Name == tools.ListServers {
@@ -626,20 +630,12 @@ func TestBridgeCallCanceled(t *testing.T) {
 		}
 	})
 	p := startBridge(t, serversFile(t, newServer(t, "one", holding)), slog.LevelInfo)
-	if _, err := io.WriteString(p.stdin, aCall(1, tools.ListWindows, `{"server":"one"}`)+"\n"); err != nil {
-		t.Fatal(err)
-	}
+	p.write(t, aCall(1, tools.ListWindows, `{"server":"one"}`))
 	// the request reached the server
 	time.Sleep(300 * time.Millisecond)
-	if _, err := io.WriteString(p.stdin,
-		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	answer, err := p.stdout.ReadString('\n')
-	if err != nil {
-		t.Fatalf("no answer to the canceled call: %v\n%s", err, p.logs)
-	}
-	if text, isError := textOf(t, strings.TrimSuffix(answer, "\n")); !isError || text != callCanceledText {
+	p.write(t, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
+	answer := p.answer(t, "the canceled call")
+	if text, isError := textOf(t, answer); !isError || text != callCanceledText {
 		t.Errorf("expected %q, got %q (error %v)", callCanceledText, text, isError)
 	}
 	select {
@@ -653,6 +649,12 @@ func TestBridgeCallCanceled(t *testing.T) {
 // another, the second answered first when the first server holds its answer.
 func TestBridgeCallsOfTwoServers(t *testing.T) {
 	holding := make(chan struct{})
+	// released whatever the test does, and once: a server left holding its answer keeps the fake
+	// ratd of the test from closing, so a failure before the release below would end the test
+	// hanging in its own cleanup rather than on its message. Deferred, not a cleanup: a cleanup
+	// would run after the one closing that fake ratd, registered when it was started
+	release := sync.OnceFunc(func() { close(holding) })
+	defer release()
 	slow := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		select {
 		case <-holding:
@@ -663,27 +665,16 @@ func TestBridgeCallsOfTwoServers(t *testing.T) {
 	})
 	p := startBridge(t, serversFile(t, newServer(t, "slow", slow),
 		newServer(t, "quick", answersResult(`{"content":[{"type":"text","text":"quick"}]}`))), slog.LevelInfo)
-	if _, err := io.WriteString(p.stdin, aCall(1, tools.ListWindows, `{"server":"slow"}`)+"\n"); err != nil {
-		t.Fatal(err)
-	}
+	p.write(t, aCall(1, tools.ListWindows, `{"server":"slow"}`))
 	// the first call reached its server, which holds its answer
 	time.Sleep(300 * time.Millisecond)
-	if _, err := io.WriteString(p.stdin, aCall(2, tools.ListWindows, `{"server":"quick"}`)+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	answer, err := p.stdout.ReadString('\n')
-	if err != nil {
-		t.Fatalf("%v\n%s", err, p.logs)
-	}
-	if text, _ := textOf(t, strings.TrimSuffix(answer, "\n")); text != "quick" {
+	p.write(t, aCall(2, tools.ListWindows, `{"server":"quick"}`))
+	if text, _ := textOf(t, p.answer(t, "the call to the quick server")); text != "quick" {
 		t.Errorf("expected the second call answered first, got %q", text)
 	}
 	// the first call answered too, so that rat has nothing left to write when it stops
-	close(holding)
-	if answer, err = p.stdout.ReadString('\n'); err != nil {
-		t.Fatalf("%v\n%s", err, p.logs)
-	}
-	if text, _ := textOf(t, strings.TrimSuffix(answer, "\n")); text != "slow" {
+	release()
+	if text, _ := textOf(t, p.answer(t, "the call to the slow server")); text != "slow" {
 		t.Errorf("expected the first call answered after it, got %q", text)
 	}
 }
