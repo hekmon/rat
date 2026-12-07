@@ -142,9 +142,9 @@ func textOf(t *testing.T, answer string) (string, bool) {
 	return response.Result.Content[0].Text, response.Result.IsError
 }
 
-// TestBridgeFlagsOfTheModes guards G1: rat starts with --servers alone, or with --server and
-// --bundle, and refuses to start for anything else, with an error of its own naming the flags, or
-// the one of the command line library for a flag given twice.
+// TestBridgeFlagsOfTheModes guards which flags start which mode: rat starts with --servers alone,
+// or with --server and --bundle, and refuses to start for anything else, with an error of its own
+// naming the flags, or the one of the command line library for a flag given twice.
 func TestBridgeFlagsOfTheModes(t *testing.T) {
 	bundle := newBundle(t)
 	alice := mtls.ClientDir(bundle, "alice")
@@ -188,8 +188,30 @@ func TestBridgeFlagsOfTheModes(t *testing.T) {
 	}
 }
 
-// TestBridgeWrongFile guards G2: a file that does not name servers as expected refuses the start,
-// with the error of the reader, and nothing is served.
+// TestBridgeEmptyServersPath guards that --servers given an empty value is the file mode all the
+// same: which mode rat is in is what the flags on the command line say, not what their values
+// hold, so an empty path is a path no file is at, refused by the reader of the file, and the
+// transfers are refused with it as they are with any path. Read from the value instead, rat would
+// take an empty path for the single mode, where neither --server nor --bundle was given.
+func TestBridgeEmptyServersPath(t *testing.T) {
+	start := func(args ...string) error {
+		var out strings.Builder
+		cmd := command(strings.NewReader(""), &out, &out)
+		cmd.Writer = &out
+		cmd.ErrWriter = &out
+		return cmd.Run(context.Background(), append([]string{"rat"}, args...))
+	}
+	if err := start("--servers", ""); err == nil || !strings.Contains(err.Error(), servers.ErrRead.Error()) {
+		t.Errorf("an empty path: expected the error of the reader, got %v", err)
+	}
+	if err := start("--servers", "", "--transfers-dir", t.TempDir()); err == nil ||
+		!strings.Contains(err.Error(), "--transfers-dir") {
+		t.Errorf("an empty path with the transfers: expected an error naming the flags, got %v", err)
+	}
+}
+
+// TestBridgeWrongFile guards that a file that does not name servers as expected refuses the
+// start, with the error of the reader, and that nothing is served.
 func TestBridgeWrongFile(t *testing.T) {
 	for _, content := range []string{"", "[servers]\n", "[servers.a]\naddress = 1\n", "oops\n"} {
 		file := filepath.Join(t.TempDir(), "servers.toml")
@@ -210,8 +232,8 @@ func TestBridgeWrongFile(t *testing.T) {
 	}
 }
 
-// TestBridgeNotLoaded guards G3: rat starts and serves its tools when the bundle of a server did
-// not load, telling so on stderr, and it starts when none of them loaded.
+// TestBridgeNotLoaded guards that rat starts and serves its tools when the bundle of a server did
+// not load, telling so on stderr, and that it starts when none of them loaded.
 func TestBridgeNotLoaded(t *testing.T) {
 	good := newServer(t, "good", answersResult(discoverResult(version.Module(), "")))
 	bundle := newBundle(t)
@@ -253,7 +275,7 @@ func TestBridgeNotLoaded(t *testing.T) {
 	}
 }
 
-// TestBridgeNoRequestBeforeAMessage guards G4: rat reaches no server, and fetches no CRL, before
+// TestBridgeNoRequestBeforeAMessage guards that rat reaches no server, and fetches no CRL, before
 // the first message it answers, so that a server or a PKI briefly down does not fail the startup
 // of the harness.
 func TestBridgeNoRequestBeforeAMessage(t *testing.T) {
@@ -282,7 +304,7 @@ func TestBridgeNoRequestBeforeAMessage(t *testing.T) {
 	}
 }
 
-// TestBridgeHandshake guards G6: rat answers initialize itself, for every version its library
+// TestBridgeHandshake guards that rat answers initialize itself, for every version its library
 // negotiates, and server/discover, telling its own name and version, the instructions of the
 // bridge, and tools alone among its capabilities, with no notification of a changing tool list.
 func TestBridgeHandshake(t *testing.T) {
@@ -309,9 +331,9 @@ func TestBridgeHandshake(t *testing.T) {
 	}
 }
 
-// TestBridgeToolList guards G7 and G8 as served: ten tools, sorted by name, each with the name,
-// the description, the annotations and the input schema of the definitions of the bridge, the
-// argument naming the server among them, in the bytes rat writes.
+// TestBridgeToolList guards the tool list as served: ten tools, sorted by name, each with the
+// name, the description, the annotations and the input schema of the definitions of the bridge,
+// the argument naming the server among them, in the bytes rat writes.
 func TestBridgeToolList(t *testing.T) {
 	names := []string{"one", "two"}
 	p := startBridge(t, serversFile(t, aServer{name: "one", address: "127.0.0.1:1", bundle: "gone"},
@@ -367,7 +389,7 @@ func mustJSON(t *testing.T, value any) string {
 	return strings.TrimSuffix(out.String(), "\n")
 }
 
-// TestBridgeToolListSame guards G9: the tool list is the same bytes whatever the servers answer,
+// TestBridgeToolListSame guards that the tool list is the same bytes whatever the servers answer,
 // so that an agent's tools never come and go with a server down or of another version.
 func TestBridgeToolListSame(t *testing.T) {
 	answering := newServer(t, "one", answersResult(discoverResult(version.Module(), "")))
@@ -387,7 +409,7 @@ func TestBridgeToolListSame(t *testing.T) {
 	}
 }
 
-// TestRelayToolListOfOneServer guards G10: in the single mode the tool list is the one ratd
+// TestRelayToolListOfOneServer guards that in the single mode the tool list is the one ratd
 // answers, with no server argument and no list_servers.
 func TestRelayToolListOfOneServer(t *testing.T) {
 	bundle := newBundle(t)
@@ -412,7 +434,7 @@ func TestRelayToolListOfOneServer(t *testing.T) {
 	}
 }
 
-// TestBridgeCall guards G11: a call naming a loaded server is sent to it as a request of rat,
+// TestBridgeCall guards that a call naming a loaded server is sent to it as a request of rat,
 // presenting that server's own client certificate, with the headers and the _meta of the protocol
 // version rat writes, and the arguments of the call as they arrived with the member naming the
 // server removed, every other byte of them unchanged.
@@ -484,8 +506,8 @@ func TestBridgeCall(t *testing.T) {
 	}
 }
 
-// TestBridgeCallArguments guards G11 for every place the member naming the server can hold in the
-// arguments: removed wherever it is, every other byte of them left as it arrived.
+// TestBridgeCallArguments guards every place the member naming the server can hold in the
+// arguments of a call: removed wherever it is, every other byte of them left as it arrived.
 func TestBridgeCallArguments(t *testing.T) {
 	rec := &recorder{handler: answersResult(`{"content":[{"type":"text","text":"done"}]}`)}
 	p := startBridge(t, serversFile(t, newServer(t, "one", rec)), slog.LevelInfo)
@@ -511,7 +533,7 @@ func TestBridgeCallArguments(t *testing.T) {
 	}
 }
 
-// TestBridgeCallBound guards the bound of G11: a call is bounded as a call of the relay is, and a
+// TestBridgeCallBound guards the bound of a call: it is bounded as a call of the relay is, and a
 // call of wait_window gets what it waits on top of it.
 func TestBridgeCallBound(t *testing.T) {
 	timeout := requestTimeout
@@ -532,7 +554,7 @@ func TestBridgeCallBound(t *testing.T) {
 	}
 }
 
-// TestBridgeResultBytes guards G12: what reaches the harness is the bytes of the result of the
+// TestBridgeResultBytes guards that what reaches the harness is the bytes of the result of the
 // server, whatever fields they hold, where the result type of the library would drop what it does
 // not know, reorder its keys and pass its numbers through float64.
 func TestBridgeResultBytes(t *testing.T) {
@@ -552,7 +574,7 @@ func TestBridgeResultBytes(t *testing.T) {
 	}
 }
 
-// TestBridgeAnsweredByRat guards G13: rat answers a call itself, in a tool result marked as an
+// TestBridgeAnsweredByRat guards that rat answers a call itself, in a tool result marked as an
 // error and never a protocol error, when the call names no server of the file, names one that did
 // not load, names one it could not reach, or when that server refused the call.
 func TestBridgeAnsweredByRat(t *testing.T) {
@@ -590,9 +612,9 @@ func TestBridgeAnsweredByRat(t *testing.T) {
 	}
 }
 
-// TestBridgeCallCanceled guards G14: a call the harness cancels ends the request carrying it, and
-// the harness gets a tool result marked as an error telling the call was canceled and that what the
-// server had already done stands.
+// TestBridgeCallCanceled guards that a call the harness cancels ends the request carrying it, and
+// that the harness gets a tool result marked as an error telling the call was canceled and that
+// what the server had already done stands.
 func TestBridgeCallCanceled(t *testing.T) {
 	cut := make(chan struct{}, 1)
 	holding := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
@@ -627,7 +649,7 @@ func TestBridgeCallCanceled(t *testing.T) {
 	}
 }
 
-// TestBridgeCallsOfTwoServers guards G15: a call to one server does not wait for a call to
+// TestBridgeCallsOfTwoServers guards that a call to one server does not wait for a call to
 // another, the second answered first when the first server holds its answer.
 func TestBridgeCallsOfTwoServers(t *testing.T) {
 	holding := make(chan struct{})
@@ -666,7 +688,7 @@ func TestBridgeCallsOfTwoServers(t *testing.T) {
 	}
 }
 
-// TestBridgeListServers guards G16: list_servers returns the block of each server of the file, in
+// TestBridgeListServers guards that list_servers returns the block of each server of the file, in
 // the order of the names, one empty line between two blocks, a line end after the last, and the
 // instructions a server gave indented by two spaces.
 func TestBridgeListServers(t *testing.T) {
@@ -681,7 +703,7 @@ func TestBridgeListServers(t *testing.T) {
 	}
 }
 
-// TestBridgeListServersLines guards G17: the first line of the block of a server tells its state,
+// TestBridgeListServersLines guards that the first line of the block of a server tells its state,
 // one line per state it can be in.
 func TestBridgeListServersLines(t *testing.T) {
 	mine := version.Module()
@@ -716,7 +738,7 @@ func TestBridgeListServersLines(t *testing.T) {
 	}
 }
 
-// TestBridgeListServersKeepsNothing guards G18: list_servers asks every server at the same time,
+// TestBridgeListServersKeepsNothing guards that list_servers asks every server at the same time,
 // each time it is called, and keeps nothing of what it got, so that a server repaired is told as
 // answering by the next call.
 func TestBridgeListServersKeepsNothing(t *testing.T) {
@@ -753,7 +775,7 @@ func TestBridgeListServersKeepsNothing(t *testing.T) {
 	}
 }
 
-// TestBridgeListServersBound guards G19: list_servers bounds its request to each server by the
+// TestBridgeListServersBound guards that list_servers bounds its request to each server by the
 // bound of a call, and returns the blocks of every server whatever they do, telling a server that
 // never answers as one that does not.
 func TestBridgeListServersBound(t *testing.T) {
@@ -791,7 +813,7 @@ func addressOf(t *testing.T, text string) string {
 	return address
 }
 
-// TestBridgeOutsideTexts guards G20: a value of a server that rat writes inside a line of its own
+// TestBridgeOutsideTexts guards that a value of a server that rat writes inside a line of its own
 // is written as it is when it is clean, and quoted otherwise, so that none of them writes lines
 // that read as rat's own, nor reaches a terminal as an escape sequence.
 func TestBridgeOutsideTexts(t *testing.T) {
@@ -878,8 +900,8 @@ func TestBridgeStops(t *testing.T) {
 
 // TestBridgeTexts guards the texts the bridge writes, word for word: the first line of each block
 // of list_servers, what rat answers in place of calling a server, and its own instructions. The
-// values filled in are written here as the names they have in the design of this cycle, so that a
-// text reads as it was weighed with its parts in their places.
+// values filled in are written here as the names of what they stand for, so that a text reads
+// with its parts in their places.
 func TestBridgeTexts(t *testing.T) {
 	for _, tc := range []struct{ got, expected string }{
 		{fmt.Sprintf(answersLine, "NAME"), `NAME: answers.`},

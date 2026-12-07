@@ -10,8 +10,8 @@ import (
 )
 
 // bridgeTexts are the descriptions of the tools of the bridge, and of the argument naming the
-// server, as the design of this cycle fixed them, word for word. A description built from the
-// sentences of ratd that no longer reads as it should fails here.
+// server, word for word as they must read. A description built from the sentences of ratd that no
+// longer reads as it should fails here.
 var bridgeTexts = map[string]string{
 	CloseWindow:    `Close a window, terminating what runs in it. Keeps running until you kill it: a command detached from the window (nohup, setsid, disown), or left in the background by a script.`,
 	CreateWindow:   `Create a terminal on a server: a window running bash, in your home directory, one per long running command. Windows persist across your restarts: call list_windows first, a window named main already exists, and close the windows you are done with (close_window). Returns once bash shows its prompt, ready for input. On a server whose terminals show no prompt, it returns at once and read_window shows when the window is ready: list_servers names those.`,

@@ -602,7 +602,10 @@ What to know when running it that way:
 - **The facts of each machine come from `list_servers`**, not from the descriptions: the read
   budget, what its terminals do with pasted text, whether they record prompts and exit statuses are
   each machine's, and no description can tell them for all of them. Agents are told to call
-  `list_servers` first, in rat's instructions and in every description that depends on a machine.
+  `list_servers` first, in rat's instructions and in the description of the `server` argument, and
+  the descriptions of `create_window`, `list_windows`, `send_text` and `wait_window` name it again
+  for what a machine's terminals may do; `read_window` and `read_file` name the read budget as that
+  machine's instead, its value told nowhere in that mode.
 - **The file transfers are not offered**: `--transfers-dir` is refused with `--servers`. A transfer
   copies files between the machine of the harness and one machine; use an entry of its own, with
   `--server` and `--bundle`, for a machine agents copy files to and from.

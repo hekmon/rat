@@ -474,8 +474,9 @@ func splitServer(arguments json.RawMessage) (name string, rest json.RawMessage, 
 	}
 	start, end, first := -1, -1, false
 	for members := 0; decoder.More(); members++ {
-		// the offset of the end of the member before, or of the opening brace: the member removed
-		// takes with it the comma that separates it from the one before
+		// the offset of what comes next, the spaces before it skipped: the comma separating this
+		// member from the one before, which the member removed takes with it, or the key of the
+		// member itself when it is the first
 		before := int(decoder.InputOffset())
 		key, err := decoder.Token()
 		if err != nil {
@@ -501,8 +502,9 @@ func splitServer(arguments json.RawMessage) (name string, rest json.RawMessage, 
 		return "", nil, false
 	}
 	if first {
-		// nothing before it to take a comma from: the comma after it goes with it, the spaces around
-		// that comma staying, as every byte of the arguments that is not of the member removed
+		// nothing before it to take a comma from: the comma after it goes with it, and so do the
+		// spaces between the member and that comma, which lie in the span removed; the spaces after
+		// that comma stay, as does every other byte of the arguments
 		next := end
 		for next < len(arguments) && isJSONSpace(arguments[next]) {
 			next++

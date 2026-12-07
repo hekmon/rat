@@ -169,10 +169,11 @@ them.
 - **No fact of a machine in a description.** The read budget and the size of a screen are each
   server's, and what holds in its terminals (prompts, exit statuses, bracketed paste, pipelines)
   differs from one to the next: no description of `send_text`, `wait_window`, `list_windows` or
-  `create_window` is true on every machine. The descriptions name what varies and point at
+  `create_window` is true on every machine. Those four name what varies and point at
   `list_servers`, which gives for each server what the rat of that machine says of itself — its
-  instructions, as it wrote them. They are not rat's own instructions: a harness may not pass
-  instructions on, so nothing an agent needs lives there alone.
+  instructions, as it wrote them; `read_window` and `read_file` name the read budget as that
+  server's, set by its admin, no value of it written anywhere in rat. Those instructions are not
+  rat's own: a harness may not pass instructions on, so nothing an agent needs lives there alone.
 - **The latest protocol version to every server, and no `initialize`.** Every request rat sends
   carries `Mcp-Protocol-Version: 2026-07-28`, the standard headers of that version and, in its
   `_meta`, the protocol version and an empty object as the capabilities of a client, which a

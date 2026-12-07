@@ -54,19 +54,21 @@ func command(stdin io.Reader, stdout, logs io.Writer) *cli.Command {
 			if err := level.UnmarshalText([]byte(cmd.String("log-level"))); err != nil {
 				return fmt.Errorf("invalid log level: %w", err)
 			}
-			// which flags were given chooses the mode, the file naming servers or the two naming one
+			// which flags were given chooses the mode, the file naming servers or the two naming one:
+			// no target is the file mode, whatever the path, which an empty --servers also names (the
+			// reader of the file refuses it, as it refuses any path no file is at)
 			target, file, err := flags.Given(cmd)
 			if err != nil {
 				return err
 			}
-			if file != "" && cmd.IsSet(transfersFlag) {
+			if target == nil && cmd.IsSet(transfersFlag) {
 				return fmt.Errorf("%w: --%s copies files to and from one machine, not with --%s", flags.ErrCombination,
 					transfersFlag, flags.ServersFlag)
 			}
 			logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: level}))
 			ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
 			defer stop()
-			if file != "" {
+			if target == nil {
 				return runServers(ctx, logger, file, stdin, stdout)
 			}
 			return run(ctx, logger, *target, cmd.String(transfersFlag), stdin, stdout)
