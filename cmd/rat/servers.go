@@ -554,9 +554,10 @@ func keepResultBytes(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-// rawResult is the result a server answered, written to the harness as it is: compacted if it
-// spans lines, which only removes that space, and nothing else of it changed, whatever fields it
-// holds and whatever the protocol version the harness negotiated.
+// rawResult is the result a server answered, written to the harness as it is: compacted, always,
+// and nothing else of it changed, whatever fields it holds and whatever the protocol version the
+// harness negotiated. The compaction is not done by rat's own code: the encoder of the library
+// does it to every output of a MarshalJSON, and MarshalJSON here hands the bytes back untouched.
 type rawResult struct {
 	mcp.ResultBase
 	raw json.RawMessage

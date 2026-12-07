@@ -643,8 +643,11 @@ func (r *relay) writeError(rawID json.RawMessage, code int, text string) {
 	r.write(data)
 }
 
-// write writes a message to the harness, on a line of its own: a message spread over lines (JSON
-// with new lines between its values) is compacted, which only removes that space.
+// write writes a message to the harness, on a line of its own, trimmed of the whitespace at its
+// two ends whatever it holds. When raw line ends are left inside it after that trim (JSON with
+// new lines between its values), it is compacted: every insignificant whitespace byte outside its
+// strings is removed (line ends, indentation, the space after a colon or a comma), and no other
+// byte.
 func (r *relay) write(data []byte) {
 	data = bytes.TrimSpace(data)
 	if bytes.ContainsAny(data, "\r\n") {

@@ -1,6 +1,6 @@
 // Package servers reads the file naming several ratd servers: for each, a name, the address of
 // ratd and the client directory of a bundle to present to it. rat-tool check reads it (--servers),
-// checking every server it names; rat does not read it yet.
+// checking every server it names; rat reads it too (--servers), and serves all of them.
 //
 // The file is TOML, each server a table under servers:
 //

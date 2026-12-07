@@ -60,8 +60,10 @@ the handshake, the tool list and every call: the bridge interprets nothing of th
 
 - **JSON untouched.** rat reads stdin as newline delimited JSON-RPC (up to 16 MiB per message,
   as the stdio transport of the SDK reads it), and posts each line as read, surrounding
-  whitespace aside. It writes the body ratd answers on a line of its own, compacted if it spans
-  lines, but not decoded and encoded again: not the stdio transport of the SDK, which does. It
+  whitespace aside. It writes the body ratd answers on a line of its own, trimmed of the
+  whitespace at its two ends, and compacted when line ends are left inside it (every
+  insignificant whitespace byte outside the strings removed, not only the line ends), but not
+  decoded and encoded again: not the stdio transport of the SDK, which does. It
   reads inside a message only to prepare its request, never to rewrite it. With a transfers
   directory, three exceptions: rat adds its two tools to the answer of ratd to `tools/list`
   (decoded and encoded again, the last page only), answers their calls itself, never relaying
@@ -202,9 +204,10 @@ them.
   refused the call each get their own sentence. A call the harness cancels gets one too: the
   library writes a response for every call its handler returns from, so a canceled call can not be
   left unanswered, and what the server had already done stands.
-- **The bytes of a server's result reach the harness as they are**, compacted if they span lines
-  and nothing else of them changed, whatever fields they hold. The result type of the library drops
-  the fields it does not know at every level, reorders its keys, re-escapes some characters, passes
+- **The bytes of a server's result reach the harness as they are**, compacted, always (the
+  whitespace between the values removed, the space inside a string kept) and nothing else of them
+  changed, whatever fields they hold. The result type of the library drops the fields it does not
+  know at every level, reorders its keys, re-escapes some characters, passes
   its numbers through float64 and fails altogether on a content type it does not know (measured):
   the handler leaves the bytes for a receiving middleware, which hands the library a result type of
   its own, written as it is. From protocol 2026-07-28 on the library adds its own `_meta` and the

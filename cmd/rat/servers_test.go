@@ -560,7 +560,9 @@ func TestBridgeCallBound(t *testing.T) {
 
 // TestBridgeResultBytes guards that what reaches the harness is the bytes of the result of the
 // server, whatever fields they hold, where the result type of the library would drop what it does
-// not know, reorder its keys and pass its numbers through float64.
+// not know, reorder its keys and pass its numbers through float64. A result spread over lines
+// reaches it compacted: the whitespace between its values is removed (line ends, indentation,
+// the space after a colon), the space inside its strings kept.
 func TestBridgeResultBytes(t *testing.T) {
 	result := `{"isError":true,"_meta":{"z":1,"a":2},"content":[{"type":"text","text":"a & b <c> é","extra":"kept"},` +
 		`{"type":"video","data":"AA"}],"structuredContent":{"b":9007199254740993,"a":"x<y"},"unknown":{"k":"v"},` +
@@ -569,7 +571,7 @@ func TestBridgeResultBytes(t *testing.T) {
 	if got := resultOf(t, p.exchange(t, aCall(1, tools.ListWindows, `{"server":"one"}`))); got != result {
 		t.Errorf("expected the bytes of the result\n%s\ngot\n%s", result, got)
 	}
-	// spread over lines: compacted, which only removes that space
+	// spread over lines: compacted, the whitespace between the values removed, not the one inside
 	spread := "{\n  \"content\": [\n    {\"type\": \"text\", \"text\": \"over lines\"}\n  ]\n}"
 	p = startBridge(t, serversFile(t, newServer(t, "two", answersResult(spread))), slog.LevelInfo)
 	expected := `{"content":[{"type":"text","text":"over lines"}]}`
