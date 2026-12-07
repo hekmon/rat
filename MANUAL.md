@@ -1,14 +1,15 @@
 # RAT manual
 
-Operating RAT: running ratd as a service, its security, the file transfers, and the shell
-configuration its terminals rely on. What RAT is, and how to try it, are in the
-[README](README.md).
+Operating RAT: running ratd as a service, its security, one harness entry for several machines,
+the file transfers, and the shell configuration its terminals rely on. What RAT is, and how to try
+it, are in the [README](README.md).
 
 - [Deployment](#deployment): [Linux, with systemd](#linux-with-systemd) ·
   [macOS, with launchd](#macos-with-launchd) · [Upgrading](#upgrading)
 - [Security](#security): [No way in for an agent to open](#no-way-in-for-an-agent-to-open) ·
   [Mutual TLS](#mutual-tls) · [A bundle of rat-tool](#a-bundle-of-rat-tool) ·
   [A sub CA of your PKI](#a-sub-ca-of-your-pki) · [Deploying safely](#deploying-safely)
+- [Several machines](#several-machines)
 - [File transfers](#file-transfers)
 - [Your shell configuration](#your-shell-configuration)
 
@@ -531,6 +532,85 @@ leaves the rest to how you deploy it:
   the account itself, not only its password (`passwd -l`, which stops neither cron jobs nor ssh
   keys): cron then runs none of its jobs, and sshd refuses it even without `DenyUsers` (measured
   with Debian 12).
+
+## Several machines
+
+One entry per machine in a harness repeats the same nine tool definitions in the context of the
+model, machine after machine, about 17.8 kB each, where only the machine to act on differs. rat
+started with a file naming the machines is one entry for all of them: the nine tools take one
+argument more, `server`, naming the machine to act on, and a tenth tool, `list_servers`, tells
+which machines answer and what each says of itself.
+
+Write the file, one table per machine under `servers`, each with the address of its ratd and the
+client directory to present to it:
+
+```toml
+# ~/.config/rat/servers.toml
+
+# the build machine
+[servers.build]
+address = "build.example.net:7281"
+bundle = "bundles/build/clients/alice"
+
+[servers.web]
+address = "10.0.0.2:7281"
+bundle = '/etc/rat/web/clients/alice'
+```
+
+Each name is a plain name, as tenants and sessions are (letters, digits, `_` and `-`, up to 32
+characters): it is what an agent writes in a call, so name machines as you would like to read them
+in a tool call. `address` is what `--server` takes, `HOST:PORT`. `bundle` is a client directory of
+that machine's bundle, one per machine: a relative one is taken from the directory of the file, so
+that a directory holding the file and its bundles is deployed as one unit. A Windows path goes
+between single quotes, as TOML takes it as written (`'C:\Users\me\rat\clients\alice'`):
+between double quotes, a backslash starts an escape, and the path is refused, or read with a
+character it did not mean.
+
+Declare one entry in the harness, with `--servers` in place of `--server` and `--bundle`:
+
+```json
+{
+  "mcpServers": {
+    "rat": {
+      "command": "/usr/local/bin/rat",
+      "args": ["--servers", "/home/you/.config/rat/servers.toml"]
+    }
+  }
+}
+```
+
+Check the file before the harness does, which also checks every bundle it names:
+
+```sh
+rat-tool check --servers /home/you/.config/rat/servers.toml
+```
+
+What to know when running it that way:
+
+- **The file is read once, when rat starts.** A machine added, removed or corrected is seen when
+  the harness starts rat again.
+- **A bundle that does not load fails its machine alone.** rat writes
+  `server not loaded, name=…, address=…, error=…` on its stderr, starts all the same, and answers
+  every call naming that machine that it was not loaded and that whoever runs rat has to fix it and
+  start it again; `list_servers` tells it too. rat starts even when no bundle of the file loaded.
+  A file it refuses, on the other hand, refuses the start: a typo must not silently drop a machine.
+- **The tool list is rat's own release's**, and does not depend on which machines answer: with
+  several machines one is always down or of another version, and a tool list that changed with them
+  would make an agent's tools come and go. A machine running another version of ratd may therefore
+  not do exactly what a description says; `list_servers` tells which version each machine runs when
+  it differs from rat's. Upgrade rat and ratd together, as on one machine.
+- **The facts of each machine come from `list_servers`**, not from the descriptions: the read
+  budget, what its terminals do with pasted text, whether they record prompts and exit statuses are
+  each machine's, and no description can tell them for all of them. Agents are told to call
+  `list_servers` first, in rat's instructions and in every description that depends on a machine.
+- **The file transfers are not offered**: `--transfers-dir` is refused with `--servers`. A transfer
+  copies files between the machine of the harness and one machine; use an entry of its own, with
+  `--server` and `--bundle`, for a machine agents copy files to and from.
+- **Nothing is shared between machines**: a window of one is not a window of another, each machine
+  has its own `main`, and a file written on one is not on the others. Each machine still keeps rat
+  to the session its certificate names, as it does with one entry per machine.
+- **One rat, one process**: calls to different machines do not wait for one another, and a machine
+  that stops answering fails the calls naming it only.
 
 ## File transfers
 

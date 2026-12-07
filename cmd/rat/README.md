@@ -4,24 +4,35 @@ This document explains why the bridge is built the way it is: the design decisio
 alternatives they rejected. What it is is described by its godoc (`doc.go`); why a bridge exists
 at all, and which clients are left out, is in the Topology section of the ratd README.
 
-## One mode
+## Two modes
 
 ```
 rat --server HOST:PORT --bundle DIR [--transfers-dir DIR] [--log-level info]
+rat --servers FILE [--log-level info]
 ```
 
-- `--server` is required, with no default: which machine to reach is the whole point of the
-  configuration. `HOST:PORT` rather than a URL: the scheme is always `https` and the path always
-  `/mcp`, less to get wrong. An IPv6 address goes between brackets.
+How rat is started chooses the mode, and nothing else: `--server` and `--bundle` together reach
+one ratd, relaying every message to it (Relay below); `--servers` alone reaches every server a
+file names, rat answering the handshake and the tool list itself (Several servers below). Any
+other combination of the three refuses the start, with an error naming the flags: one way of
+naming servers per command line.
+
+- `--server` has no default: which machine to reach is the whole point of the configuration.
+  `HOST:PORT` rather than a URL: the scheme is always `https` and the path always `/mcp`, less to
+  get wrong. An IPv6 address goes between brackets.
 - `--bundle` is a client directory of a bundle (`clients/<name>`, see package `mtls`): its
   certificate names the session.
+- `--servers` is the path of a file naming several servers, each with its address and its bundle
+  directory (package `internal/servers`).
 - `--transfers-dir` offers the file transfers between this directory and ratd (see File
-  transfers): not offered without it.
-- Nothing else: no configuration file, no environment variable.
+  transfers): not offered without it, nor with `--servers`.
+- Nothing else: no configuration file of rat's own, no environment variable.
 
-`--server` and `--bundle` are declared once, in package `internal/flags`, shared with `rat-tool
-check`: a harness command line is checked by copying them from it, with the same names and the
-same checks.
+The three flags are declared once, in package `internal/flags`, with the rule saying which of them
+go together, shared with `rat-tool check`: a harness command line is checked by copying them from
+it, with the same names and the same checks. None of the three is required to the command line
+library, which can not tell that two flags are required together but only when a third one is not
+given: the rule refuses what does not go together.
 
 At startup, rat loads and checks its client directory (key matching the certificate, CA, role,
 validity, name, see package `mtls`): a failure is written on stderr before it exits, and the
@@ -34,7 +45,18 @@ not fail the startup of the harness, the first request tells. With `--transfers-
 that the directory exists, and resolves it, links included: the path resolved is the one local
 paths begin with, an absolute path through a link naming the directory being refused.
 
+With `--servers`, the file is read and the bundle of every server is loaded the same way, when rat
+starts: a file the reader refuses refuses the start, with its error, while the harness still shows
+it. A bundle that does not load fails its server alone, told on stderr (`server not loaded,
+name=…, address=…, error=…`): one bad bundle among several must not stop the others, every call
+naming that server being answered telling so, and `list_servers` naming it. rat starts even when
+no server of the file loaded. The file is read once: a server added, removed or corrected while
+rat runs is seen when rat is started again, and a server not loaded stays so as long as rat runs.
+
 ## Relay
+
+With `--server` and `--bundle`, every message of the harness goes to that one ratd, which answers
+the handshake, the tool list and every call: the bridge interprets nothing of them.
 
 - **JSON untouched.** rat reads stdin as newline delimited JSON-RPC (up to 16 MiB per message,
   as the stdio transport of the SDK reads it), and posts each line as read, surrounding
@@ -119,6 +141,94 @@ Rejected:
 
 The cost: rat implements the client headers of the transport, and must follow their evolution.
 `rat-tool check` uses the SDK `Client`, which keeps ratd verified as a standard server.
+
+## Several servers
+
+With `--servers`, rat is the bridge of every server the file names. One rat per machine repeats
+the same nine tool definitions in the context of a model, machine after machine, about 17.8 kB
+each, where only the machine to act on differs: here the nine are served once, each taking one
+argument more, `server`, naming the machine, and a tenth tool of rat's own, `list_servers`, names
+them.
+
+- **rat answers the handshake and the tool list itself**, with the MCP library (`mcp.NewServer`
+  over `mcp.IOTransport`), rather than by hand: the library is what answers the same messages
+  inside ratd, so a new protocol version arrives with an upgrade of it. The cost, taken: two
+  engines in one binary, and what the library does with input no working harness sends becomes
+  what rat does (a line that is not JSON-RPC, or over 16 MiB, ends the session, the calls in
+  flight losing their answers; a batch ends it from protocol 2025-06-18 on; a second call reusing
+  the identifier of one in flight is dropped), where the relay answers an error and reads on.
+  It declares tools alone among its capabilities, with no notification of a changing tool list:
+  it answers no logging call in that mode, and its tool list never changes while it runs.
+- **The tool list is its own release's, and depends on no server.** With several servers one is
+  always down or of another version, and a list that changed with them would make an agent's tools
+  come and go: the same bytes are served whether every server answers, none loaded, or none
+  answers. A tool a newer server has is therefore not offered, a tool a server lacks is refused by
+  that server, and a description may not match a server of another version, which `list_servers`
+  tells. The definitions live in package `cmd/ratd/tools`, next to ratd's: a sentence written in
+  the same words on both sides is one string there, reached from both, so that neither drifts.
+- **No fact of a machine in a description.** The read budget and the size of a screen are each
+  server's, and what holds in its terminals (prompts, exit statuses, bracketed paste, pipelines)
+  differs from one to the next: no description of `send_text`, `wait_window`, `list_windows` or
+  `create_window` is true on every machine. The descriptions name what varies and point at
+  `list_servers`, which gives for each server what the rat of that machine says of itself — its
+  instructions, as it wrote them. They are not rat's own instructions: a harness may not pass
+  instructions on, so nothing an agent needs lives there alone.
+- **The latest protocol version to every server, and no `initialize`.** Every request rat sends
+  carries `Mcp-Protocol-Version: 2026-07-28`, the standard headers of that version and, in its
+  `_meta`, the protocol version and an empty object as the capabilities of a client, which a
+  server of that version requires. Every ratd released up to v0.4 serves a call that way with no
+  handshake (measured), and one version in every request lets a rat age past the servers it
+  reaches; a server that does not accept it refuses the call, and rat tells so. rat asks nothing
+  of a server, answering its harness itself, so the capabilities it sends are empty. The
+  identifiers of those requests are rat's own: the identifiers of the harness are the library's.
+- **rat keeps nothing of a server** between two calls: no tool list, no instructions, no version,
+  nothing but the HTTP client of each bundle and what package `mtls` holds per client directory.
+  It costs a request per server at each `list_servers`, and it is what lets a server repaired, or
+  started again, be seen without starting rat again.
+- **A call names its server, and rat checks the name itself.** The `server` argument is a string
+  whose `enum` holds the names, last among the properties and last in `required`; the enum is what
+  the model reads, not a gate. The tools are registered with `(*Server).AddTool`, which serves the
+  schema as it is and validates nothing: asked to validate, the library would answer
+  `validating "arguments": … enum: …` of its own, and the sentences naming the servers rat reaches
+  would never be read. The member naming the server is taken out of the arguments by their bytes,
+  every other byte left as it arrived: decoded and encoded again they would gain the defaults of
+  their schema, and the call reaching the server would not be the call the agent sent.
+- **A refusal is a tool result marked as an error**, never a protocol error: a tool result reaches
+  the agent, which can then call `list_servers` or name another server, where a protocol error is
+  the harness's to read. A call naming no server, one that is not a string or one given twice (the
+  same mistake: which of two the server would read is not for rat to guess), a name the file does
+  not hold, a server whose bundle did not load, a server rat could not reach and a server that
+  refused the call each get their own sentence. A call the harness cancels gets one too: the
+  library writes a response for every call its handler returns from, so a canceled call can not be
+  left unanswered, and what the server had already done stands.
+- **The bytes of a server's result reach the harness as they are**, compacted if they span lines
+  and nothing else of them changed, whatever fields they hold. The result type of the library drops
+  the fields it does not know at every level, reorders its keys, re-escapes some characters, passes
+  its numbers through float64 and fails altogether on a content type it does not know (measured):
+  the handler leaves the bytes for a receiving middleware, which hands the library a result type of
+  its own, written as it is. From protocol 2026-07-28 on the library adds its own `_meta` and the
+  kind of the result to a result it writes itself; a result of a server carries the server's.
+- **A value of a server that rat writes inside a line of its own** (the version a server tells, the
+  message of an error it answered, the sentence saying why it did not answer) is written as it is
+  when it is clean (valid UTF-8, every rune printable), and as `strconv.Quote` writes it otherwise,
+  the rule `rat-tool check` follows for what comes from outside: unquoted, a line end in such a
+  value writes lines that read as rat's own, and an escape sequence reaches a terminal. The
+  instructions a server gives `list_servers` are not written that way: every line of them is
+  indented by two spaces, a paragraph meant to be read being hidden by quoting it whole for one odd
+  character. Nothing bounds them beyond the 16 MiB rat already refuses of an answer.
+- **`list_servers` asks every server at the same time**, each request bounded as a call is: a tool
+  asking every server can not be left waiting for the slowest, and a server that times out is a
+  server that does not answer. It asks `server/discover`, which is what a client of that protocol
+  version asks, and which is not `initialize`, removed in that version. A server that answers an
+  error to it answered: it is told as one that tells nothing of itself.
+- **The file transfers are not offered** with `--servers`, which refuses `--transfers-dir`: a
+  transfer copies files between the machine of the harness and one machine, and would have to name
+  its server.
+
+Rejected: a tool list learned from the servers, or merged from them, which would come and go with
+them; naming the facts of each machine in rat's instructions alone, which a harness may not pass
+on; one protocol version per server, negotiated with each, which costs a handshake per server and
+keeps rat to the oldest; `mcp.AddTool`, whose validation answers its own words in place of rat's.
 
 ## File transfers
 
@@ -285,3 +395,10 @@ method and identifier, the error), expiry warnings, the stop and its reason, and
 file transfer once ended (the direction, the local and remote paths, the outcome, the bytes moved,
 the duration). At debug level, one line per message (method, identifier, HTTP status, duration),
 and each call canceled. Never the content of a message, nor of a file.
+
+With `--servers`, the startup lines are one per server (its name, address, tenant, session, bundle
+expiry, the address of its CRL or none, the proxy or none), a warning naming each server whose
+bundle did not load, and one line for the run (version, the file, how many servers it names and
+how many loaded). The lines of each bundle while rat runs (a renewal, the CRL, an expiry warning)
+name their server. The lines of the MCP library are kept to its warnings and errors unless rat
+logs at debug level: they are noise next to rat's own.

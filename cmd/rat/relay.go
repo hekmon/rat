@@ -51,12 +51,9 @@ var requestTimeout = 30 * time.Second
 // transfers when offered (see transfers): it answers their calls itself, and adds their tools to
 // the tool list of ratd.
 type relay struct {
-	logger   *slog.Logger
-	client   *http.Client
-	target   flags.Target
-	endpoint string
-	// proxy is the proxy of the environment ratd is reached through, nil for none (connect.Proxy)
-	proxy *url.URL
+	logger *slog.Logger
+	// peer is the ratd of the target, reached by every request
+	peer
 	// schemas are the input schemas of the tools of ratd, for the headers of annotated arguments
 	schemas map[string]*jsonschema.Schema
 	// outMu writes the answers to out one at a time
@@ -114,8 +111,8 @@ func (c *call) answering(ctx context.Context) bool {
 // newRelay returns a relay to the ratd of target, through client, writing the answers to out.
 func newRelay(logger *slog.Logger, client *http.Client, target flags.Target, schemas map[string]*jsonschema.Schema,
 	out io.Writer) *relay {
-	return &relay{logger: logger, client: client, target: target, endpoint: connect.Endpoint(target.Server), schemas: schemas,
-		out: out, calls: map[jsonrpc.ID]*call{}}
+	return &relay{logger: logger, peer: newPeer(client, target.Server), schemas: schemas, out: out,
+		calls: map[jsonrpc.ID]*call{}}
 }
 
 // line is a line read from the harness.
@@ -407,21 +404,39 @@ func (r *relay) protocol(p params) string {
 	return r.version
 }
 
-// response is what ratd answered a request.
+// peer is a ratd rat posts its messages to: its address, the endpoint of its MCP server, the
+// client presenting the certificate of its bundle, and the proxy on the way. The relay holds one,
+// and the bridge one per server of its file: one code posts to a ratd and tells why it did not
+// answer, so that a server of several is told what the one server of the relay is told.
+type peer struct {
+	client   *http.Client
+	address  string
+	endpoint string
+	// proxy is the proxy of the environment the peer is reached through, nil for none (connect.Proxy)
+	proxy *url.URL
+}
+
+// newPeer returns the peer at address, reached through client. Its proxy is set by its caller,
+// which tells it when starting (see connect.Proxy).
+func newPeer(client *http.Client, address string) peer {
+	return peer{client: client, address: address, endpoint: connect.Endpoint(address)}
+}
+
+// response is what a peer answered a request.
 type response struct {
 	status      int
 	contentType string
 	body        []byte
 }
 
-// post sends data to ratd with header, and returns its answer.
-func (r *relay) post(ctx context.Context, data []byte, header http.Header) (response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.endpoint, bytes.NewReader(data))
+// post sends data to the peer with header, and returns its answer.
+func (p peer) post(ctx context.Context, data []byte, header http.Header) (response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return response{}, err
 	}
 	req.Header = header
-	resp, err := r.client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return response{}, err
 	}
@@ -532,16 +547,16 @@ func isResponseTo(body []byte, rawID json.RawMessage) bool {
 	return err == nil && wantErr == nil && id == want
 }
 
-// failureText tells the harness why a request did not reach ratd, or got no answer: ratd
-// unreachable, refusing the handshake or refused by rat (its certificate, or a CRL revoking ratd,
-// rat itself, or not to be had), or not answering within timeout.
-func (r *relay) failureText(ctx context.Context, err error, timeout time.Duration) string {
-	server := r.target.Server
+// failureText tells why a request did not reach the peer, or got no answer: ratd unreachable,
+// refusing the handshake or refused by rat (its certificate, or a CRL revoking ratd, rat itself,
+// or not to be had), or not answering within timeout.
+func (p peer) failureText(ctx context.Context, err error, timeout time.Duration) string {
+	server := p.address
 	// what fails on the way may be the proxy, which Go does not always tell (a CONNECT refused is a
 	// bare "Forbidden"): named when there is one
 	through := ""
-	if r.proxy != nil {
-		through = " through the proxy " + r.proxy.Redacted() + " (from the environment)"
+	if p.proxy != nil {
+		through = " through the proxy " + p.proxy.Redacted() + " (from the environment)"
 	}
 	var opErr *net.OpError
 	var urlErr interface{ Unwrap() error }
@@ -580,9 +595,9 @@ func innermost(err error) string {
 	}
 }
 
-// invalidResponseText tells the harness why an answer of ratd is not a response to relay.
-func (r *relay) invalidResponseText(resp response) string {
-	server := r.target.Server
+// invalidResponseText tells why an answer of the peer is not a JSON-RPC response to the request.
+func (p peer) invalidResponseText(resp response) string {
+	server := p.address
 	switch {
 	case resp.status >= http.StatusBadRequest:
 		text := fmt.Sprintf("ratd at %s answered HTTP %d", server, resp.status)

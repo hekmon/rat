@@ -19,6 +19,11 @@ import (
 	"github.com/urfave/cli/v3"
 )
 
+// transfersFlag is the flag offering the file transfers, rat's own: they copy files between the
+// machine of the harness and one machine, so they are not offered with a file naming several
+// servers, where a transfer would have to name the server it copies to.
+const transfersFlag = "transfers-dir"
+
 func main() {
 	if err := command(os.Stdin, os.Stdout, os.Stderr).Run(context.Background(), os.Args); err != nil {
 		fmt.Fprintln(os.Stderr, "rat:", err)
@@ -31,10 +36,10 @@ func main() {
 func command(stdin io.Reader, stdout, logs io.Writer) *cli.Command {
 	return &cli.Command{
 		Name:    "rat",
-		Usage:   "relay a harness's stdio MCP messages to ratd, over mutual TLS",
+		Usage:   "relay a harness's stdio MCP messages to one ratd, or to the ratd of several servers, over mutual TLS",
 		Version: version.String(),
 		Flags: append(flags.Flags(), &cli.StringFlag{
-			Name:     "transfers-dir",
+			Name:     transfersFlag,
 			OnlyOnce: true,
 			Usage: "the directory to copy files from and to, offering upload_file and download_file " +
 				"(not offered without it)",
@@ -49,10 +54,22 @@ func command(stdin io.Reader, stdout, logs io.Writer) *cli.Command {
 			if err := level.UnmarshalText([]byte(cmd.String("log-level"))); err != nil {
 				return fmt.Errorf("invalid log level: %w", err)
 			}
+			// which flags were given chooses the mode, the file naming servers or the two naming one
+			target, file, err := flags.Given(cmd)
+			if err != nil {
+				return err
+			}
+			if file != "" && cmd.IsSet(transfersFlag) {
+				return fmt.Errorf("%w: --%s copies files to and from one machine, not with --%s", flags.ErrCombination,
+					transfersFlag, flags.ServersFlag)
+			}
 			logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: level}))
 			ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
 			defer stop()
-			return run(ctx, logger, flags.FromCommand(cmd), cmd.String("transfers-dir"), stdin, stdout)
+			if file != "" {
+				return runServers(ctx, logger, file, stdin, stdout)
+			}
+			return run(ctx, logger, *target, cmd.String(transfersFlag), stdin, stdout)
 		},
 	}
 }

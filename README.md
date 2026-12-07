@@ -184,7 +184,7 @@ itself, in every session, or miss:
 
 ratd adds nine tools to your harness, and instructions telling agents how to use them: the
 terminals are on another machine, and sending a command does not wait for it. rat adds two more
-with `--transfers-dir`.
+with `--transfers-dir`, and one more with `--servers`.
 
 **Terminals**
 
@@ -218,6 +218,15 @@ and the same call again waits for the rest; `cancel` stops it, leaving the desti
 (an upload in place, partly written), unless it comes too late, as the copy ends, the call then
 telling how it ended.
 Local paths are within the transfers directory: relative to it, or absolute and beginning with it.
+
+**Several machines**, added by rat with `--servers`, in place of `--server` and `--bundle`: the
+nine tools of the terminals and of the files then take one argument more, `server`, naming the
+machine to act on, and the file transfers are not offered (see [Several
+machines](MANUAL.md#several-machines)):
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `list_servers` | none | Lists the machines rat reaches: their names, whether each answers now, and what the rat of each says of itself. |
 
 Paths are absolute or start with `~/`. What `read_window` and `read_file` return is bounded by
 the read budget of ratd (64 KiB by default, `--read-budget`, 20 KiB at least): a longer output is
@@ -355,7 +364,14 @@ rat-tool check --server host:7281 --bundle /home/you/.config/rat/prod/alice
 Several machines are checked in one run with a file naming them, each with its address and its
 client directory: `rat-tool check --servers FILE` checks every one, goes on after a failure, and
 fails if any failed (the form of the file is in [`cmd/rat-tool/README.md`](cmd/rat-tool/README.md)).
-rat does not take `--servers` yet: a harness command line holds `--server` and `--bundle`.
+
+**Several machines in one entry.** rat takes that same file, in place of `--server` and
+`--bundle`: `rat --servers /home/you/.config/rat/servers.toml`. One entry in the harness then
+reaches every machine the file names, each tool taking a `server` argument naming the one to act
+on, and a `list_servers` tool telling which machines answer and what each says of itself. One
+entry per machine repeats the same nine tool definitions in the context of the model, machine
+after machine; one entry for all of them does not. The file transfers are not offered that way
+(see [Several machines](MANUAL.md#several-machines)).
 
 A harness able to present a client certificate, and to accept the server without checking its
 host name, can target `https://host:7281/mcp` directly, without rat.

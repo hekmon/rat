@@ -163,14 +163,25 @@ func startRat(t *testing.T, bundle, addr string, level slog.Level) *ratProcess {
 // it is empty.
 func startRatTransfers(t *testing.T, bundle, addr string, level slog.Level, transfersDir string) *ratProcess {
 	t.Helper()
+	target := flags.Target{Server: addr, Bundle: mtls.ClientDir(bundle, "alice")}
+	return startProcess(t, level, func(ctx context.Context, logger *slog.Logger, stdin io.Reader,
+		stdout io.Writer) error {
+		return run(ctx, logger, target, transfersDir, stdin, stdout)
+	})
+}
+
+// startProcess runs serve, one of the two modes of rat, logging from level, fed and read through
+// pipes, until the test ends.
+func startProcess(t *testing.T, level slog.Level,
+	serve func(context.Context, *slog.Logger, io.Reader, io.Writer) error) *ratProcess {
+	t.Helper()
 	stdinReader, stdinWriter := io.Pipe()
 	stdoutReader, stdoutWriter := io.Pipe()
 	p := &ratProcess{stdin: stdinWriter, stdout: bufio.NewReader(stdoutReader), stdoutReader: stdoutReader,
 		logs: &logBuffer{}, done: make(chan error, 1)}
 	logger := slog.New(slog.NewTextHandler(p.logs, &slog.HandlerOptions{Level: level}))
-	target := flags.Target{Server: addr, Bundle: mtls.ClientDir(bundle, "alice")}
 	go func() {
-		p.done <- run(context.Background(), logger, target, transfersDir, stdinReader, stdoutWriter)
+		p.done <- serve(context.Background(), logger, stdinReader, stdoutWriter)
 		_ = stdoutWriter.Close()
 	}()
 	t.Cleanup(func() {
@@ -453,7 +464,7 @@ func TestRelayFailures(t *testing.T) {
 // bytes across byte 200; and there only, a byte that is not UTF-8 before the cut kept, as a
 // shorter line keeps it.
 func TestRelayErrorCut(t *testing.T) {
-	r := &relay{target: flags.Target{Server: "ratd:7443"}}
+	r := &relay{peer: peer{address: "ratd:7443"}}
 	for _, tc := range []struct{ kept, across string }{
 		{strings.Repeat("a", 199), "é"},
 		{strings.Repeat("a", 198), "€"},

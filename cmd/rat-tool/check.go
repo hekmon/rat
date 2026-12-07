@@ -45,7 +45,7 @@ func checkCommand() *cli.Command {
 			"the files of the client directory, the network, TLS, MCP, the tools. It calls no tool, leaving nothing " +
 			"behind on the server. With --servers instead, checks every server of the file, in name order, each " +
 			"as alone, and fails if any failed.",
-		Flags:  flags.CheckFlags(),
+		Flags:  flags.Flags(),
 		Action: checkRatd,
 	}
 }
@@ -68,7 +68,7 @@ type checker struct {
 // and fails naming the step, or each server failing with its step: scripts rely on the exit code.
 // Flags that do not go together are refused before anything is read or reached.
 func checkRatd(ctx context.Context, cmd *cli.Command) error {
-	target, file, err := flags.ForCheck(cmd)
+	target, file, err := flags.Given(cmd)
 	if err != nil {
 		return err
 	}

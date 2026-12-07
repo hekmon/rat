@@ -19,9 +19,23 @@
 // (64 KiB), so that a size is turned into text by one code only, which a second one would one day
 // round differently. Nothing here finds the facts of a machine: they are ratd's.
 //
-// The instructions ratd sends to its clients are not here: ratd alone writes them, and a rat of
-// several servers returns each one's as it is, never building them. Only the texts they share with
-// a description are here ([PasteWarning], [InstructionsCopyHint]), one text reached from both.
+// # The tools of the bridge
+//
+// [BridgeDefinitions] gives the ten tools rat serves when it is started with a file naming several
+// servers: the nine of ratd, each taking one argument more naming the server to act on
+// ([ServerArgument]), and [ListServers], which rat answers itself. They are here rather than in
+// cmd/rat because their descriptions reword ratd's for a machine the bridge does not know, and a
+// sentence written in the same words on both sides is one string, reached from both, so that
+// neither drifts from the other; a sentence the bridge says in other words is its own, free to
+// drift. The annotations ([Annotations]) and the input schemas ([Schemas]) are written once, for
+// both.
+//
+// The instructions ratd sends to its clients are not here: ratd alone writes them, and the
+// instructions of the bridge are its own (cmd/rat), as a rat of several servers returns the
+// instructions of each server as it is, never building them. Only the texts they share with a
+// description are here ([PasteWarning], [InstructionsCopyHint]), one text reached from both.
+//
+// # The schemas
 //
 // The schemas are inferred from the types, as the MCP SDK infers them ([Schemas]), with the
 // annotations added by hand: the jsonschema struct tag only carries descriptions. No tool

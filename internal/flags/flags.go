@@ -1,12 +1,14 @@
 // Package flags holds the command line flags of the clients of ratd: the ratd to reach and the
-// client directory to present to it. They are declared once, for rat and rat-tool check, so that a
-// harness command line is checked by copying them from it, with the same names and the same checks.
-// The server has no default, as which machine to reach is the whole point of the configuration.
+// client directory to present to it, or the file naming several servers. They are declared once,
+// for rat and rat-tool check, so that a harness command line is checked by copying them from it,
+// with the same names and the same checks. The server has no default, as which machine to reach is
+// the whole point of the configuration.
 //
-// rat-tool check also takes --servers, the path of a file naming several servers (package
-// internal/servers), in place of --server and --bundle: one way of naming servers per command line
-// (CheckFlags, ForCheck). rat takes --server and --bundle only (Flags), unchanged until --servers
-// has a meaning there.
+// Either --server and --bundle together, or --servers alone, the path of a file naming several
+// servers (package internal/servers): one way of naming servers per command line, and the rule is
+// one for both programs (Flags, Given). The command line library can not tell that two flags are
+// required together, but only when a third one is not given, so neither of the three is required
+// to it, and Given refuses what does not go together.
 //
 // Internal: package connect, which programs outside rat import, gets no dependency on the command
 // line library.
@@ -30,11 +32,13 @@ const (
 	ServersFlag = "servers"
 )
 
-// ErrCombination is returned for flags of rat-tool check that do not go together.
+// ErrCombination is returned for flags that do not go together.
 var ErrCombination = errors.New("invalid combination of flags")
 
-// Flags returns the flags naming the ratd to reach and the client directory to present to it,
-// both required. A server address that is not HOST:PORT fails parsing.
+// Flags returns the flags naming the ratd to reach and the client directory to present to it, or
+// the file naming several servers: which of them go together is the rule of Given, none of them
+// being required to the command line library. A server address that is not HOST:PORT fails
+// parsing.
 func Flags() []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{
@@ -42,7 +46,6 @@ func Flags() []cli.Flag {
 			OnlyOnce:  true,
 			Aliases:   []string{"s"},
 			Usage:     "the address of ratd, HOST:PORT (an IPv6 address between brackets)",
-			Required:  true,
 			Validator: checkServer,
 		},
 		&cli.StringFlag{
@@ -50,7 +53,11 @@ func Flags() []cli.Flag {
 			OnlyOnce: true,
 			Aliases:  []string{"b"},
 			Usage:    "the client directory of a bundle, which names the session (clients/NAME, from rat-tool bundle generate)",
-			Required: true,
+		},
+		&cli.StringFlag{
+			Name:     ServersFlag,
+			OnlyOnce: true,
+			Usage:    "the path of a file naming several servers, in place of --server and --bundle",
 		},
 	}
 }
@@ -92,35 +99,13 @@ func FromCommand(cmd *cli.Command) Target {
 	return Target{Server: cmd.String(ServerFlag), Bundle: cmd.String(BundleFlag)}
 }
 
-// CheckFlags returns the flags of rat-tool check: those of Flags, but neither required, and
-// --servers, the path of a file naming several servers. Which of them go together is the rule of
-// ForCheck, as the command line library can not tell that two flags are required together, but
-// only when a third one is not given.
-//
-// The flags of Flags are taken from it rather than declared again: rat and rat-tool check name a
-// ratd with the same flags, and a harness command line is checked by copying them.
-func CheckFlags() []cli.Flag {
-	checkFlags := Flags()
-	for _, flag := range checkFlags {
-		// Flags returns new flags at each call: the flags of rat stay required
-		if stringFlag, ok := flag.(*cli.StringFlag); ok {
-			stringFlag.Required = false
-		}
-	}
-	return append(checkFlags, &cli.StringFlag{
-		Name:     ServersFlag,
-		OnlyOnce: true,
-		Usage:    "the path of a file naming several servers, each checked in turn, in place of --server and --bundle",
-	})
-}
-
-// ForCheck returns what the flags of CheckFlags, given to cmd, name: either the target of
-// --server and --bundle, given together without --servers, and an empty file; or no target and
-// the path --servers was given, alone. Any other combination returns an error wrapping
-// ErrCombination: --servers with --server or --bundle (one way of naming servers per command
-// line), none of the three, or one of --server and --bundle without the other. A flag counts as
-// given when it is on the command line, whatever its value: the file is not read here.
-func ForCheck(cmd *cli.Command) (*Target, string, error) {
+// Given returns what the flags of Flags, given to cmd, name: either the target of --server and
+// --bundle, given together without --servers, and an empty file; or no target and the path
+// --servers was given, alone. Any other combination returns an error wrapping ErrCombination:
+// --servers with --server or --bundle (one way of naming servers per command line), none of the
+// three, or one of --server and --bundle without the other. A flag counts as given when it is on
+// the command line, whatever its value: the file is not read here.
+func Given(cmd *cli.Command) (*Target, string, error) {
 	server, bundle, servers := cmd.IsSet(ServerFlag), cmd.IsSet(BundleFlag), cmd.IsSet(ServersFlag)
 	switch {
 	case servers && (server || bundle):

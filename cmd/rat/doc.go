@@ -1,19 +1,54 @@
-// Rat is the stdio bridge of rat: a stdio MCP server, started by a harness, relaying every
-// message to ratd over HTTP with mutual TLS. It serves the harnesses that can not present a client
-// certificate when they configure an HTTP MCP server, which is most of them, while all of them
-// can start a stdio one. The design decisions, and the alternatives they rejected, are described
-// in the README of this command.
+// Rat is the stdio bridge of rat: a stdio MCP server, started by a harness, reaching ratd over
+// HTTP with mutual TLS. It serves the harnesses that can not present a client certificate when
+// they configure an HTTP MCP server, which is most of them, while all of them can start a stdio
+// one. The design decisions, and the alternatives they rejected, are described in the README of
+// this command.
+//
+// It has two modes, chosen by how it is started, and nothing else: with --server and --bundle it
+// reaches one ratd, relaying every message to it; with --servers, a file naming several servers,
+// it reaches each of them, answering the handshake and the tool list itself. ratd is the same
+// server in both.
 //
 // # Relay
 //
-// Rat relays JSON-RPC messages as they are, in both directions, never decoding one to encode it
-// again (an answer spanning lines is compacted, and see File transfers for what it adds),
-// presenting the certificate of the client directory it is given, which names its session. It reads
-// inside messages only to prepare the HTTP requests: the protocol version (carried by each request
-// from protocol 2026-07-28 on, negotiated by initialize before), the headers the transport derives
-// from a request, and cancellations, which end the request of the call they name. It keeps no other
-// state and holds no terminal: persistence stays in ratd, and a ratd restart only fails the
-// requests sent meanwhile.
+// With --server and --bundle, rat relays JSON-RPC messages as they are, in both directions, never
+// decoding one to encode it again (an answer spanning lines is compacted, and see File transfers
+// for what it adds), presenting the certificate of the client directory it is given, which names
+// its session. It reads inside messages only to prepare the HTTP requests: the protocol version
+// (carried by each request from protocol 2026-07-28 on, negotiated by initialize before), the
+// headers the transport derives from a request, and cancellations, which end the request of the
+// call they name. It keeps no other state and holds no terminal: persistence stays in ratd, and a
+// ratd restart only fails the requests sent meanwhile.
+//
+// # Several servers
+//
+// With --servers, rat is the bridge of every server the file names: the nine tools of ratd, each
+// taking one argument more naming the server to act on, and list_servers of its own. One rat per
+// machine would repeat the same nine tool definitions in the context of a model, machine after
+// machine, where only the machine to act on differs.
+//
+// It answers the handshake and the tool list itself, with the MCP library, which is what answers
+// the same messages inside ratd: a new protocol version then arrives with an upgrade of it, rather
+// than written by hand. The definitions it serves are its own release's, and depend on no server:
+// with several servers one is always down or of another version, and a tool list that changed with
+// them would make an agent's tools come and go. The facts of each machine reach the agent through
+// list_servers instead, which tells which servers answer and gives for each what the rat of that
+// machine says of itself.
+//
+// Every request it sends carries the latest protocol version it knows, and no initialize: every
+// released ratd serves a call at that version with no handshake, and one version in every request
+// lets a rat age past the servers it reaches. A server that does not accept it refuses the call,
+// and rat tells so.
+//
+// rat keeps nothing of a server between two calls: no tool list, no instructions, no version. It
+// costs a request per server at each list_servers, and it is what lets a server repaired be seen
+// without starting rat again.
+//
+// A call rat can not send, and a call a server refused, are answered in a tool result marked as an
+// error, naming the servers rat reaches: a tool result reaches the agent, which can then call
+// list_servers or name another server, where a protocol error is the harness's to read. The file
+// transfers are not offered in this mode (--transfers-dir is refused with --servers): a transfer
+// copies files to and from one machine, and would have to name its server.
 //
 // # File transfers
 //
@@ -31,6 +66,8 @@
 // Tool and protocol errors come from ratd and are relayed untouched. When ratd can not be reached
 // (down, TLS refused, not answering, an HTTP error), rat answers the pending request with a
 // JSON-RPC error of its own (code -32050), so that the harness does not wait forever, and logs the
-// details on its stderr. Its own failures at startup (flags, bundle) are written on stderr before
-// it exits.
+// details on its stderr; with several servers, the same sentence is the reason inside a tool
+// result, that server being one among others. Its own failures at startup (flags, the file,
+// bundle) are written on stderr before it exits, a bundle that does not load failing its server
+// alone when the file names several.
 package main
