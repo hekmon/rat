@@ -168,7 +168,9 @@ func (f *fakeTransfers) upload(w http.ResponseWriter, r *http.Request) {
 			// the release is a line of the test body, or a cleanup of it, which the test reaches after
 			// a call of its own (transferWait, which it may have lowered, plus exchangeBound, as
 			// (*transferTest).call reads them), with stepBound beyond it: a shorter bound lets the
-			// upload through while the test still expects it stalled
+			// upload through while the test still expects it stalled. Read here, in the handler, the
+			// fake having no moment of its own on the test's goroutine to read it at; no stall is held
+			// while a test lowers transferWait, so nothing reads it as it is written
 			if !released(f.t, transferWait+exchangeBound+stepBound,
 				"the test releasing the upload stalled after its first chunk", stall) {
 				return
@@ -1680,6 +1682,12 @@ func TestTransferRemoteSpellings(t *testing.T) {
 // name is called. Set before rat starts, restored once it stopped (cleanups run in reverse order):
 // the caller registers the functions returned as cleanups once rat started, rat waiting for its
 // transfers as it stops.
+//
+// Registering them then is what keeps the hook's report inside the test, and not an invariant to
+// drop: the stop of rat is what joins the hook, and the rat of a test gives that stop five seconds
+// (relay_test.go), below the bound of the hook below. A release registered before rat started would
+// run after that stop, which would give up first; the hook would then report after the test
+// completed, which panics.
 func holdFirst(t *testing.T, names ...string) map[string]func() {
 	t.Helper()
 	var mu sync.Mutex
@@ -1690,6 +1698,11 @@ func holdFirst(t *testing.T, names ...string) map[string]func() {
 		holds[name] = hold
 		releases[name] = sync.OnceFunc(func() { close(hold) })
 	}
+	// bound: the release is a line of the test body, or a cleanup of it, which the test reaches after
+	// a call of its own (transferWait, which it may have lowered, plus exchangeBound), with stepBound
+	// beyond it: a shorter bound lets the transfer through while the test still expects it held. Read
+	// here, on the test's goroutine, not in the hook, which rat runs on one of its own
+	bound := transferWait + exchangeBound + stepBound
 	hook := preparing
 	preparing = func(q transferRequest) {
 		mu.Lock()
@@ -1697,12 +1710,7 @@ func holdFirst(t *testing.T, names ...string) map[string]func() {
 		delete(holds, filepath.Base(q.destination()))
 		mu.Unlock()
 		if hold != nil {
-			// the release is a line of the test body, or a cleanup of it, which the test reaches after
-			// a call of its own (transferWait, which it may have lowered, plus exchangeBound), with
-			// stepBound beyond it: a shorter bound lets the transfer through while the test still
-			// expects it held
-			released(t, transferWait+exchangeBound+stepBound,
-				"the test releasing the local side of the transfer to "+q.destination(), hold)
+			released(t, bound, "the test releasing the local side of the transfer to "+q.destination(), hold)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -1970,7 +1978,9 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 	}
 	t.Cleanup(func() { preparing = hook })
 	tt := startTransfers(t)
-	// released before rat stops, which waits for its transfers
+	// released here, after rat started, so that this cleanup runs before the stop of rat, which is
+	// what joins the hook and gives up after five seconds, below the bound above: registered earlier,
+	// it would run after that stop, and the hook would report after the test completed
 	t.Cleanup(release)
 	remote := filepath.Join(tt.remote, "data.bin")
 	randomFile(t, remote, 1<<10, 0o644)
@@ -2025,7 +2035,9 @@ func TestTransferPrepareHeld(t *testing.T) {
 	}
 	t.Cleanup(func() { preparing = hook })
 	tt := startTransfers(t)
-	// released before rat stops, which waits for its transfers
+	// released here, after rat started, so that this cleanup runs before the stop of rat, which is
+	// what joins the hook and gives up after five seconds, below the bound above: registered earlier,
+	// it would run after that stop, and the hook would report after the test completed
 	t.Cleanup(release)
 	remote := filepath.Join(tt.remote, "data.bin")
 	randomFile(t, remote, 1<<10, 0o644)

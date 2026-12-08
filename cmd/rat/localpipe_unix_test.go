@@ -96,6 +96,11 @@ func expectNothingLeft(t *testing.T, dir string) {
 // returnsSoon fails the test unless done is closed within stepBound: what a stop or a close never
 // waits on (P12). Its failure names that bound, as those of cameSoon and released do: a reader of
 // "did not return" alone cannot tell how long the test gave it.
+//
+// Its bound is fixed, rather than what the test tolerates before a release (see stepBound): where it
+// waits for the answer of a cancel, of a close or of a stop, answering without waiting is what the
+// test asserts, so a call that needed rat's whole transferWait is the failure the test guards
+// against, and a bound above that wait would let it pass.
 func returnsSoon(t *testing.T, what string, done <-chan struct{}) {
 	t.Helper()
 	select {

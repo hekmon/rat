@@ -297,12 +297,27 @@ func (f gatedFile) Read(p []byte) (int, error) {
 // readPipe opens the pipe at path for reading, as a command reading it (tar -x < PIPE), in the
 // background, reads first bytes of it, then, once more is closed, the rest; the returned channel
 // tells what it read once the input ended. Without first, it reads it whole. Its open, which waits
-// for a writer, and its wait on more are bounded: neither ends on its own, and the goroutine they
-// run on is joined before the test completes, a failure reported after that panicking.
+// for a writer, and its wait on more are bounded: neither ends on its own.
+//
+// Its reads have no bound of their own, and nothing of the test ends them: the program closes the
+// write end of the pipe as it stops, in a cleanup registered before this helper's and so run after
+// it. That is why the goroutine reading reports nothing itself, whatever it meets: a report of its
+// own could come after the test function returned, which panics. It records what it met, and the
+// cleanup below, which runs on the test's goroutine, closes the read end first, so that a read
+// waiting there ends then and there, joins the goroutine and reports what it recorded.
 func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-chan []byte, <-chan struct{}) {
 	t.Helper()
 	read, firstRead := make(chan []byte, 1), make(chan struct{})
 	finished := make(chan struct{})
+	// the open in a goroutine of its own: an open of a pipe takes no bound, and r is read, by the
+	// goroutine below and by the cleanup, only once opened is closed
+	var r *os.File
+	var openErr error
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		r, openErr = os.Open(path)
+	}()
 	// bound: the open waits for the portal to open its end, and more for a line of the test body,
 	// both of which the calling tests reach after a wait of their own, either a call of a transfer
 	// tool (transferWait, which a test may have lowered, plus exchangeBound, as (*transferTest).call
@@ -310,23 +325,39 @@ func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-cha
 	// here, on the test's goroutine: a test lowering transferWait later would otherwise have it read
 	// while it is written. The cleanup outlives those steps by joinMargin rather than race them.
 	bound := max(transferWait+exchangeBound, conditionBound) + stepBound
-	t.Cleanup(func() { released(t, bound+joinMargin, "the command reading the pipe "+path+" ending", finished) })
+	// failed is what the command reading met, written by the goroutine below and read here once it
+	// ended, which close(finished) tells
+	var failed error
+	t.Cleanup(func() {
+		// the read end closed before the join: a read of this pipe ends when the program closes its
+		// own end, which it does as it stops, after this cleanup, so a read still waiting would
+		// outlive the join and the test with it. Waited for, since the open may not have returned
+		// yet, and bounded by it: the goroutine gives up on the open after bound, and finished then
+		// tells there is no end to close. The close ends the read where a pipe opened this way is
+		// polled, which is Linux and not macOS (where os.File refuses a deadline on one); a read
+		// already waiting in the kernel there stays, and the join below reports it instead. Either
+		// way nothing is reported late: the goroutine reports nothing at all.
+		select {
+		case <-opened:
+			if r != nil {
+				_ = r.Close()
+			}
+		case <-finished:
+		}
+		if released(t, bound+joinMargin, "the command reading the pipe "+path+" ending", finished) && failed != nil {
+			t.Error(failed)
+		}
+	})
 	go func() {
 		defer close(finished)
-		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
-		// result is read only once it ended
-		var r *os.File
-		var err error
-		opened := make(chan struct{})
-		go func() {
-			defer close(opened)
-			r, err = os.Open(path)
-		}()
-		if !released(t, bound, "a writer opening the pipe "+path, opened) {
+		select {
+		case <-opened:
+		case <-time.After(bound):
+			failed = fmt.Errorf("a writer opening the pipe %s did not happen within %s", path, bound)
 			return
 		}
-		if err != nil {
-			t.Error(err)
+		if openErr != nil {
+			failed = openErr
 			close(firstRead)
 			read <- nil
 			return
@@ -334,31 +365,40 @@ func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-cha
 		defer r.Close()
 		data := make([]byte, first)
 		if _, err := io.ReadFull(r, data); err != nil {
-			t.Error(err)
+			failed = errors.Join(failed, err)
 		}
 		close(firstRead)
 		if more != nil {
-			if !released(t, bound, "the test letting the command read the rest of the pipe "+path, more) {
+			select {
+			case <-more:
+			case <-time.After(bound):
+				failed = errors.Join(failed, fmt.Errorf("the test letting the command read the rest of the pipe %s "+
+					"did not happen within %s", path, bound))
 				return
 			}
 		}
 		rest, err := io.ReadAll(r)
 		if err != nil {
-			t.Error(err)
+			failed = errors.Join(failed, err)
 		}
 		read <- append(data, rest...)
 	}()
 	return read, firstRead
 }
 
-// received waits for what readPipe read, within a bound.
+// received waits for what readPipe read, within a bound. That bound outlives the ones readPipe
+// gives the steps of the command, the open of the pipe above all: below them, this wait gives up
+// first and blames the input of the command for not ending, above the open that never happened,
+// which is the cause. Read on the test's goroutine, where received is always called, failing with
+// t.Fatal.
 func received(t *testing.T, read <-chan []byte) []byte {
 	t.Helper()
+	bound := max(transferWait+exchangeBound, conditionBound) + 2*stepBound
 	select {
 	case data := <-read:
 		return data
-	case <-time.After(60 * time.Second):
-		t.Fatal("the input of the command never ended")
+	case <-time.After(bound):
+		t.Fatalf("the input of the command did not end within %s", bound)
 		return nil
 	}
 }
@@ -621,12 +661,15 @@ func inProcess(t *testing.T, tt *transferTest, dir string) *transfers {
 }
 
 // callTold calls tool with args through tr, its answer written as the relay writes it: told is
-// called.
+// called. The tests call it from goroutines of their own, so arguments that will not encode are
+// reported and handed back as the answer, never with t.Fatal, which the testing package forbids off
+// a test's own goroutine.
 func callTold(t *testing.T, tr *transfers, ctx context.Context, tool string, args map[string]any) (string, bool) {
 	t.Helper()
 	raw, err := json.Marshal(args)
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err)
+		return err.Error(), true
 	}
 	text, isError, told := tr.call(ctx, tool, raw)
 	told()

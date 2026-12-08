@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,7 +37,8 @@ func startPortalFake(t *testing.T, download http.HandlerFunc) *transferTest {
 // ratd deleting its pipe as it sees the cut, the agent to open it again.
 func TestPortalCut(t *testing.T) {
 	release := make(chan struct{})
-	// the handler is released at close(release) below, which the test reaches after a call of its own
+	cut := sync.OnceFunc(func() { close(release) })
+	// the handler is released at cut() below, which the test reaches after a call of its own
 	// (transferWait plus exchangeBound, as (*transferTest).call reads them), with stepBound beyond
 	// it: a shorter bound would cut the portal while the test still expects it open. Read here, on
 	// the test's goroutine, not in the handler, which runs while the test goes on
@@ -54,9 +56,14 @@ func TestPortalCut(t *testing.T) {
 		_ = http.NewResponseController(w).Flush()
 		panic(http.ErrAbortHandler)
 	})
+	// released whatever the test does, and before the fake stops, which waits for its handlers with
+	// no bound of its own (cleanups run in reverse order): a failure before the line below would
+	// otherwise leave that stop waiting for the handler to give up, a minute and more of a run that
+	// has already found what it was looking for
+	t.Cleanup(cut)
 	args := map[string]any{"remote_path": "/remote/out.pipe", "local_path": "out.tar", "remote_pipe": true}
 	tt.expect(t, downloadTool, args, false, "The portal is open: /remote/out.pipe is a pipe")
-	close(release)
+	cut()
 	text := tt.expect(t, downloadTool, args, true, "The portal from /remote/out.pipe to out.tar was cut after ")
 	if !strings.Contains(text, "out.tar is as it was. ratd deletes the pipe on the machine of the terminals as it "+
 		"sees the cut, the command writing into it getting a broken pipe: open the portal again once the cause is "+

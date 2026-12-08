@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -41,14 +42,29 @@ type written struct {
 // write of Go into a pipe whose reader left fails with EPIPE, no signal being raised for a
 // descriptor other than stdout or stderr: the broken pipe of a command in a shell.
 //
-// Its open, which waits for a reader, and its wait on more are bounded: neither ends on its own,
-// and the goroutine they run on is joined before the test completes, a failure reported after that
-// panicking.
+// Its open, which waits for a reader, and its wait on more are bounded: neither ends on its own.
+//
+// Its writes have no bound of their own, and nothing of the test ends them: the program closes the
+// read end of the pipe as it stops, in a cleanup registered before this helper's and so run after
+// it. That is why the goroutine writing reports nothing itself, whatever it meets: a report of its
+// own could come after the test function returned, which panics. It records what it met, and the
+// cleanup below, which runs on the test's goroutine, closes the write end first, so that a write
+// waiting there ends then and there, joins the goroutine and reports what it recorded. The errors
+// of the writes travel on the channel returned, for the test to assert on.
 func startWriting(t *testing.T, path string, content []byte, first int, more <-chan struct{}) (<-chan written,
 	<-chan struct{}) {
 	t.Helper()
 	ended, firstWritten := make(chan written, 1), make(chan struct{})
 	finished := make(chan struct{})
+	// the open in a goroutine of its own: an open of a pipe takes no bound, and w is read, by the
+	// goroutine below and by the cleanup, only once opened is closed
+	var w *os.File
+	var openErr error
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		w, openErr = os.OpenFile(path, os.O_WRONLY, 0)
+	}()
 	// bound: the open waits for the pump to open its end, and more for a line of the test body, both
 	// of which the calling tests reach after a wait of their own, either a call of a transfer tool
 	// (transferWait, which a test may have lowered, plus exchangeBound, as (*transferTest).call reads
@@ -56,36 +72,58 @@ func startWriting(t *testing.T, path string, content []byte, first int, more <-c
 	// on the test's goroutine: a test lowering transferWait later would otherwise have it read while
 	// it is written. The cleanup outlives those steps by joinMargin rather than race them.
 	bound := max(transferWait+exchangeBound, conditionBound) + stepBound
-	t.Cleanup(func() { released(t, bound+joinMargin, "the command writing into the pipe "+path+" ending", finished) })
+	// failed is what the command writing met waiting for the test, written by the goroutine below and
+	// read here once it ended, which close(finished) tells
+	var failed error
+	t.Cleanup(func() {
+		// the write end closed before the join: a write into this pipe ends when the program closes
+		// its own end, which it does as it stops, after this cleanup, so a write still waiting would
+		// outlive the join and the test with it. Waited for, since the open may not have returned
+		// yet, and bounded by it: the goroutine gives up on the open after bound, and finished then
+		// tells there is no end to close. The close ends the write where a pipe opened this way is
+		// polled, which is Linux and not macOS (where os.File refuses a deadline on one); a write
+		// already waiting in the kernel there stays, and the join below reports it instead. Either
+		// way nothing is reported late: the goroutine reports nothing at all.
+		select {
+		case <-opened:
+			if w != nil {
+				_ = w.Close()
+			}
+		case <-finished:
+		}
+		if released(t, bound+joinMargin, "the command writing into the pipe "+path+" ending", finished) &&
+			failed != nil {
+			t.Error(failed)
+		}
+	})
 	go func() {
 		defer close(finished)
 		var once sync.Once
 		firstDone := func() { once.Do(func() { close(firstWritten) }) }
 		defer firstDone()
-		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
-		// result is read only once it ended
-		var w *os.File
-		var err error
-		opened := make(chan struct{})
-		go func() {
-			defer close(opened)
-			w, err = os.OpenFile(path, os.O_WRONLY, 0)
-		}()
-		if !released(t, bound, "a reader opening the pipe "+path, opened) {
+		select {
+		case <-opened:
+		case <-time.After(bound):
+			failed = fmt.Errorf("a reader opening the pipe %s did not happen within %s", path, bound)
 			return
 		}
-		if err != nil {
-			ended <- written{err: err}
+		if openErr != nil {
+			ended <- written{err: openErr}
 			return
 		}
 		n, err := writePieces(w, content[:first])
 		firstDone()
 		if err == nil {
-			if more != nil && !released(t, bound, "the test letting the command write the rest into the pipe "+path,
-				more) {
-				// its end closed all the same: a command reading waits for that to see the end of its input
-				_ = w.Close()
-				return
+			if more != nil {
+				select {
+				case <-more:
+				case <-time.After(bound):
+					failed = fmt.Errorf("the test letting the command write the rest into the pipe %s did not happen "+
+						"within %s", path, bound)
+					// its end closed all the same: a command reading waits for that to see the end of its input
+					_ = w.Close()
+					return
+				}
 			}
 			var rest int
 			rest, err = writePieces(w, content[first:])
@@ -113,14 +151,19 @@ func writePieces(w io.Writer, data []byte) (int, error) {
 	return n, nil
 }
 
-// endedSoon returns how a command writing ended, within a bound.
+// endedSoon returns how a command writing ended, within a bound. That bound outlives the ones
+// startWriting gives the steps of the command, the open of the pipe above all: below them, this
+// wait gives up first and blames the command for not ending, above the open that never happened,
+// which is the cause. Read on the test's goroutine, where endedSoon is always called, failing with
+// t.Fatal.
 func endedSoon(t *testing.T, ended <-chan written) written {
 	t.Helper()
+	bound := max(transferWait+exchangeBound, conditionBound) + 2*stepBound
 	select {
 	case w := <-ended:
 		return w
-	case <-time.After(20 * time.Second):
-		t.Fatal("the command writing into the pipe never ended")
+	case <-time.After(bound):
+		t.Fatalf("the command writing into the pipe did not end within %s", bound)
 		return written{}
 	}
 }
@@ -352,7 +395,8 @@ func replacePipeAtOpening(t *testing.T, tr *transfers, content string) (open fun
 	// the pump is let open once the test was told the portal ready, which takes a call of its own
 	// (transferWait, which a test may have lowered, plus exchangeBound), with stepBound beyond it: a
 	// shorter bound lets the pump open its end before the file replaced it, and the test then looks
-	// at a pipe nobody took. Read here, on the test's goroutine, the hook running on one of rat's
+	// at a pipe nobody took. Read here, on the test's goroutine, not in the hook, which rat runs on
+	// one of its own
 	bound := transferWait + exchangeBound + stepBound
 	tr.pumpOpening = func(path string) {
 		if !released(t, bound, "the test letting the pump open its end of the pipe", held) {
