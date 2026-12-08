@@ -49,7 +49,14 @@ func startWriting(t *testing.T, path string, content []byte, first int, more <-c
 	t.Helper()
 	ended, firstWritten := make(chan written, 1), make(chan struct{})
 	finished := make(chan struct{})
-	t.Cleanup(func() { released(t, "the command writing into the pipe "+path+" ending", finished) })
+	// bound: the open waits for the pump to open its end, and more for a line of the test body, both
+	// of which the calling tests reach after a wait of their own, either a call of a transfer tool
+	// (transferWait, which a test may have lowered, plus exchangeBound, as (*transferTest).call reads
+	// them) or a condition (conditionBound), with stepBound beyond the longer of the two. Read here,
+	// on the test's goroutine: a test lowering transferWait later would otherwise have it read while
+	// it is written. The cleanup outlives those steps by joinMargin rather than race them.
+	bound := max(transferWait+exchangeBound, conditionBound) + stepBound
+	t.Cleanup(func() { released(t, bound+joinMargin, "the command writing into the pipe "+path+" ending", finished) })
 	go func() {
 		defer close(finished)
 		var once sync.Once
@@ -64,7 +71,7 @@ func startWriting(t *testing.T, path string, content []byte, first int, more <-c
 			defer close(opened)
 			w, err = os.OpenFile(path, os.O_WRONLY, 0)
 		}()
-		if !released(t, "a reader opening the pipe "+path, opened) {
+		if !released(t, bound, "a reader opening the pipe "+path, opened) {
 			return
 		}
 		if err != nil {
@@ -74,7 +81,8 @@ func startWriting(t *testing.T, path string, content []byte, first int, more <-c
 		n, err := writePieces(w, content[:first])
 		firstDone()
 		if err == nil {
-			if more != nil && !released(t, "the test letting the command write the rest into the pipe "+path, more) {
+			if more != nil && !released(t, bound, "the test letting the command write the rest into the pipe "+path,
+				more) {
 				// its end closed all the same: a command reading waits for that to see the end of its input
 				_ = w.Close()
 				return
@@ -341,8 +349,13 @@ func replacePipeAtOpening(t *testing.T, tr *transfers, content string) (open fun
 	held := make(chan struct{})
 	var once sync.Once
 	open = func() { once.Do(func() { close(held) }) }
+	// the pump is let open once the test was told the portal ready, which takes a call of its own
+	// (transferWait, which a test may have lowered, plus exchangeBound), with stepBound beyond it: a
+	// shorter bound lets the pump open its end before the file replaced it, and the test then looks
+	// at a pipe nobody took. Read here, on the test's goroutine, the hook running on one of rat's
+	bound := transferWait + exchangeBound + stepBound
 	tr.pumpOpening = func(path string) {
-		if !released(t, "the test letting the pump open its end of the pipe", held) {
+		if !released(t, bound, "the test letting the pump open its end of the pipe", held) {
 			return
 		}
 		if err := os.Remove(path); err != nil {
@@ -613,9 +626,13 @@ func expectCutUnused(t *testing.T, tr *transfers, remote string) {
 // nothing.
 func TestUploadFromPipeCutBeforeCommand(t *testing.T) {
 	hang := make(chan struct{})
+	// released once the test opened the portal, which takes a call of its own (transferWait plus
+	// exchangeBound), with stepBound beyond it. Read here, on the test's goroutine, not in the
+	// handler, which runs while the test goes on
+	bound := transferWait + exchangeBound + stepBound
 	tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusContinue)
-		if !released(t, "the test releasing the upload gone ahead, to cut it", hang) {
+		if !released(t, bound, "the test releasing the upload gone ahead, to cut it", hang) {
 			return
 		}
 		hangUp(w)

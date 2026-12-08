@@ -93,14 +93,15 @@ func expectNothingLeft(t *testing.T, dir string) {
 	}
 }
 
-// returnsSoon fails the test unless done is closed within a bound: what a stop or a close never
-// waits on (P12).
+// returnsSoon fails the test unless done is closed within stepBound: what a stop or a close never
+// waits on (P12). Its failure names that bound, as those of cameSoon and released do: a reader of
+// "did not return" alone cannot tell how long the test gave it.
 func returnsSoon(t *testing.T, what string, done <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("%s did not return", what)
+	case <-time.After(stepBound):
+		t.Fatalf("%s did not return within %s", what, stepBound)
 	}
 }
 
@@ -288,7 +289,7 @@ func TestRealRatdLocalPipeStopped(t *testing.T) {
 		}
 		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
 	}()
-	returnsSoon(t, "a command reading the first bytes of the pipe out.pipe and leaving", left)
+	returnsSoon(t, "a command reading the first bytes of the pipe "+pipe+" and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +662,10 @@ func holdPumpAtOpening(t *testing.T, tr *transfers) (reached chan struct{}, rele
 	release = sync.OnceFunc(func() { close(held) })
 	tr.pumpOpening = func(string) {
 		close(reached)
-		released(t, "the test letting the pump open its end of the pipe", held)
+		// the release comes once the test saw the name of the pipe deleted, waited for with waitUntil
+		// (conditionBound), with stepBound beyond it: a shorter bound lets the pump open its end
+		// before the leave, which is the premise of every test holding it
+		released(t, conditionBound+stepBound, "the test letting the pump open its end of the pipe", held)
 	}
 	t.Cleanup(release)
 	return reached, release

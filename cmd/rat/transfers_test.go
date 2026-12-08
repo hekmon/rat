@@ -165,7 +165,12 @@ func (f *fakeTransfers) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if first && stall != nil {
-			if !released(f.t, "the test releasing the upload stalled after its first chunk", stall) {
+			// the release is a line of the test body, or a cleanup of it, which the test reaches after
+			// a call of its own (transferWait, which it may have lowered, plus exchangeBound, as
+			// (*transferTest).call reads them), with stepBound beyond it: a shorter bound lets the
+			// upload through while the test still expects it stalled
+			if !released(f.t, transferWait+exchangeBound+stepBound,
+				"the test releasing the upload stalled after its first chunk", stall) {
 				return
 			}
 		}
@@ -290,7 +295,9 @@ func (f *fakeTransfers) download(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 		if off == 0 && stall != nil {
-			if !released(f.t, "the test releasing the download stalled after its first chunk", stall) {
+			// bounded as the stall of an upload above is
+			if !released(f.t, transferWait+exchangeBound+stepBound,
+				"the test releasing the download stalled after its first chunk", stall) {
 				return
 			}
 		}
@@ -454,40 +461,57 @@ func shortWait(t *testing.T, wait time.Duration) {
 // the run says only that something never came, minutes later and naming nothing it expected. It is
 // the bound returnsSoon gives a step of a local pipe and exchangeBound an answer of rat, far above
 // the slowest release these tests wait for, which takes about two seconds.
+//
+// It is the whole bound of a step the program or another goroutine releases while the test's own
+// goroutine waits for it. Where the release is a line of the test body instead, the test reaches
+// that line only after its own longest wait (a call of a transfer tool, transferWait +
+// exchangeBound, as (*transferTest).call reads them; a condition, conditionBound), and the bound of
+// the step is that wait and stepBound beyond it, read where the step starts: stepBound alone gives
+// up while the test is still on its way to the release, and prints a release that never came above
+// the failure that is the cause.
 const stepBound = 10 * time.Second
 
-// cameSoon returns what was sent on ch, failing the test unless something is sent within
-// stepBound, what naming the release that never came. For the test's own goroutine: a step that
-// blocks on another one gives up with released instead, t.Fatalf being forbidden there. It is
-// returnsSoon for a channel carrying a value, and for the test files of the transfers and the
-// portals that build on every system, returnsSoon living in a file of Unix alone.
-func cameSoon[T any](t *testing.T, what string, ch <-chan T) T {
+// joinMargin is how much longer than the step it waits for a join waits. A join started once the
+// step is already blocked, with the same bound, expires first as often as not, and then reports a
+// release that never came instead of joining the goroutine it was to join: one cause, two failure
+// lines, and a goroutine left running past its test.
+const joinMargin = 2 * time.Second
+
+// cameSoon returns what was sent on ch, failing the test unless something is sent within bound,
+// what naming the release that never came. For the test's own goroutine: a step that blocks on
+// another one gives up with released instead, t.Fatalf being forbidden there. It is returnsSoon for
+// a channel carrying a value, and for the test files of the transfers and the portals that build on
+// every system, returnsSoon living in a file of Unix alone. bound is stepBound, or what the test
+// tolerates before the release and stepBound beyond it (see stepBound).
+func cameSoon[T any](t *testing.T, bound time.Duration, what string, ch <-chan T) T {
 	t.Helper()
 	select {
 	case value := <-ch:
 		return value
-	case <-time.After(stepBound):
-		t.Fatalf("%s did not happen within %s", what, stepBound)
+	case <-time.After(bound):
+		t.Fatalf("%s did not happen within %s", what, bound)
 		var none T
 		return none
 	}
 }
 
-// released waits for ch, which a line of the test body closes, from a goroutine the test started,
-// a handler of the fake ratd or a goroutine of rat running a hook of the test: it reports whether
-// ch was closed within stepBound, and fails the test naming what the test body was to do when it
-// was not, for the caller to end then. A failure off the test's goroutine is reported with
+// released waits for ch, which a line of the test body or a cleanup of it closes, from a goroutine
+// the test started, a handler of the fake ratd or a goroutine of rat running a hook of the test: it
+// reports whether ch was closed within bound, and fails the test naming what the test was to do
+// when it was not, for the caller to end then. A failure off the test's goroutine is reported with
 // t.Errorf, never t.Fatalf, which the testing package forbids there; and the caller ending is what
 // keeps the report inside the test, a step left blocked reporting nothing at all, or reporting
 // after the test completed, which panics. Whoever starts such a step joins it before the test
-// completes, with released again in a cleanup where nothing else does.
-func released(t *testing.T, what string, ch <-chan struct{}) bool {
+// completes, with released again in a cleanup where nothing else does, bound then being the bound
+// of the step joined and joinMargin beyond it. bound is otherwise stepBound, or what the test
+// tolerates before the release and stepBound beyond it (see stepBound).
+func released(t *testing.T, bound time.Duration, what string, ch <-chan struct{}) bool {
 	t.Helper()
 	select {
 	case <-ch:
 		return true
-	case <-time.After(stepBound):
-		t.Errorf("%s did not happen within %s", what, stepBound)
+	case <-time.After(bound):
+		t.Errorf("%s did not happen within %s", what, bound)
 		return false
 	}
 }
@@ -1673,7 +1697,12 @@ func holdFirst(t *testing.T, names ...string) map[string]func() {
 		delete(holds, filepath.Base(q.destination()))
 		mu.Unlock()
 		if hold != nil {
-			released(t, "the test releasing the local side of the transfer to "+q.destination(), hold)
+			// the release is a line of the test body, or a cleanup of it, which the test reaches after
+			// a call of its own (transferWait, which it may have lowered, plus exchangeBound), with
+			// stepBound beyond it: a shorter bound lets the transfer through while the test still
+			// expects it held
+			released(t, transferWait+exchangeBound+stepBound,
+				"the test releasing the local side of the transfer to "+q.destination(), hold)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -1932,7 +1961,11 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 			case entered <- struct{}{}:
 			default:
 			}
-			released(t, "the test releasing the local side of the download to exists.bin", held)
+			// the release comes once the test saw the local side reached, waited for with cameSoon
+			// (stepBound), with stepBound beyond it: a bound of stepBound alone expires while the test
+			// still waits for that, and prints the test blamed for a release it had not reached above
+			// the failure that is the cause
+			released(t, 2*stepBound, "the test releasing the local side of the download to exists.bin", held)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -1946,7 +1979,7 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 	go func() {
 		_, _ = tt.session.CallTool(context.Background(), &mcp.CallToolParams{Name: downloadTool, Arguments: args})
 	}()
-	cameSoon(t, "the local side of the download to exists.bin reached", entered)
+	cameSoon(t, stepBound, "the local side of the download to exists.bin reached", entered)
 	// the cancel asked while the local side is held, released then
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -1968,6 +2001,9 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 // held behind it; once the local side answers, the transfer goes on.
 func TestTransferPrepareHeld(t *testing.T) {
 	shortWait(t, 300*time.Millisecond)
+	// otherWait bounds each of the two waits the test makes while the local side is held, below:
+	// the call for other paths, and the answer of the held call
+	const otherWait = 5 * time.Second
 	held := make(chan struct{})
 	release := sync.OnceFunc(func() { close(held) })
 	entered := make(chan struct{}, 1)
@@ -1979,7 +2015,12 @@ func TestTransferPrepareHeld(t *testing.T) {
 			case entered <- struct{}{}:
 			default:
 			}
-			released(t, "the test releasing the local side of the download to held.bin", held)
+			// the release comes once the test saw the local side reached (cameSoon, stepBound) and made
+			// both waits of otherWait below, with stepBound beyond them: a shorter bound lets the local
+			// side go while the test still waits, and the transfer held is the premise of every
+			// assertion after it
+			released(t, stepBound+2*otherWait+stepBound,
+				"the test releasing the local side of the download to held.bin", held)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -2003,8 +2044,8 @@ func TestTransferPrepareHeld(t *testing.T) {
 			done <- text.Text
 		}
 	}()
-	cameSoon(t, "the local side of the download to held.bin reached", entered)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cameSoon(t, stepBound, "the local side of the download to held.bin reached", entered)
+	ctx, cancel := context.WithTimeout(context.Background(), otherWait)
 	defer cancel()
 	if text, isError := tt.callContext(t, ctx, downloadTool, map[string]any{"remote_path": remote,
 		"local_path": "free.bin"}); isError || !strings.HasPrefix(text, "Downloaded ") {
@@ -2015,7 +2056,7 @@ func TestTransferPrepareHeld(t *testing.T) {
 		if !strings.HasPrefix(text, "Still copying "+remote+" to held.bin: 0 B") {
 			t.Errorf("expected the held call to tell its progress once it waited, got %q", text)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(otherWait):
 		t.Error("the held call did not return once it waited")
 	}
 	release()

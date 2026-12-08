@@ -36,13 +36,18 @@ func startPortalFake(t *testing.T, download http.HandlerFunc) *transferTest {
 // ratd deleting its pipe as it sees the cut, the agent to open it again.
 func TestPortalCut(t *testing.T) {
 	release := make(chan struct{})
+	// the handler is released at close(release) below, which the test reaches after a call of its own
+	// (transferWait plus exchangeBound, as (*transferTest).call reads them), with stepBound beyond
+	// it: a shorter bound would cut the portal while the test still expects it open. Read here, on
+	// the test's goroutine, not in the handler, which runs while the test goes on
+	bound := transferWait + exchangeBound + stepBound
 	tt := startPortalFake(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(connect.HeaderVersion, "test")
 		w.Header().Set(connect.HeaderPipe, "true")
 		w.Header().Set("Trailer", connect.HeaderError)
 		w.WriteHeader(http.StatusOK)
 		_ = http.NewResponseController(w).Flush()
-		if !released(t, "the test releasing the portal open, to cut it", release) {
+		if !released(t, bound, "the test releasing the portal open, to cut it", release) {
 			return
 		}
 		_, _ = w.Write([]byte("begin"))

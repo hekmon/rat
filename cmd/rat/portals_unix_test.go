@@ -29,10 +29,14 @@ import (
 // The tests of the portals of rat against ratd itself (see ratd_unix_test.go): a download from a
 // pipe ratd makes, the test writing into it as a command in a terminal would.
 
+// conditionBound is how long waitUntil waits for a condition to come true: named, since a step a
+// test releases only once a condition came true must outlast it (see stepBound).
+const conditionBound = 20 * time.Second
+
 // waitUntil fails the test unless condition comes true within a bound, looked at again and again.
 func waitUntil(t *testing.T, what string, condition func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(conditionBound); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if condition() {
 			return
 		}
@@ -67,7 +71,13 @@ func writeInto(t *testing.T, path string, content []byte) <-chan error {
 	t.Helper()
 	done := make(chan error, 1)
 	finished := make(chan struct{})
-	t.Cleanup(func() { released(t, "the writes into the pipe "+path+" ending", finished) })
+	// bound: the open waits for the portal to open its end, which the calling test may ask for only
+	// in a call of its own, so it tolerates one (transferWait, which a test may have lowered, plus
+	// exchangeBound) and stepBound beyond it. Read here, on the test's goroutine: a test lowering
+	// transferWait later would otherwise have it read while it is written. The cleanup outlives that
+	// step by joinMargin rather than race it.
+	bound := transferWait + exchangeBound + stepBound
+	t.Cleanup(func() { released(t, bound+joinMargin, "the writes into the pipe "+path+" ending", finished) })
 	go func() {
 		defer close(finished)
 		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
@@ -79,7 +89,7 @@ func writeInto(t *testing.T, path string, content []byte) <-chan error {
 			defer close(opened)
 			w, err = os.OpenFile(path, os.O_WRONLY, 0)
 		}()
-		if !released(t, "the portal opening its end of the pipe "+path, opened) {
+		if !released(t, bound, "the portal opening its end of the pipe "+path, opened) {
 			return
 		}
 		if err != nil {
@@ -110,7 +120,7 @@ func TestRealRatdPortal(t *testing.T) {
 	written := writeInto(t, pipe, content)
 	tt.expect(t, downloadTool, args, false, "Downloaded what was written into "+pipe+" to out.tar (2 MiB): created. "+
 		"The command writing closed its end of the pipe: its exit status tells whether that was all.")
-	if err := cameSoon(t, "the command writing into "+pipe+" ending", written); err != nil {
+	if err := cameSoon(t, stepBound, "the command writing into "+pipe+" ending", written); err != nil {
 		t.Error(err)
 	}
 	expectContent(t, filepath.Join(tt.local, "out.tar"), content, 0o600&^umask())
@@ -278,7 +288,7 @@ type gatedFile struct {
 func (f gatedFile) Read(p []byte) (int, error) {
 	// rat reads the file: the failure of a gate never opened is reported here, and the read gives
 	// up, which ends the upload rather than hold a goroutine of rat for the rest of the test
-	if !released(f.t, "the test opening the gate of the file uploaded", f.gate) {
+	if !released(f.t, stepBound, "the test opening the gate of the file uploaded", f.gate) {
 		return 0, errors.New("the gate of the file was never opened")
 	}
 	return f.File.Read(p)
@@ -293,7 +303,14 @@ func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-cha
 	t.Helper()
 	read, firstRead := make(chan []byte, 1), make(chan struct{})
 	finished := make(chan struct{})
-	t.Cleanup(func() { released(t, "the command reading the pipe "+path+" ending", finished) })
+	// bound: the open waits for the portal to open its end, and more for a line of the test body,
+	// both of which the calling tests reach after a wait of their own, either a call of a transfer
+	// tool (transferWait, which a test may have lowered, plus exchangeBound, as (*transferTest).call
+	// reads them) or a condition (conditionBound), with stepBound beyond the longer of the two. Read
+	// here, on the test's goroutine: a test lowering transferWait later would otherwise have it read
+	// while it is written. The cleanup outlives those steps by joinMargin rather than race them.
+	bound := max(transferWait+exchangeBound, conditionBound) + stepBound
+	t.Cleanup(func() { released(t, bound+joinMargin, "the command reading the pipe "+path+" ending", finished) })
 	go func() {
 		defer close(finished)
 		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
@@ -305,7 +322,7 @@ func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-cha
 			defer close(opened)
 			r, err = os.Open(path)
 		}()
-		if !released(t, "a writer opening the pipe "+path, opened) {
+		if !released(t, bound, "a writer opening the pipe "+path, opened) {
 			return
 		}
 		if err != nil {
@@ -321,7 +338,7 @@ func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-cha
 		}
 		close(firstRead)
 		if more != nil {
-			if !released(t, "the test letting the command read the rest of the pipe "+path, more) {
+			if !released(t, bound, "the test letting the command read the rest of the pipe "+path, more) {
 				return
 			}
 		}
@@ -497,9 +514,11 @@ func TestRealRatdPipeUploadCancelWithoutJob(t *testing.T) {
 	defer file.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// in a goroutine: the open waits for ratd's go-ahead, then for its answer telling the portal
-	// ready, and neither takes a bound (goAheadWait and HTTPClient, connect/client.go); the client is
-	// made on the test's goroutine, aliceClient failing the test with t.Fatal
+	// in a goroutine: the open sends its body at once, no go-ahead asked for a portal (no Expect:
+	// 100-continue, connect/portal.go), and waits for ratd's answer telling the portal ready, which
+	// nothing bounds: the client has no timeout of its own (HTTPClient, connect/client.go) and the
+	// context above carries no deadline. The client is made on the test's goroutine, aliceClient
+	// failing the test with t.Fatal
 	client := aliceClient(t, tt)
 	var up *connect.PipeUpload
 	opened := make(chan struct{})
@@ -670,10 +689,11 @@ func TestRealRatdPipeUploadCancelDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	// in a goroutine: the open waits for ratd's go-ahead, then for its answer telling the portal
-	// ready, neither of them bounded (goAheadWait and HTTPClient, connect/client.go) and its context
-	// never cancelled; the client is made on the test's goroutine, aliceClient failing the test with
-	// t.Fatal
+	// in a goroutine: the open sends its body at once, no go-ahead asked for a portal (no Expect:
+	// 100-continue, connect/portal.go), and waits for ratd's answer telling the portal ready, which
+	// nothing bounds: the client has no timeout of its own (HTTPClient, connect/client.go) and its
+	// context is never cancelled. The client is made on the test's goroutine, aliceClient failing
+	// the test with t.Fatal
 	client := aliceClient(t, tt)
 	var up *connect.PipeUpload
 	opened := make(chan struct{})
@@ -697,7 +717,10 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 	hook := preparing
 	preparing = func(transferRequest) {
 		close(entered)
-		released(t, "the test releasing the local side of the upload", hold)
+		// the release comes once the cancel was asked, waited for with waitUntil (conditionBound),
+		// with stepBound beyond it: a shorter bound lets the upload through before the cancel is
+		// there, and the race the test provokes never happens
+		released(t, conditionBound+stepBound, "the test releasing the local side of the upload", hold)
 	}
 	t.Cleanup(func() { preparing = hook })
 	tt := startRatdTransfers(t, "test-rat-piperace")
@@ -722,7 +745,7 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 	}()
 	waitUntil(t, "the cancel asked", j.cancelWasAsked)
 	close(hold)
-	got := cameSoon(t, "the answer of the cancel", answer)
+	got := cameSoon(t, stepBound, "the answer of the cancel", answer)
 	if text := got[0].(string); !got[1].(bool) || !strings.HasPrefix(text, pipe+" exists: a portal makes its pipe "+
 		"itself") || strings.Contains(text, "Closed") || strings.Contains(text, "too late") {
 		t.Errorf("expected the refusal told as it is, got %v: %q", got[1], text)
@@ -784,7 +807,7 @@ func TestRealRatdPortalEndedBeforeReadyTold(t *testing.T) {
 		_, _, _ = tr.call(canceled, downloadTool, raw)
 		j := onlyJob(t, tr)
 		returnsSoon(t, "the portal opening", j.ready)
-		if err := cameSoon(t, "the command writing into "+pipe+" ending",
+		if err := cameSoon(t, stepBound, "the command writing into "+pipe+" ending",
 			writeInto(t, pipe, []byte("data"))); err != nil {
 			t.Fatal(err)
 		}
@@ -811,7 +834,7 @@ func TestRealRatdPortalCanceledWhole(t *testing.T) {
 	written := writeInto(t, pipe, []byte("data"))
 	tt.expect(t, downloadTool, args, false, "Closed the portal from "+pipe+" to out.tar after 4 B: out.tar is as it "+
 		"was.")
-	if err := cameSoon(t, "the command writing into "+pipe+" ending", written); err != nil {
+	if err := cameSoon(t, stepBound, "the command writing into "+pipe+" ending", written); err != nil {
 		t.Error(err)
 	}
 	if _, err := os.Lstat(filepath.Join(tt.local, "out.tar")); err == nil {
