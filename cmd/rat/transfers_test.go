@@ -168,9 +168,10 @@ func (f *fakeTransfers) upload(w http.ResponseWriter, r *http.Request) {
 			// the release is a line of the test body, or a cleanup of it, which the test reaches after
 			// a call of its own (transferWait, which it may have lowered, plus exchangeBound, as
 			// (*transferTest).call reads them), with stepBound beyond it: a shorter bound lets the
-			// upload through while the test still expects it stalled. Read here, in the handler, the
-			// fake having no moment of its own on the test's goroutine to read it at; no stall is held
-			// while a test lowers transferWait, so nothing reads it as it is written
+			// upload through while the test still expects it stalled. Read here, in the handler: it runs
+			// only on a goroutine of the httptest server, with no moment of its own on the test's
+			// goroutine to read the bound at, and carrying it there would take another field of the fake;
+			// no stall is held while a test lowers transferWait, so nothing reads it as it is written
 			if !released(f.t, transferWait+exchangeBound+stepBound,
 				"the test releasing the upload stalled after its first chunk", stall) {
 				return
@@ -1683,11 +1684,13 @@ func TestTransferRemoteSpellings(t *testing.T) {
 // the caller registers the functions returned as cleanups once rat started, rat waiting for its
 // transfers as it stops.
 //
-// Registering them then is what keeps the hook's report inside the test, and not an invariant to
-// drop: the stop of rat is what joins the hook, and the rat of a test gives that stop five seconds
-// (relay_test.go), below the bound of the hook below. A release registered before rat started would
-// run after that stop, which would give up first; the hook would then report after the test
-// completed, which panics.
+// Registering them then is what keeps the stop of rat out of the test's failures, and not an
+// invariant to drop: that stop is what waits for the hook, and the rat of a test gives it five
+// seconds (relay_test.go), below the bound of the hook below. A release registered before rat
+// started would run after that stop, which would therefore give up first and fail the test for rat
+// not stopping at the end of its input: five seconds, and a line blaming rat for a transfer the
+// test itself was still holding, after the failure that is the cause. The hook is freed either way,
+// every cleanup running before the test completes, so nothing of it reports late.
 func holdFirst(t *testing.T, names ...string) map[string]func() {
 	t.Helper()
 	var mu sync.Mutex
@@ -1979,8 +1982,9 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 	t.Cleanup(func() { preparing = hook })
 	tt := startTransfers(t)
 	// released here, after rat started, so that this cleanup runs before the stop of rat, which is
-	// what joins the hook and gives up after five seconds, below the bound above: registered earlier,
-	// it would run after that stop, and the hook would report after the test completed
+	// what waits for the hook and gives up after five seconds, below the bound above: registered
+	// earlier, it would run after that stop, which would therefore give up first and fail the test for
+	// rat not stopping, after the failure that is the cause
 	t.Cleanup(release)
 	remote := filepath.Join(tt.remote, "data.bin")
 	randomFile(t, remote, 1<<10, 0o644)
@@ -2036,8 +2040,9 @@ func TestTransferPrepareHeld(t *testing.T) {
 	t.Cleanup(func() { preparing = hook })
 	tt := startTransfers(t)
 	// released here, after rat started, so that this cleanup runs before the stop of rat, which is
-	// what joins the hook and gives up after five seconds, below the bound above: registered earlier,
-	// it would run after that stop, and the hook would report after the test completed
+	// what waits for the hook and gives up after five seconds, below the bound above: registered
+	// earlier, it would run after that stop, which would therefore give up first and fail the test for
+	// rat not stopping, after the failure that is the cause
 	t.Cleanup(release)
 	remote := filepath.Join(tt.remote, "data.bin")
 	randomFile(t, remote, 1<<10, 0o644)

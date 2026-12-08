@@ -64,9 +64,17 @@ func expectFIFO(t *testing.T, path string) {
 
 // writeInto writes content into the pipe at path and closes it, as a command redirected into it
 // does, in the background; the returned channel tells the error of the writes. Its open waits for
-// the portal to open the other end of the pipe, and is bounded: nothing else ends it, and the
-// goroutine it runs on is joined before the test completes, a failure reported after that
-// panicking.
+// the portal to open the other end of the pipe, and is bounded: nothing else ends it.
+//
+// Its write has no bound of its own, and nothing of the test ends it: it goes on as the portal
+// reads what is left of the pipe, and fails where the portal closes its end. The join below can
+// therefore expire while the goroutine is still inside that write, printing writes that never
+// ended after the failure that is the cause. What it cannot do is report after the test function
+// returned, which panics, and that rests on the order of the goroutine's steps rather than on the
+// join: the goroutine reports the open alone, before the write, and that report comes at least
+// joinMargin before the join can give up, the join starting no earlier than the goroutine and
+// waiting that much longer than it. The test completes only once the join returned, which runs on
+// the test's goroutine, so by then the goroutine has reported or never will.
 func writeInto(t *testing.T, path string, content []byte) <-chan error {
 	t.Helper()
 	done := make(chan error, 1)
