@@ -199,7 +199,16 @@ func TestRealRatdPortalCancelWithoutJob(t *testing.T) {
 	client := aliceClient(t, tt)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	download, err := connect.StartDownload(ctx, client, tt.addr, pipe, connect.DownloadOptions{Pipe: true})
+	// in a goroutine: the open waits for ratd to answer the portal ready, its pipe made, and the
+	// context, cancelled by the deferred cancel alone, bounds it nowhere
+	var download *connect.Download
+	var err error
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		download, err = connect.StartDownload(ctx, client, tt.addr, pipe, connect.DownloadOptions{Pipe: true})
+	}()
+	returnsSoon(t, "the portal of the other client opening", opened)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,9 +217,18 @@ func TestRealRatdPortalCancelWithoutJob(t *testing.T) {
 	tt.expect(t, downloadTool, args, false, "Closed the portal at "+pipe+": the pipe is deleted. No command had "+
 		"opened it.")
 	expectNoPipe(t, pipe)
+	// in a goroutine: the body of the portal ends with the trailer ratd writes once it closed the
+	// portal, and the same context bounds it nowhere either
+	var writeErr error
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		_, writeErr = download.WriteTo(&strings.Builder{})
+	}()
+	returnsSoon(t, "the portal of the other client ending", written)
 	var refused *connect.Refusal
-	if _, err := download.WriteTo(&strings.Builder{}); !errors.As(err, &refused) || refused.Status != http.StatusOK {
-		t.Errorf("expected the portal told closed in its trailer, got %v", err)
+	if !errors.As(writeErr, &refused) || refused.Status != http.StatusOK {
+		t.Errorf("expected the portal told closed in its trailer, got %v", writeErr)
 	}
 }
 
@@ -402,22 +420,26 @@ func TestRealRatdPipeUploadStopped(t *testing.T) {
 	args := map[string]any{"local_path": "in.bin", "remote_path": pipe, "remote_pipe": true}
 	tt.expect(t, uploadTool, args, false, "The portal is open: ")
 	// in a goroutine: the open waits for the portal to open its end of the pipe, the read for the
-	// bytes it writes, and neither takes a bound of its own
-	var err error
+	// bytes it writes, and neither takes a bound of its own. The reader is handed back: the command
+	// leaves as the test closes it, once each step reported its own error
+	var r *os.File
+	var err, readErr error
 	left := make(chan struct{})
 	go func() {
 		defer close(left)
-		var r *os.File
 		if r, err = os.Open(pipe); err != nil {
 			return
 		}
-		_, err = io.ReadFull(r, make([]byte, 64<<10))
-		_ = r.Close()
+		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
 	}()
 	returnsSoon(t, "a command reading the first bytes of the pipe "+pipe+" and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_ = r.Close()
 	text := tt.expect(t, uploadTool, args, true, "The portal from in.bin to "+pipe+" ended after ")
 	if !strings.Contains(text, " of 64 MiB sent: The command reading "+pipe+" left before the end of the stream, "+
 		"after ") || !strings.Contains(text, " were written into the pipe: read why in its terminal. The pipe is "+
@@ -475,7 +497,17 @@ func TestRealRatdPipeUploadCancelWithoutJob(t *testing.T) {
 	defer file.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	up, err := connect.StartPipeUpload(ctx, aliceClient(t, tt), tt.addr, file, pipe)
+	// in a goroutine: the open waits for ratd's go-ahead, then for its answer telling the portal
+	// ready, and neither takes a bound (goAheadWait and HTTPClient, connect/client.go); the client is
+	// made on the test's goroutine, aliceClient failing the test with t.Fatal
+	client := aliceClient(t, tt)
+	var up *connect.PipeUpload
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		up, err = connect.StartPipeUpload(ctx, client, tt.addr, file, pipe)
+	}()
+	returnsSoon(t, "the portal of the other client opening", opened)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +670,18 @@ func TestRealRatdPipeUploadCancelDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	up, err := connect.StartPipeUpload(context.Background(), aliceClient(t, tt), tt.addr, file, pipe)
+	// in a goroutine: the open waits for ratd's go-ahead, then for its answer telling the portal
+	// ready, neither of them bounded (goAheadWait and HTTPClient, connect/client.go) and its context
+	// never cancelled; the client is made on the test's goroutine, aliceClient failing the test with
+	// t.Fatal
+	client := aliceClient(t, tt)
+	var up *connect.PipeUpload
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		up, err = connect.StartPipeUpload(context.Background(), client, tt.addr, file, pipe)
+	}()
+	returnsSoon(t, "another portal opening at the path", opened)
 	if err != nil {
 		t.Fatalf("expected another portal opening at the path, ratd's closed, got %v", err)
 	}

@@ -253,22 +253,26 @@ func TestRealRatdPipeToPipeReaderLeaves(t *testing.T) {
 	openPipeToPipe(t, tr, remote)
 	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
 	// in a goroutine: the open of the remote pipe waits for ratd to open its end, the read for the
-	// bytes it writes, and neither takes a bound of its own
-	var err error
+	// bytes it writes, and neither takes a bound of its own. The reader is handed back: the command
+	// leaves as the test closes it, once each step reported its own error
+	var r *os.File
+	var err, readErr error
 	left := make(chan struct{})
 	go func() {
 		defer close(left)
-		var r *os.File
 		if r, err = os.Open(remote); err != nil {
 			return
 		}
-		_, err = io.ReadFull(r, make([]byte, 64<<10))
-		_ = r.Close()
+		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
 	}()
 	returnsSoon(t, "a command reading the first bytes of the pipe "+remote+" and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_ = r.Close()
 	expectBrokenPipe(t, ended)
 	text, isError := soonTold(t, tr, pipeToPipeArgs(remote, nil))
 	if !isError || !strings.HasPrefix(text, "The portal from in.pipe to "+remote+" ended after ") ||
@@ -309,22 +313,27 @@ func TestRealRatdPipeToPipeReaderLeavesUnwatched(t *testing.T) {
 	openPipeToPipe(t, tr, remote)
 	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
 	// in a goroutine: the open of the remote pipe waits for ratd to open its end, the read for the
-	// bytes it writes, and neither takes a bound of its own
-	var readErr error
+	// bytes it writes, and neither takes a bound of its own. The reader is handed back: the command
+	// leaves as the test closes it, once each step reported its own error, openErr and readErr naming
+	// which step failed, err being the test's own above
+	var r *os.File
+	var openErr, readErr error
 	left := make(chan struct{})
 	go func() {
 		defer close(left)
-		var r *os.File
-		if r, readErr = os.Open(remote); readErr != nil {
+		if r, openErr = os.Open(remote); openErr != nil {
 			return
 		}
 		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
-		_ = r.Close()
 	}()
 	returnsSoon(t, "a command reading the first bytes of the pipe "+remote+" and leaving", left)
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
+	_ = r.Close()
 	expectBrokenPipe(t, ended)
 	if text, isError := soonTold(t, tr, pipeToPipeArgs(remote, nil)); !isError || !strings.Contains(text, " sent: The "+
 		"command reading "+remote+" left before the end of the stream, after ") {

@@ -276,22 +276,26 @@ func TestRealRatdLocalPipeStopped(t *testing.T) {
 	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
 	tt.expect(t, downloadTool, args, false, "The portal is open: ")
 	// in a goroutine: the open of the pipe waits for the pump of the portal to open its end, the read
-	// for the bytes it writes, and neither takes a bound of its own
-	var err error
+	// for the bytes it writes, and neither takes a bound of its own. The reader is handed back: the
+	// command leaves as the test closes it, once each step reported its own error
+	var r *os.File
+	var err, readErr error
 	left := make(chan struct{})
 	go func() {
 		defer close(left)
-		var r *os.File
 		if r, err = os.Open(pipe); err != nil {
 			return
 		}
-		_, err = io.ReadFull(r, make([]byte, 64<<10))
-		_ = r.Close()
+		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
 	}()
 	returnsSoon(t, "a command reading the first bytes of the pipe out.pipe and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_ = r.Close()
 	text := tt.expect(t, downloadTool, args, true, "The command reading out.pipe left before the end of the stream, "+
 		"after ")
 	// the job may have ended before the call, which then tells how long ago

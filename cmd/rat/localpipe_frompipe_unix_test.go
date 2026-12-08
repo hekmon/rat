@@ -245,23 +245,27 @@ func TestRealRatdPipeFromPipeReaderLeaves(t *testing.T) {
 	openPipeFromPipe(t, tr, remote)
 	ended, _ := startWriting(t, remote, make([]byte, 64<<20), 64<<20, nil)
 	// in a goroutine: the open of the local pipe waits for the pump of the portal to open its end,
-	// the read for the bytes it writes, and neither takes a bound of its own
+	// the read for the bytes it writes, and neither takes a bound of its own. The reader is handed
+	// back: the command leaves as the test closes it, once each step reported its own error
 	local := filepath.Join(tt.local, "out.pipe")
-	var err error
+	var r *os.File
+	var err, readErr error
 	left := make(chan struct{})
 	go func() {
 		defer close(left)
-		var r *os.File
 		if r, err = os.Open(local); err != nil {
 			return
 		}
-		_, err = io.ReadFull(r, make([]byte, 64<<10))
-		_ = r.Close()
+		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
 	}()
 	returnsSoon(t, "a command reading the first bytes of the local pipe "+local+" and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_ = r.Close()
 	expectBrokenPipe(t, ended)
 	text, isError := soonDownload(t, tr, pipeFromPipeArgs(remote, nil))
 	if !isError || !strings.HasPrefix(text, "The command reading out.pipe left before the end of the stream, after ") ||
@@ -326,8 +330,19 @@ func TestRealRatdPipeFromPipeClosedByOther(t *testing.T) {
 	local := filepath.Join(tt.local, "out.pipe")
 	c := openCommand(t, local)
 	c.readN(t, k)
-	text, closed, err := connect.ClosePortal(context.Background(), aliceClient(t, tt), tt.addr, connect.DownloadPath,
-		remote)
+	// in a goroutine: the close waits for ratd's answer, which comes once the portal is packed up and
+	// its pipe deleted, and its context bounds it nowhere; the client is made on the test's goroutine,
+	// aliceClient failing the test with t.Fatal
+	client := aliceClient(t, tt)
+	var text string
+	var closed bool
+	var err error
+	asked := make(chan struct{})
+	go func() {
+		defer close(asked)
+		text, closed, err = connect.ClosePortal(context.Background(), client, tt.addr, connect.DownloadPath, remote)
+	}()
+	returnsSoon(t, "the other client closing the portal at "+remote, asked)
 	if err != nil || !closed || text != "Closed the portal at "+remote+" after 64 KiB: the pipe is deleted, and the "+
 		"command writing into it gets a broken pipe at its next write." {
 		t.Fatalf("expected the other client to close the portal, got %v, %v: %q", closed, err, text)
@@ -720,20 +735,23 @@ func TestPipeFromPipeCancelAsReaderLeaves(t *testing.T) {
 	local := filepath.Join(tr.dir, "out.pipe")
 	// in a goroutine: the open of the local pipe waits for the pump of the portal to open its end,
 	// the read for the bytes it writes, and neither takes a bound of its own. The reader is kept: the
-	// test closes it below, the command reading leaving then
+	// test closes it below, the command reading leaving then, each step reporting its own error
 	var r *os.File
-	var err error
+	var err, readErr error
 	firstRead := make(chan struct{})
 	go func() {
 		defer close(firstRead)
 		if r, err = os.Open(local); err != nil {
 			return
 		}
-		_, err = io.ReadFull(r, make([]byte, k))
+		_, readErr = io.ReadFull(r, make([]byte, k))
 	}()
 	returnsSoon(t, "the first bytes of the command reading the local pipe "+local, firstRead)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
 	var text string
 	var isError bool
