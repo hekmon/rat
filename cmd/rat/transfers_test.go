@@ -165,13 +165,15 @@ func (f *fakeTransfers) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if first && stall != nil {
-			// the release is a line of the test body, or a cleanup of it, which the test reaches after
-			// a call of its own (transferWait, which it may have lowered, plus exchangeBound, as
-			// (*transferTest).call reads them), with stepBound beyond it: a shorter bound lets the
-			// upload through while the test still expects it stalled. Read here, in the handler: it runs
-			// only on a goroutine of the httptest server, with no moment of its own on the test's
-			// goroutine to read the bound at, and carrying it there would take another field of the fake;
-			// no stall is held while a test lowers transferWait, so nothing reads it as it is written
+			// the release runs whatever the test does next, from a cleanup of the test or a defer
+			// of the function that set the stall, and a line of the test body reaches it first
+			// where the test gets there, after a call of its own (transferWait, which it may have
+			// lowered, plus exchangeBound, as (*transferTest).call reads them), with stepBound
+			// beyond it: a shorter bound lets the upload through while the test still expects it
+			// stalled. Read here, in the handler: it runs only on a goroutine of the httptest
+			// server, with no moment of its own on the test's goroutine to read the bound at, and
+			// carrying it there would take another field of the fake; no stall is held while a test
+			// lowers transferWait, so nothing reads it as it is written
 			if !released(f.t, transferWait+exchangeBound+stepBound,
 				"the test releasing the upload stalled after its first chunk", stall) {
 				return
@@ -471,13 +473,15 @@ func shortWait(t *testing.T, wait time.Duration) {
 // the slowest release these tests wait for, which takes about two seconds.
 //
 // It is the whole bound of a step the program or another goroutine releases while the test's own
-// goroutine waits for it. Where that goroutine walks to the release instead (releasing, which a
-// line of the test body calls, and a cleanup of it whatever the test does), it reaches that line
-// only after its own longest wait (a call of a transfer tool, transferWait + exchangeBound, as
-// (*transferTest).call reads them; a condition, conditionBound), and the bound of the step is that
-// wait and stepBound beyond it, read where the step starts: stepBound alone gives up while the test
-// is still on its way to the release, and prints a release that never came above the failure that
-// is the cause.
+// goroutine waits for it. Where that goroutine walks to the release instead, the release running
+// whatever the test does, from a cleanup of the test or a defer of the function that started the
+// step, and a line of the test body reaching it first where the test gets there (releasing does
+// both for its caller; the stalls of the fake ratd above and the holds of its hooks below write the
+// sync.OnceFunc and the cleanup out), it reaches that line only after its own longest wait (a call
+// of a transfer tool, transferWait + exchangeBound, as (*transferTest).call reads them; a
+// condition, conditionBound), and the bound of the step is that wait and stepBound beyond it, read
+// where the step starts: stepBound alone gives up while the test is still on its way to the
+// release, and prints a release that never came above the failure that is the cause.
 const stepBound = 10 * time.Second
 
 // joinMargin is how much longer than the step it waits for a join waits. A join started once the
@@ -1725,10 +1729,12 @@ func holdFirst(t *testing.T, names ...string) map[string]func() {
 		holds[name] = hold
 		releases[name] = sync.OnceFunc(func() { close(hold) })
 	}
-	// bound: the release is a line of the test body, or a cleanup of it, which the test reaches after
-	// a call of its own (transferWait, which it may have lowered, plus exchangeBound), with stepBound
-	// beyond it: a shorter bound lets the transfer through while the test still expects it held. Read
-	// here, on the test's goroutine, not in the hook, which rat runs on one of its own
+	// bound: the release is a cleanup of the test, which the caller registers once rat started, as
+	// this helper's doc requires, and which therefore runs whatever the test does next; a line of
+	// the test body reaches it first where the test gets there, after a call of its own
+	// (transferWait, which it may have lowered, plus exchangeBound), with stepBound beyond it: a
+	// shorter bound lets the transfer through while the test still expects it held. Read here, on
+	// the test's goroutine, not in the hook, which rat runs on one of its own
 	bound := transferWait + exchangeBound + stepBound
 	hook := preparing
 	preparing = func(q transferRequest) {

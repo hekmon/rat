@@ -67,12 +67,15 @@ func startWriting(t *testing.T, path string, content []byte, first int, more <-c
 		defer close(opened)
 		w, openErr = os.OpenFile(path, os.O_WRONLY, 0)
 	}()
-	// bound: the open waits for the pump to open its end, and more for a line of the test body, both
-	// of which the calling tests reach after a wait of their own, either a call of a transfer tool
-	// (transferWait, which a test may have lowered, plus exchangeBound, as (*transferTest).call reads
-	// them) or a condition (conditionBound), with stepBound beyond the longer of the two. Read here,
-	// on the test's goroutine: a test lowering transferWait later would otherwise have it read while
-	// it is written. The cleanup outlives those steps by joinMargin rather than race them.
+	// bound: the open waits for the pump to open its end, and more for the release the calling test
+	// registers as a cleanup (releasing) and calls in its body where it reaches that line, both of
+	// which it reaches after a wait of its own, either a call of a transfer tool (transferWait,
+	// which a test may have lowered, plus exchangeBound, as (*transferTest).call reads them) or a
+	// condition (conditionBound), with stepBound beyond the longer of the two. That cleanup is what
+	// ends the wait on more whatever the test does next: a failure before the release cannot skip
+	// it, so the wait ends there rather than take the bound in full. Read here, on the test's
+	// goroutine: a test lowering transferWait later would otherwise have it read while it is
+	// written. The join below outlives those steps by joinMargin rather than race them.
 	bound := max(transferWait+exchangeBound, conditionBound) + stepBound
 	// failed is what the command writing met waiting for the test, written by the goroutine below and
 	// read here once it ended, which close(finished) tells
