@@ -371,7 +371,12 @@ func (tt *transferTest) callContext(t *testing.T, ctx context.Context, tool stri
 	t.Helper()
 	result, err := tt.session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
-		t.Fatalf("no answer to %s %v: %v\n%s", tool, args, err, tt.rat.logs)
+		// an answer that never came is what the tests calling from goroutines of their own guard
+		// against (the deadline of call, a call told to answer without waiting), so it is reported and
+		// handed back as the answer, an error, never with t.Fatal, which the testing package forbids
+		// off a test's own goroutine
+		t.Errorf("no answer to %s %v: %v\n%s", tool, args, err, tt.rat.logs)
+		return err.Error(), true
 	}
 	var text strings.Builder
 	for _, content := range result.Content {
@@ -466,12 +471,13 @@ func shortWait(t *testing.T, wait time.Duration) {
 // the slowest release these tests wait for, which takes about two seconds.
 //
 // It is the whole bound of a step the program or another goroutine releases while the test's own
-// goroutine waits for it. Where the release is a line of the test body instead, the test reaches
-// that line only after its own longest wait (a call of a transfer tool, transferWait +
-// exchangeBound, as (*transferTest).call reads them; a condition, conditionBound), and the bound of
-// the step is that wait and stepBound beyond it, read where the step starts: stepBound alone gives
-// up while the test is still on its way to the release, and prints a release that never came above
-// the failure that is the cause.
+// goroutine waits for it. Where that goroutine walks to the release instead (releasing, which a
+// line of the test body calls, and a cleanup of it whatever the test does), it reaches that line
+// only after its own longest wait (a call of a transfer tool, transferWait + exchangeBound, as
+// (*transferTest).call reads them; a condition, conditionBound), and the bound of the step is that
+// wait and stepBound beyond it, read where the step starts: stepBound alone gives up while the test
+// is still on its way to the release, and prints a release that never came above the failure that
+// is the cause.
 const stepBound = 10 * time.Second
 
 // joinMargin is how much longer than the step it waits for a join waits. A join started once the
@@ -498,8 +504,9 @@ func cameSoon[T any](t *testing.T, bound time.Duration, what string, ch <-chan T
 	}
 }
 
-// released waits for ch, which a line of the test body or a cleanup of it closes, from a goroutine
-// the test started, a handler of the fake ratd or a goroutine of rat running a hook of the test: it
+// released waits for ch, which a cleanup of the test closes whatever the test does, and a line of
+// its body before that cleanup where the test reaches it (see releasing), from a goroutine the test
+// started, a handler of the fake ratd or a goroutine of rat running a hook of the test: it
 // reports whether ch was closed within bound, and fails the test naming what the test was to do
 // when it was not, for the caller to end then. A failure off the test's goroutine is reported with
 // t.Errorf, never t.Fatalf, which the testing package forbids there; and the caller ending is what
@@ -517,6 +524,23 @@ func released(t *testing.T, bound time.Duration, what string, ch <-chan struct{}
 		t.Errorf("%s did not happen within %s", what, bound)
 		return false
 	}
+}
+
+// releasing returns the function closing ch, the release of a step waiting for it (see released),
+// and registers it as a cleanup: a failure of the test before the line that releases the step, a
+// t.Fatalf or a runtime.Goexit, can then not skip it, so the step ends there instead of waiting for
+// its whole bound, and whatever joins that step waits no longer than that. The function closes ch
+// once only, the cleanup calling it again where the test did reach that line.
+//
+// Its cleanup is registered where releasing is called, so the caller calls it once the step it
+// releases was started: registered before the cleanup that joins the step, it would run after it
+// (cleanups run in reverse order of registration), and the join would wait for the bound of the
+// step all the same.
+func releasing(t *testing.T, ch chan struct{}) func() {
+	t.Helper()
+	release := sync.OnceFunc(func() { close(ch) })
+	t.Cleanup(release)
+	return release
 }
 
 // TestTransferTools guards the tools rat offers: none of its own without a transfers directory;
@@ -2110,6 +2134,7 @@ func TestTransferEndedOtherSource(t *testing.T) {
 	for _, other := range []map[string]any{fromB, cancelB} {
 		stall := make(chan struct{})
 		release := sync.OnceFunc(func() { close(stall) })
+		t.Cleanup(release)
 		tt.fake.set(func(f *fakeTransfers) { f.stall = stall })
 		tt.expect(t, downloadTool, fromA, false, "Still copying ")
 		release()

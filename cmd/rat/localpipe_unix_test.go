@@ -252,10 +252,11 @@ func TestRealRatdLocalPipeCancelStalled(t *testing.T) {
 	j := onlyJob(t, tr)
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	args["cancel"] = true
 	text, isError := callTold(t, tr, context.Background(), downloadTool, args)
-	close(more)
+	letMore()
 	data := received(t, read)
 	if isError || !strings.HasPrefix(text, "Closed the portal from "+remote+" to out.pipe: the pipe is deleted. A "+
 		"command still reading it saw the end of its input after "+sizeText(int64(len(data)))+" of 8 MiB, which is "+
@@ -327,11 +328,12 @@ func TestRealRatdLocalPipeRatStops(t *testing.T) {
 	}
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, filepath.Join(tt.local, "read.pipe"), 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	stopped := make(chan struct{})
 	go func() { tr.close(); close(stopped) }()
 	returnsSoon(t, "rat stopping", stopped)
-	close(more)
+	letMore()
 	received(t, read)
 	expectNothingLeft(t, tt.local)
 }

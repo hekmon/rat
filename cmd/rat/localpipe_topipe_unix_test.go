@@ -91,8 +91,9 @@ func TestRealRatdPipeToPipe(t *testing.T) {
 	read, _ := readPipe(t, remote, 0, nil)
 	more := make(chan struct{})
 	ended, firstWritten := startWriting(t, local, content, 1<<20, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
-	close(more)
+	letMore()
 	if w := endedSoon(t, ended); w.err != nil || w.n != len(content) {
 		t.Fatalf("expected the command to write all of it, got %d bytes, %v", w.n, w.err)
 	}
@@ -219,13 +220,14 @@ func TestRealRatdPipeToPipeCancelFlowing(t *testing.T) {
 	moreRead, moreWritten := make(chan struct{}), make(chan struct{})
 	read, firstRead := readPipe(t, remote, 16<<10, moreRead)
 	ended, firstWritten := startWriting(t, filepath.Join(tt.local, "in.pipe"), content, 128<<10, moreWritten)
+	letRead, letWritten := releasing(t, moreRead), releasing(t, moreWritten)
 	returnsSoon(t, "the first bytes of the command writing", firstWritten)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the local pipe", func() bool { return j.moved.Load() == 128<<10 })
 	text, isError := soonTold(t, tr, pipeToPipeArgs(remote, map[string]any{"cancel": true}))
-	close(moreRead)
-	close(moreWritten)
+	letRead()
+	letWritten()
 	data := received(t, read)
 	if !strings.HasPrefix(text, "Closed the portal from in.pipe to "+remote+" after 128 KiB sent. Closed the portal at "+
 		remote+": the pipe is deleted. A command still reading it saw the end of its input after "+
@@ -409,6 +411,7 @@ func TestRealRatdPipeToPipeRatStops(t *testing.T) {
 	local := filepath.Join(tt.local, "in.pipe")
 	more := make(chan struct{})
 	ended, firstWritten := startWriting(t, local, make([]byte, 1<<20), 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 64<<10 })
@@ -422,7 +425,7 @@ func TestRealRatdPipeToPipeRatStops(t *testing.T) {
 			j.text)
 	}
 	expectMissing(t, local)
-	close(more)
+	letMore()
 	expectBrokenPipe(t, ended)
 	expectNothingLeft(t, tt.local)
 }

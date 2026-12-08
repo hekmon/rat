@@ -95,8 +95,9 @@ func TestRealRatdPipeFromPipe(t *testing.T) {
 	read, _ := readPipe(t, local, 0, nil)
 	more := make(chan struct{})
 	ended, firstWritten := startWriting(t, remote, content, 1<<20, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
-	close(more)
+	letMore()
 	if w := endedSoon(t, ended); w.err != nil || w.n != len(content) {
 		t.Fatalf("expected the command to write all of it, got %d bytes, %v", w.n, w.err)
 	}
@@ -213,6 +214,7 @@ func TestRealRatdPipeFromPipeCancelFlowing(t *testing.T) {
 	content := pipeFromPipeContent(1 << 20)
 	more := make(chan struct{})
 	ended, firstWritten := startWriting(t, remote, content, k, more)
+	letMore := releasing(t, more)
 	c := openCommand(t, filepath.Join(tt.local, "out.pipe"))
 	returnsSoon(t, "the first bytes of the command writing", firstWritten)
 	if data := c.readN(t, k); !bytes.Equal(data, content[:k]) {
@@ -229,7 +231,7 @@ func TestRealRatdPipeFromPipeCancelFlowing(t *testing.T) {
 		t.Errorf("expected the close told for both commands, got %v: %q, expected %q", isError, text, want)
 	}
 	waitUntil(t, "the end of the input of the command reading", func() bool { return c.state() == "end" })
-	close(more)
+	letMore()
 	expectBrokenPipe(t, ended)
 	expectNoPipe(t, remote)
 	expectNothingLeft(t, tt.local)
@@ -327,6 +329,7 @@ func TestRealRatdPipeFromPipeClosedByOther(t *testing.T) {
 	openPipeFromPipe(t, tr, remote)
 	more := make(chan struct{})
 	ended, _ := startWriting(t, remote, pipeFromPipeContent(1<<20), k, more)
+	letMore := releasing(t, more)
 	local := filepath.Join(tt.local, "out.pipe")
 	c := openCommand(t, local)
 	c.readN(t, k)
@@ -347,7 +350,7 @@ func TestRealRatdPipeFromPipeClosedByOther(t *testing.T) {
 		"command writing into it gets a broken pipe at its next write." {
 		t.Fatalf("expected the other client to close the portal, got %v, %v: %q", closed, err, text)
 	}
-	close(more)
+	letMore()
 	expectBrokenPipe(t, ended)
 	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
 	cause := "The portal at " + remote + " was closed, as asked: its pipe is deleted."
@@ -444,6 +447,7 @@ func TestRealRatdPipeFromPipeRatStops(t *testing.T) {
 	openPipeFromPipe(t, tr, remote)
 	more := make(chan struct{})
 	ended, _ := startWriting(t, remote, pipeFromPipeContent(1<<20), k, more)
+	letMore := releasing(t, more)
 	c := openCommand(t, filepath.Join(tt.local, "out.pipe"))
 	c.readN(t, k)
 	j := onlyJob(t, tr)
@@ -457,7 +461,7 @@ func TestRealRatdPipeFromPipeRatStops(t *testing.T) {
 	}
 	waitUntil(t, "the end of the input of the command reading", func() bool { return c.state() == "end" })
 	expectNoPipe(t, remote)
-	close(more)
+	letMore()
 	expectBrokenPipe(t, ended)
 	expectNothingLeft(t, tt.local)
 }
@@ -478,6 +482,7 @@ func TestRealRatdPipeFromPipeLinkLost(t *testing.T) {
 	openPipeFromPipe(t, tr, remote)
 	more := make(chan struct{})
 	ended, _ := startWriting(t, remote, pipeFromPipeContent(1<<20), k, more)
+	letMore := releasing(t, more)
 	c := openCommand(t, filepath.Join(tt.local, "out.pipe"))
 	c.readN(t, k)
 	relay.cut()
@@ -491,7 +496,7 @@ func TestRealRatdPipeFromPipeLinkLost(t *testing.T) {
 		t.Errorf("expected the portal told broken by the cut, got %v: %q", isError, text)
 	}
 	expectNoPipe(t, remote)
-	close(more)
+	letMore()
 	expectBrokenPipe(t, ended)
 	if state := c.state(); state != "waiting" {
 		t.Errorf("expected the command reading to wait, having seen no end, got %s", state)

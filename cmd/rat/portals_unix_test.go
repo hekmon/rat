@@ -69,12 +69,13 @@ func expectFIFO(t *testing.T, path string) {
 // Its write has no bound of its own, and nothing of the test ends it: it goes on as the portal
 // reads what is left of the pipe, and fails where the portal closes its end. The join below can
 // therefore expire while the goroutine is still inside that write, printing writes that never
-// ended after the failure that is the cause. What it cannot do is report after the test function
-// returned, which panics, and that rests on the order of the goroutine's steps rather than on the
-// join: the goroutine reports the open alone, before the write, and that report comes at least
-// joinMargin before the join can give up, the join starting no earlier than the goroutine and
-// waiting that much longer than it. The test completes only once the join returned, which runs on
-// the test's goroutine, so by then the goroutine has reported or never will.
+// ended after the failure that is the cause. What it cannot do is report once the test has
+// completed, cleanups included, which panics instead of failing, and that rests on the order of the
+// goroutine's steps rather than on the join: the goroutine reports the open alone, before the
+// write, and that report comes at least joinMargin before the join can give up, the join starting
+// no earlier than the goroutine and waiting that much longer than it. The test completes only once
+// the join returned, which runs on the test's goroutine, so by then the goroutine has reported or
+// never will.
 func writeInto(t *testing.T, path string, content []byte) <-chan error {
 	t.Helper()
 	done := make(chan error, 1)
@@ -310,9 +311,11 @@ func (f gatedFile) Read(p []byte) (int, error) {
 // Its reads have no bound of their own, and nothing of the test ends them: the program closes the
 // write end of the pipe as it stops, in a cleanup registered before this helper's and so run after
 // it. That is why the goroutine reading reports nothing itself, whatever it meets: a report of its
-// own could come after the test function returned, which panics. It records what it met, and the
-// cleanup below, which runs on the test's goroutine, closes the read end first, so that a read
-// waiting there ends then and there, joins the goroutine and reports what it recorded.
+// own could come once the test has completed, cleanups included, which panics instead of failing.
+// It records what it met, and the cleanup below, which runs on the test's goroutine, closes the
+// read end first, joins the goroutine and reports what it recorded. Closing that end ends a read
+// waiting in the kernel where a pipe opened this way is polled, which is Linux and not macOS: there
+// the read waits on, and the join gives up and reports that instead.
 func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-chan []byte, <-chan struct{}) {
 	t.Helper()
 	read, firstRead := make(chan []byte, 1), make(chan struct{})
@@ -527,11 +530,12 @@ func TestRealRatdPipeUploadCancel(t *testing.T) {
 	tt.expect(t, uploadTool, args, false, "The portal is open: ")
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	tt.expect(t, uploadTool, args, false, "")
 	args["cancel"] = true
 	text := tt.expect(t, uploadTool, args, false, "Closed the portal from in.bin to "+pipe+" after ")
-	close(more)
+	letMore()
 	data := received(t, read)
 	if !strings.Contains(text, " of 64 MiB sent. Closed the portal at "+pipe+": the pipe is deleted. A command still "+
 		"reading it saw the end of its input after "+sizeText(int64(len(data)))+", which is not the whole stream: stop "+
@@ -712,6 +716,7 @@ func TestRealRatdPipeUploadCancelDropped(t *testing.T) {
 	}
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -723,7 +728,7 @@ func TestRealRatdPipeUploadCancelDropped(t *testing.T) {
 	// dropped: told not called
 	_, _, _ = tr.call(canceled, uploadTool, raw)
 	text, isError := callTold(t, tr, context.Background(), uploadTool, args)
-	close(more)
+	letMore()
 	data := received(t, read)
 	if isError || !strings.HasPrefix(text, "Closed the portal from in.bin to "+pipe+" after ") ||
 		!strings.Contains(text, " of 64 MiB sent. Closed the portal at "+pipe+": the pipe is deleted. A command still "+
@@ -776,6 +781,9 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 	t.Cleanup(func() { preparing = hook })
 	tt := startRatdTransfers(t, "test-rat-piperace")
 	tr := inProcess(t, tt, tt.local)
+	// released once rat is started, so that this cleanup runs before the stop of rat, which is what
+	// joins the hook and waits for it with no bound of its own
+	release := releasing(t, hold)
 	pipe := filepath.Join(tt.remote, "in.pipe")
 	kept := randomFile(t, pipe, 10, 0o644)
 	randomFile(t, filepath.Join(tt.local, "in.bin"), 1<<20, 0o644)
@@ -795,7 +803,7 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 		answer <- [2]any{text, isError}
 	}()
 	waitUntil(t, "the cancel asked", j.cancelWasAsked)
-	close(hold)
+	release()
 	got := cameSoon(t, stepBound, "the answer of the cancel", answer)
 	if text := got[0].(string); !got[1].(bool) || !strings.HasPrefix(text, pipe+" exists: a portal makes its pipe "+
 		"itself") || strings.Contains(text, "Closed") || strings.Contains(text, "too late") {
@@ -966,6 +974,7 @@ func TestRealRatdPipeUploadLinkLost(t *testing.T) {
 	}
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	relay.cut()
 	text, isError := callTold(t, cut, context.Background(), uploadTool, args)
@@ -976,7 +985,7 @@ func TestRealRatdPipeUploadLinkLost(t *testing.T) {
 	}
 	// ratd sees the cut as it reads the body, once the command reads on: it holds the portal then,
 	// its pipe deleted
-	close(more)
+	letMore()
 	expectNoPipe(t, pipe)
 	select {
 	case data := <-read:

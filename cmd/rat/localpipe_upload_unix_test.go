@@ -47,10 +47,12 @@ type written struct {
 // Its writes have no bound of their own, and nothing of the test ends them: the program closes the
 // read end of the pipe as it stops, in a cleanup registered before this helper's and so run after
 // it. That is why the goroutine writing reports nothing itself, whatever it meets: a report of its
-// own could come after the test function returned, which panics. It records what it met, and the
-// cleanup below, which runs on the test's goroutine, closes the write end first, so that a write
-// waiting there ends then and there, joins the goroutine and reports what it recorded. The errors
-// of the writes travel on the channel returned, for the test to assert on.
+// own could come once the test has completed, cleanups included, which panics instead of failing.
+// It records what it met, and the cleanup below, which runs on the test's goroutine, closes the
+// write end first, joins the goroutine and reports what it recorded. Closing that end ends a write
+// waiting in the kernel where a pipe opened this way is polled, which is Linux and not macOS: there
+// the write waits on, and the join gives up and reports that instead. The errors of the writes
+// travel on the channel returned, for the test to assert on.
 func startWriting(t *testing.T, path string, content []byte, first int, more <-chan struct{}) (<-chan written,
 	<-chan struct{}) {
 	t.Helper()
@@ -247,6 +249,7 @@ func TestRealRatdUploadFromPipe(t *testing.T) {
 	}
 	more := make(chan struct{})
 	ended, firstWritten := startWriting(t, pipe, content, 1<<20, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 1<<20 })
@@ -255,7 +258,7 @@ func TestRealRatdUploadFromPipe(t *testing.T) {
 		strings.Contains(text, " of ") || strings.Contains(text, " left") {
 		t.Errorf("expected the bytes read told, with no total nor time left, got %q", text)
 	}
-	close(more)
+	letMore()
 	if w := endedSoon(t, ended); w.err != nil || w.n != len(content) {
 		t.Fatalf("expected the command to write all of it, got %d bytes, %v", w.n, w.err)
 	}
@@ -451,11 +454,12 @@ func TestRealRatdUploadFromPipeCancelWriting(t *testing.T) {
 	openUploadPipe(t, tr, remote, nil)
 	more := make(chan struct{})
 	ended, firstWritten := startWriting(t, filepath.Join(tt.local, "in.pipe"), make([]byte, 1<<20), 256<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 256<<10 })
 	text, isError := callTold(t, tr, context.Background(), uploadTool, uploadPipeArgs(remote, map[string]any{"cancel": true}))
-	close(more)
+	letMore()
 	if want := "Closed the portal from in.pipe to " + remote + ": the pipe is deleted, and " + remote + " is as it " +
 		"was. The command writing into it gets a broken pipe at its next write, after 256 KiB read from it."; isError ||
 		!strings.HasPrefix(text, want) {
@@ -505,6 +509,7 @@ func TestRealRatdUploadFromPipeRatStops(t *testing.T) {
 	more := make(chan struct{})
 	pipe := filepath.Join(tt.local, "in.pipe")
 	ended, firstWritten := startWriting(t, pipe, make([]byte, 1<<20), 64<<10, more)
+	letMore := releasing(t, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 64<<10 })
@@ -512,7 +517,7 @@ func TestRealRatdUploadFromPipeRatStops(t *testing.T) {
 	go func() { tr.close(); close(stopped) }()
 	returnsSoon(t, "rat stopping", stopped)
 	expectMissing(t, pipe)
-	close(more)
+	letMore()
 	expectBrokenPipe(t, ended)
 	expectNothingLeft(t, tt.local)
 }
@@ -855,6 +860,7 @@ func TestUploadFromPipeCancelOtherReaders(t *testing.T) {
 		openUploadPipe(t, tr, "/remote/dst.bin", nil)
 		more := make(chan struct{})
 		ended, firstWritten := startWriting(t, local, make([]byte, 64<<10), 16<<10, more)
+		letMore := releasing(t, more)
 		returnsSoon(t, "the first bytes of the command", firstWritten)
 		j := onlyJob(t, tr)
 		waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 16<<10 })
@@ -867,7 +873,7 @@ func TestUploadFromPipeCancelOtherReaders(t *testing.T) {
 		}
 		// the other commands gone, the command writing gets the broken pipe told
 		stop()
-		close(more)
+		letMore()
 		expectBrokenPipe(t, ended)
 		expectNothingLeft(t, tr.dir)
 	}
