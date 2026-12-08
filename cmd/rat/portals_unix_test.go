@@ -59,11 +59,29 @@ func expectFIFO(t *testing.T, path string) {
 }
 
 // writeInto writes content into the pipe at path and closes it, as a command redirected into it
-// does, in the background; the returned channel tells the error of the writes.
-func writeInto(path string, content []byte) <-chan error {
+// does, in the background; the returned channel tells the error of the writes. Its open waits for
+// the portal to open the other end of the pipe, and is bounded: nothing else ends it, and the
+// goroutine it runs on is joined before the test completes, a failure reported after that
+// panicking.
+func writeInto(t *testing.T, path string, content []byte) <-chan error {
+	t.Helper()
 	done := make(chan error, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() { released(t, "the writes into the pipe "+path+" ending", finished) })
 	go func() {
-		w, err := os.OpenFile(path, os.O_WRONLY, 0)
+		defer close(finished)
+		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
+		// result is read only once it ended
+		var w *os.File
+		var err error
+		opened := make(chan struct{})
+		go func() {
+			defer close(opened)
+			w, err = os.OpenFile(path, os.O_WRONLY, 0)
+		}()
+		if !released(t, "the portal opening its end of the pipe "+path, opened) {
+			return
+		}
 		if err != nil {
 			done <- err
 			return
@@ -89,10 +107,10 @@ func TestRealRatdPortal(t *testing.T) {
 		"terminals, and what a command writes into it is copied to out.tar. Start that command in a terminal")
 	expectFIFO(t, pipe)
 	content := randomFile(t, filepath.Join(t.TempDir(), "src"), 2<<20, 0o644)
-	written := writeInto(pipe, content)
+	written := writeInto(t, pipe, content)
 	tt.expect(t, downloadTool, args, false, "Downloaded what was written into "+pipe+" to out.tar (2 MiB): created. "+
 		"The command writing closed its end of the pipe: its exit status tells whether that was all.")
-	if err := <-written; err != nil {
+	if err := cameSoon(t, "the command writing into "+pipe+" ending", written); err != nil {
 		t.Error(err)
 	}
 	expectContent(t, filepath.Join(tt.local, "out.tar"), content, 0o600&^umask())
@@ -133,7 +151,16 @@ func TestRealRatdPortalCancel(t *testing.T) {
 	pipe := filepath.Join(tt.remote, "out.pipe")
 	args := map[string]any{"remote_path": pipe, "local_path": "out.tar", "remote_pipe": true}
 	tt.expect(t, downloadTool, args, false, "The portal is open: ")
-	w, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+	// in a goroutine: an open of a pipe for writing waits for the portal to open its end, and takes
+	// no bound of its own
+	var w *os.File
+	var err error
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		w, err = os.OpenFile(pipe, os.O_WRONLY, 0)
+	}()
+	returnsSoon(t, "the portal opening its end of the pipe "+pipe, opened)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,22 +251,45 @@ func aliceClient(t *testing.T, tt *transferTest) *http.Client {
 // happens before any byte of it is sent.
 type gatedFile struct {
 	*os.File
+	// t is the test the file is read for, for the read to fail it from the goroutine of rat it runs
+	// on
+	t    *testing.T
 	gate chan struct{}
 }
 
 func (f gatedFile) Read(p []byte) (int, error) {
-	<-f.gate
+	// rat reads the file: the failure of a gate never opened is reported here, and the read gives
+	// up, which ends the upload rather than hold a goroutine of rat for the rest of the test
+	if !released(f.t, "the test opening the gate of the file uploaded", f.gate) {
+		return 0, errors.New("the gate of the file was never opened")
+	}
 	return f.File.Read(p)
 }
 
 // readPipe opens the pipe at path for reading, as a command reading it (tar -x < PIPE), in the
 // background, reads first bytes of it, then, once more is closed, the rest; the returned channel
-// tells what it read once the input ended. Without first, it reads it whole.
+// tells what it read once the input ended. Without first, it reads it whole. Its open, which waits
+// for a writer, and its wait on more are bounded: neither ends on its own, and the goroutine they
+// run on is joined before the test completes, a failure reported after that panicking.
 func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-chan []byte, <-chan struct{}) {
 	t.Helper()
 	read, firstRead := make(chan []byte, 1), make(chan struct{})
+	finished := make(chan struct{})
+	t.Cleanup(func() { released(t, "the command reading the pipe "+path+" ending", finished) })
 	go func() {
-		r, err := os.Open(path)
+		defer close(finished)
+		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
+		// result is read only once it ended
+		var r *os.File
+		var err error
+		opened := make(chan struct{})
+		go func() {
+			defer close(opened)
+			r, err = os.Open(path)
+		}()
+		if !released(t, "a writer opening the pipe "+path, opened) {
+			return
+		}
 		if err != nil {
 			t.Error(err)
 			close(firstRead)
@@ -253,7 +303,9 @@ func readPipe(t *testing.T, path string, first int, more <-chan struct{}) (<-cha
 		}
 		close(firstRead)
 		if more != nil {
-			<-more
+			if !released(t, "the test letting the command read the rest of the pipe "+path, more) {
+				return
+			}
 		}
 		rest, err := io.ReadAll(r)
 		if err != nil {
@@ -290,7 +342,11 @@ func TestRealRatdPipeUploadReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	src := gatedFile{File: file, gate: make(chan struct{})}
+	src := gatedFile{File: file, t: t, gate: make(chan struct{})}
+	// opened whatever the test does, and once: a read of rat held at the gate would otherwise report
+	// the gate never opened long after the test ended
+	openGate := sync.OnceFunc(func() { close(src.gate) })
+	defer openGate()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	up, err := connect.StartPipeUpload(ctx, aliceClient(t, tt), tt.addr, src, pipe)
@@ -303,7 +359,7 @@ func TestRealRatdPipeUploadReady(t *testing.T) {
 	}
 	expectFIFO(t, pipe)
 	read, _ := readPipe(t, pipe, 0, nil)
-	close(src.gate)
+	openGate()
 	if n, err := up.Wait(); err != nil || n != int64(len(content)) {
 		t.Errorf("expected the portal done, the file sent whole, got %d, %v", n, err)
 	}
@@ -345,14 +401,23 @@ func TestRealRatdPipeUploadStopped(t *testing.T) {
 	randomFile(t, filepath.Join(tt.local, "in.bin"), 64<<20, 0o644)
 	args := map[string]any{"local_path": "in.bin", "remote_path": pipe, "remote_pipe": true}
 	tt.expect(t, uploadTool, args, false, "The portal is open: ")
-	r, err := os.Open(pipe)
+	// in a goroutine: the open waits for the portal to open its end of the pipe, the read for the
+	// bytes it writes, and neither takes a bound of its own
+	var err error
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		var r *os.File
+		if r, err = os.Open(pipe); err != nil {
+			return
+		}
+		_, err = io.ReadFull(r, make([]byte, 64<<10))
+		_ = r.Close()
+	}()
+	returnsSoon(t, "a command reading the first bytes of the pipe "+pipe+" and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.ReadFull(r, make([]byte, 64<<10)); err != nil {
-		t.Fatal(err)
-	}
-	_ = r.Close()
 	text := tt.expect(t, uploadTool, args, true, "The portal from in.bin to "+pipe+" ended after ")
 	if !strings.Contains(text, " of 64 MiB sent: The command reading "+pipe+" left before the end of the stream, "+
 		"after ") || !strings.Contains(text, " were written into the pipe: read why in its terminal. The pipe is "+
@@ -375,7 +440,7 @@ func TestRealRatdPipeUploadCancel(t *testing.T) {
 	tt.expect(t, uploadTool, args, false, "The portal is open: ")
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
-	<-firstRead
+	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	tt.expect(t, uploadTool, args, false, "")
 	args["cancel"] = true
 	text := tt.expect(t, uploadTool, args, false, "Closed the portal from in.bin to "+pipe+" after ")
@@ -419,10 +484,19 @@ func TestRealRatdPipeUploadCancelWithoutJob(t *testing.T) {
 	tt.expect(t, uploadTool, args, false, "Closed the portal at "+pipe+": the pipe is deleted. No command had opened "+
 		"it.")
 	expectNoPipe(t, pipe)
+	// in a goroutine: the wait on the portal of the other client ends with the trailer ratd writes,
+	// and its context, cancelled by a cancel alone, bounds it nowhere
+	var waitErr error
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		_, waitErr = up.Wait()
+	}()
+	returnsSoon(t, "the portal of the other client ending", waited)
 	var refused *connect.Refusal
-	if _, err := up.Wait(); !errors.As(err, &refused) || refused.Status != http.StatusOK ||
+	if !errors.As(waitErr, &refused) || refused.Status != http.StatusOK ||
 		refused.Text != "Closed the portal at "+pipe+": the pipe is deleted. No command had opened it." {
-		t.Errorf("expected the portal told closed in its trailer, got %v", err)
+		t.Errorf("expected the portal told closed in its trailer, got %v", waitErr)
 	}
 }
 
@@ -536,7 +610,7 @@ func TestRealRatdPipeUploadCancelDropped(t *testing.T) {
 	}
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
-	<-firstRead
+	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	cancelArgs := map[string]any{"local_path": "in.bin", "remote_path": pipe, "remote_pipe": true, "cancel": true}
@@ -580,7 +654,7 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 	hook := preparing
 	preparing = func(transferRequest) {
 		close(entered)
-		<-hold
+		released(t, "the test releasing the local side of the upload", hold)
 	}
 	t.Cleanup(func() { preparing = hook })
 	tt := startRatdTransfers(t, "test-rat-piperace")
@@ -595,7 +669,7 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 	}
 	// the call starting the job, whose answer is dropped
 	go func() { _, _, _ = tr.call(context.Background(), uploadTool, raw) }()
-	<-entered
+	returnsSoon(t, "the local side of the upload reached", entered)
 	j := onlyJob(t, tr)
 	args["cancel"] = true
 	answer := make(chan [2]any, 1)
@@ -605,7 +679,7 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 	}()
 	waitUntil(t, "the cancel asked", j.cancelWasAsked)
 	close(hold)
-	got := <-answer
+	got := cameSoon(t, "the answer of the cancel", answer)
 	if text := got[0].(string); !got[1].(bool) || !strings.HasPrefix(text, pipe+" exists: a portal makes its pipe "+
 		"itself") || strings.Contains(text, "Closed") || strings.Contains(text, "too late") {
 		t.Errorf("expected the refusal told as it is, got %v: %q", got[1], text)
@@ -666,11 +740,12 @@ func TestRealRatdPortalEndedBeforeReadyTold(t *testing.T) {
 		// dropped: told not called
 		_, _, _ = tr.call(canceled, downloadTool, raw)
 		j := onlyJob(t, tr)
-		<-j.ready
-		if err := <-writeInto(pipe, []byte("data")); err != nil {
+		returnsSoon(t, "the portal opening", j.ready)
+		if err := cameSoon(t, "the command writing into "+pipe+" ending",
+			writeInto(t, pipe, []byte("data"))); err != nil {
 			t.Fatal(err)
 		}
-		<-j.done
+		returnsSoon(t, "the portal ending", j.done)
 		if text, isError := callTold(t, tr, context.Background(), downloadTool, args); isError ||
 			!strings.HasPrefix(text, "Downloaded what was written into "+pipe+" to "+local+" (4 B): created.") {
 			t.Fatalf("expected the outcome told, got %v: %q", isError, text)
@@ -690,10 +765,10 @@ func TestRealRatdPortalCanceledWhole(t *testing.T) {
 	pipe := filepath.Join(tt.remote, "out.pipe")
 	args := map[string]any{"remote_path": pipe, "local_path": "out.tar", "remote_pipe": true}
 	tt.expect(t, downloadTool, args, false, "The portal is open: ")
-	written := writeInto(pipe, []byte("data"))
+	written := writeInto(t, pipe, []byte("data"))
 	tt.expect(t, downloadTool, args, false, "Closed the portal from "+pipe+" to out.tar after 4 B: out.tar is as it "+
 		"was.")
-	if err := <-written; err != nil {
+	if err := cameSoon(t, "the command writing into "+pipe+" ending", written); err != nil {
 		t.Error(err)
 	}
 	if _, err := os.Lstat(filepath.Join(tt.local, "out.tar")); err == nil {
@@ -774,7 +849,7 @@ func TestRealRatdPipeUploadLinkLost(t *testing.T) {
 	}
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
-	<-firstRead
+	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	relay.cut()
 	text, isError := callTold(t, cut, context.Background(), uploadTool, args)
 	if !isError || !strings.HasPrefix(text, "The portal from in.bin to "+pipe+" was cut after ") ||

@@ -40,7 +40,7 @@ func TestRealRatdCancelFindsCutNotTold(t *testing.T) {
 	}
 	j := onlyJob(t, cut)
 	relay.cut()
-	<-j.done
+	returnsSoon(t, "the portal ending with the cut", j.done)
 	args["cancel"] = true
 	text, isError := callTold(t, cut, context.Background(), uploadTool, args)
 	if !isError || !strings.Contains(text, "was cut") || !strings.Contains(text, "again with cancel to close the portal") ||

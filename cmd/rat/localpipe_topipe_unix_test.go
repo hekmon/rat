@@ -90,7 +90,7 @@ func TestRealRatdPipeToPipe(t *testing.T) {
 	}
 	read, _ := readPipe(t, remote, 0, nil)
 	more := make(chan struct{})
-	ended, firstWritten := startWriting(local, content, 1<<20, more)
+	ended, firstWritten := startWriting(t, local, content, 1<<20, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	close(more)
 	if w := endedSoon(t, ended); w.err != nil || w.n != len(content) {
@@ -118,7 +118,7 @@ func TestRealRatdPipeToPipeEmpty(t *testing.T) {
 	remote := filepath.Join(tt.remote, "out.pipe")
 	openPipeToPipe(t, tr, remote)
 	read, _ := readPipe(t, remote, 0, nil)
-	ended, _ := startWriting(filepath.Join(tt.local, "in.pipe"), nil, 0, nil)
+	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), nil, 0, nil)
 	if w := endedSoon(t, ended); w.err != nil {
 		t.Fatal(w.err)
 	}
@@ -218,7 +218,7 @@ func TestRealRatdPipeToPipeCancelFlowing(t *testing.T) {
 	}
 	moreRead, moreWritten := make(chan struct{}), make(chan struct{})
 	read, firstRead := readPipe(t, remote, 16<<10, moreRead)
-	ended, firstWritten := startWriting(filepath.Join(tt.local, "in.pipe"), content, 128<<10, moreWritten)
+	ended, firstWritten := startWriting(t, filepath.Join(tt.local, "in.pipe"), content, 128<<10, moreWritten)
 	returnsSoon(t, "the first bytes of the command writing", firstWritten)
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	j := onlyJob(t, tr)
@@ -251,15 +251,24 @@ func TestRealRatdPipeToPipeReaderLeaves(t *testing.T) {
 	tr := inProcess(t, tt, tt.local)
 	remote := filepath.Join(tt.remote, "out.pipe")
 	openPipeToPipe(t, tr, remote)
-	ended, _ := startWriting(filepath.Join(tt.local, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
-	r, err := os.Open(remote)
+	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
+	// in a goroutine: the open of the remote pipe waits for ratd to open its end, the read for the
+	// bytes it writes, and neither takes a bound of its own
+	var err error
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		var r *os.File
+		if r, err = os.Open(remote); err != nil {
+			return
+		}
+		_, err = io.ReadFull(r, make([]byte, 64<<10))
+		_ = r.Close()
+	}()
+	returnsSoon(t, "a command reading the first bytes of the pipe "+remote+" and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.ReadFull(r, make([]byte, 64<<10)); err != nil {
-		t.Fatal(err)
-	}
-	_ = r.Close()
 	expectBrokenPipe(t, ended)
 	text, isError := soonTold(t, tr, pipeToPipeArgs(remote, nil))
 	if !isError || !strings.HasPrefix(text, "The portal from in.pipe to "+remote+" ended after ") ||
@@ -298,15 +307,24 @@ func TestRealRatdPipeToPipeReaderLeavesUnwatched(t *testing.T) {
 	t.Cleanup(tr.close)
 	remote := filepath.Join(tt.remote, "out.pipe")
 	openPipeToPipe(t, tr, remote)
-	ended, _ := startWriting(filepath.Join(tt.local, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
-	r, err := os.Open(remote)
-	if err != nil {
-		t.Fatal(err)
+	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
+	// in a goroutine: the open of the remote pipe waits for ratd to open its end, the read for the
+	// bytes it writes, and neither takes a bound of its own
+	var readErr error
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		var r *os.File
+		if r, readErr = os.Open(remote); readErr != nil {
+			return
+		}
+		_, readErr = io.ReadFull(r, make([]byte, 64<<10))
+		_ = r.Close()
+	}()
+	returnsSoon(t, "a command reading the first bytes of the pipe "+remote+" and leaving", left)
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
-	if _, err := io.ReadFull(r, make([]byte, 64<<10)); err != nil {
-		t.Fatal(err)
-	}
-	_ = r.Close()
 	expectBrokenPipe(t, ended)
 	if text, isError := soonTold(t, tr, pipeToPipeArgs(remote, nil)); !isError || !strings.Contains(text, " sent: The "+
 		"command reading "+remote+" left before the end of the stream, after ") {
@@ -326,7 +344,7 @@ func TestRealRatdPipeToPipeSentBeforeReader(t *testing.T) {
 	openPipeToPipe(t, tr, remote)
 	shortWait(t, time.Second)
 	content := bytes.Repeat([]byte("stream"), 10<<10)
-	ended, _ := startWriting(filepath.Join(tt.local, "in.pipe"), content, len(content), nil)
+	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), content, len(content), nil)
 	if w := endedSoon(t, ended); w.err != nil {
 		t.Fatal(w.err)
 	}
@@ -381,7 +399,7 @@ func TestRealRatdPipeToPipeRatStops(t *testing.T) {
 	openPipeToPipe(t, tr, remote)
 	local := filepath.Join(tt.local, "in.pipe")
 	more := make(chan struct{})
-	ended, firstWritten := startWriting(local, make([]byte, 1<<20), 64<<10, more)
+	ended, firstWritten := startWriting(t, local, make([]byte, 1<<20), 64<<10, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 64<<10 })
@@ -469,7 +487,7 @@ func TestPipeToPipeCut(t *testing.T) {
 		close(release)
 		tr := pipeToPipeFake(t, release, 64<<10)
 		openPipeToPipe(t, tr, "/remote/out.pipe")
-		ended, _ := startWriting(filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
+		ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
 		expectBrokenPipe(t, ended)
 		text, isError := soonTold(t, tr, pipeToPipeArgs("/remote/out.pipe", nil))
 		if !isError || !strings.HasPrefix(text, "The portal from in.pipe to /remote/out.pipe was cut after ") ||

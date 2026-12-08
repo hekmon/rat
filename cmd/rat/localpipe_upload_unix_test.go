@@ -40,13 +40,33 @@ type written struct {
 // closes its end. The returned channels tell how it ended, and that its first bytes were written. A
 // write of Go into a pipe whose reader left fails with EPIPE, no signal being raised for a
 // descriptor other than stdout or stderr: the broken pipe of a command in a shell.
-func startWriting(path string, content []byte, first int, more <-chan struct{}) (<-chan written, <-chan struct{}) {
+//
+// Its open, which waits for a reader, and its wait on more are bounded: neither ends on its own,
+// and the goroutine they run on is joined before the test completes, a failure reported after that
+// panicking.
+func startWriting(t *testing.T, path string, content []byte, first int, more <-chan struct{}) (<-chan written,
+	<-chan struct{}) {
+	t.Helper()
 	ended, firstWritten := make(chan written, 1), make(chan struct{})
+	finished := make(chan struct{})
+	t.Cleanup(func() { released(t, "the command writing into the pipe "+path+" ending", finished) })
 	go func() {
+		defer close(finished)
 		var once sync.Once
 		firstDone := func() { once.Do(func() { close(firstWritten) }) }
 		defer firstDone()
-		w, err := os.OpenFile(path, os.O_WRONLY, 0)
+		// the open in a goroutine of its own: an open of a pipe takes no bound, and the write of its
+		// result is read only once it ended
+		var w *os.File
+		var err error
+		opened := make(chan struct{})
+		go func() {
+			defer close(opened)
+			w, err = os.OpenFile(path, os.O_WRONLY, 0)
+		}()
+		if !released(t, "a reader opening the pipe "+path, opened) {
+			return
+		}
 		if err != nil {
 			ended <- written{err: err}
 			return
@@ -54,8 +74,10 @@ func startWriting(path string, content []byte, first int, more <-chan struct{}) 
 		n, err := writePieces(w, content[:first])
 		firstDone()
 		if err == nil {
-			if more != nil {
-				<-more
+			if more != nil && !released(t, "the test letting the command write the rest into the pipe "+path, more) {
+				// its end closed all the same: a command reading waits for that to see the end of its input
+				_ = w.Close()
+				return
 			}
 			var rest int
 			rest, err = writePieces(w, content[first:])
@@ -173,7 +195,7 @@ func TestRealRatdUploadFromPipe(t *testing.T) {
 		content[i] = byte(i * 7)
 	}
 	more := make(chan struct{})
-	ended, firstWritten := startWriting(pipe, content, 1<<20, more)
+	ended, firstWritten := startWriting(t, pipe, content, 1<<20, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 1<<20 })
@@ -205,7 +227,7 @@ func TestRealRatdUploadFromPipeEmpty(t *testing.T) {
 	remote := filepath.Join(tt.remote, "empty.bin")
 	args := uploadPipeArgs(remote, nil)
 	tt.expect(t, uploadTool, args, false, "The portal is open: ")
-	ended, _ := startWriting(filepath.Join(tt.local, "in.pipe"), nil, 0, nil)
+	ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), nil, 0, nil)
 	if w := endedSoon(t, ended); w.err != nil {
 		t.Fatal(w.err)
 	}
@@ -231,7 +253,7 @@ func TestRealRatdUploadFromPipeOverwrite(t *testing.T) {
 		content := bytes.Repeat([]byte(tc.how), 10_000)
 		args := uploadPipeArgs(remote, tc.more)
 		tt.expect(t, uploadTool, args, false, "The portal is open: ")
-		ended, _ := startWriting(filepath.Join(tt.local, "in.pipe"), content, len(content), nil)
+		ended, _ := startWriting(t, filepath.Join(tt.local, "in.pipe"), content, len(content), nil)
 		if w := endedSoon(t, ended); w.err != nil {
 			t.Fatal(w.err)
 		}
@@ -320,7 +342,9 @@ func replacePipeAtOpening(t *testing.T, tr *transfers, content string) (open fun
 	var once sync.Once
 	open = func() { once.Do(func() { close(held) }) }
 	tr.pumpOpening = func(path string) {
-		<-held
+		if !released(t, "the test letting the pump open its end of the pipe", held) {
+			return
+		}
 		if err := os.Remove(path); err != nil {
 			t.Error(err)
 		}
@@ -369,7 +393,7 @@ func TestRealRatdUploadFromPipeCancelWriting(t *testing.T) {
 	remote := filepath.Join(tt.remote, "dst.bin")
 	openUploadPipe(t, tr, remote, nil)
 	more := make(chan struct{})
-	ended, firstWritten := startWriting(filepath.Join(tt.local, "in.pipe"), make([]byte, 1<<20), 256<<10, more)
+	ended, firstWritten := startWriting(t, filepath.Join(tt.local, "in.pipe"), make([]byte, 1<<20), 256<<10, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 256<<10 })
@@ -423,7 +447,7 @@ func TestRealRatdUploadFromPipeRatStops(t *testing.T) {
 	openUploadPipe(t, tr, remote, nil)
 	more := make(chan struct{})
 	pipe := filepath.Join(tt.local, "in.pipe")
-	ended, firstWritten := startWriting(pipe, make([]byte, 1<<20), 64<<10, more)
+	ended, firstWritten := startWriting(t, pipe, make([]byte, 1<<20), 64<<10, more)
 	returnsSoon(t, "the first bytes of the command", firstWritten)
 	j := onlyJob(t, tr)
 	waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 64<<10 })
@@ -494,7 +518,7 @@ func TestUploadFromPipeGoAhead(t *testing.T) {
 	})
 	args := uploadPipeArgs("/remote/dst.bin", nil)
 	dropped(t, tr, uploadTool, args)
-	<-asked
+	returnsSoon(t, "the request of the opening", asked)
 	text, _ := callTold(t, tr, context.Background(), uploadTool, args)
 	if !strings.HasPrefix(text, "Still opening the portal from in.pipe to /remote/dst.bin.") {
 		t.Errorf("expected the portal not told ready before the go-ahead, got %q", text)
@@ -551,7 +575,7 @@ func TestUploadFromPipeCut(t *testing.T) {
 		hangUp(w)
 	})
 	openUploadPipe(t, tr, "/remote/dst.bin", nil)
-	ended, _ := startWriting(filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
+	ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
 	expectBrokenPipe(t, ended)
 	expectCut(t, tr, "The copy of in.pipe to /remote/dst.bin was cut: ")
 }
@@ -564,7 +588,7 @@ func TestUploadFromPipeRefusedMidway(t *testing.T) {
 		noSpace(w)
 	})
 	openUploadPipe(t, tr, "/remote/dst.bin", nil)
-	ended, _ := startWriting(filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
+	ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
 	expectBrokenPipe(t, ended)
 	expectCut(t, tr, "Writing /remote/dst.bin failed: no space left on device. /remote/dst.bin is as it was.")
 }
@@ -591,7 +615,9 @@ func TestUploadFromPipeCutBeforeCommand(t *testing.T) {
 	hang := make(chan struct{})
 	tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusContinue)
-		<-hang
+		if !released(t, "the test releasing the upload gone ahead, to cut it", hang) {
+			return
+		}
 		hangUp(w)
 	})
 	// before the fake stops, which waits for its handler
@@ -619,7 +645,7 @@ func TestUploadFromPipeStalled(t *testing.T) {
 	})
 	t.Cleanup(func() { close(release) })
 	openUploadPipe(t, tr, "/remote/dst.bin", nil)
-	ended, _ := startWriting(filepath.Join(tr.dir, "in.pipe"), make([]byte, 256<<20), 256<<20, nil)
+	ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), make([]byte, 256<<20), 256<<20, nil)
 	j := onlyJob(t, tr)
 	// stalled: nothing more read from the pipe for a while
 	var last int64 = -1
@@ -671,7 +697,7 @@ func TestUploadFromPipeWholeThenFailed(t *testing.T) {
 				tc.answer(w)
 			})
 			openUploadPipe(t, tr, "/remote/dst.bin", nil)
-			ended, _ := startWriting(filepath.Join(tr.dir, "in.pipe"), make([]byte, 100<<10), 100<<10, nil)
+			ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), make([]byte, 100<<10), 100<<10, nil)
 			if w := endedSoon(t, ended); w.err != nil {
 				t.Fatal(w.err)
 			}
@@ -702,7 +728,7 @@ func TestUploadFromPipeCancelTooLate(t *testing.T) {
 		createdAnswer(w)
 	})
 	openUploadPipe(t, tr, "/remote/dst.bin", nil)
-	ended, _ := startWriting(filepath.Join(tr.dir, "in.pipe"), []byte("0123456789"), 10, nil)
+	ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), []byte("0123456789"), 10, nil)
 	if w := endedSoon(t, ended); w.err != nil {
 		t.Fatal(w.err)
 	}
@@ -767,7 +793,7 @@ func TestUploadFromPipeCancelOtherReaders(t *testing.T) {
 	for round := range 8 {
 		openUploadPipe(t, tr, "/remote/dst.bin", nil)
 		more := make(chan struct{})
-		ended, firstWritten := startWriting(local, make([]byte, 64<<10), 16<<10, more)
+		ended, firstWritten := startWriting(t, local, make([]byte, 64<<10), 16<<10, more)
 		returnsSoon(t, "the first bytes of the command", firstWritten)
 		j := onlyJob(t, tr)
 		waitUntil(t, "the first bytes read from the pipe", func() bool { return j.moved.Load() == 16<<10 })

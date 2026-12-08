@@ -42,7 +42,9 @@ func TestPortalCut(t *testing.T) {
 		w.Header().Set("Trailer", connect.HeaderError)
 		w.WriteHeader(http.StatusOK)
 		_ = http.NewResponseController(w).Flush()
-		<-release
+		if !released(t, "the test releasing the portal open, to cut it", release) {
+			return
+		}
 		_, _ = w.Write([]byte("begin"))
 		_ = http.NewResponseController(w).Flush()
 		panic(http.ErrAbortHandler)

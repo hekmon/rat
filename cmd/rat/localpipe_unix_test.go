@@ -214,7 +214,16 @@ func TestRealRatdLocalPipeCancelUnused(t *testing.T) {
 	args["cancel"] = true
 	tt.expect(t, downloadTool, args, false, "Closed the portal from "+remote+" to out.pipe: the pipe is deleted. No "+
 		"command had opened it.")
-	if _, err := os.Open(pipe); !errors.Is(err, fs.ErrNotExist) {
+	// in a goroutine: an open of a pipe still there would wait for a writer that can not come, where
+	// the open of a path where nothing is fails at once, which is what the test expects
+	var err error
+	opened := make(chan struct{})
+	go func() {
+		defer close(opened)
+		_, err = os.Open(pipe)
+	}()
+	returnsSoon(t, "the open of a command arriving after the cancel", opened)
+	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("expected a command arriving after told there is no such file, got %v", err)
 	}
 	expectNothingLeft(t, tt.local)
@@ -237,7 +246,7 @@ func TestRealRatdLocalPipeCancelStalled(t *testing.T) {
 	j := onlyJob(t, tr)
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, pipe, 64<<10, more)
-	<-firstRead
+	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	args["cancel"] = true
 	text, isError := callTold(t, tr, context.Background(), downloadTool, args)
 	close(more)
@@ -266,14 +275,23 @@ func TestRealRatdLocalPipeStopped(t *testing.T) {
 	pipe := filepath.Join(tt.local, "out.pipe")
 	args := map[string]any{"remote_path": remote, "local_path": "out.pipe", "local_pipe": true}
 	tt.expect(t, downloadTool, args, false, "The portal is open: ")
-	r, err := os.Open(pipe)
+	// in a goroutine: the open of the pipe waits for the pump of the portal to open its end, the read
+	// for the bytes it writes, and neither takes a bound of its own
+	var err error
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		var r *os.File
+		if r, err = os.Open(pipe); err != nil {
+			return
+		}
+		_, err = io.ReadFull(r, make([]byte, 64<<10))
+		_ = r.Close()
+	}()
+	returnsSoon(t, "a command reading the first bytes of the pipe out.pipe and leaving", left)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.ReadFull(r, make([]byte, 64<<10)); err != nil {
-		t.Fatal(err)
-	}
-	_ = r.Close()
 	text := tt.expect(t, downloadTool, args, true, "The command reading out.pipe left before the end of the stream, "+
 		"after ")
 	// the job may have ended before the call, which then tells how long ago
@@ -299,7 +317,7 @@ func TestRealRatdLocalPipeRatStops(t *testing.T) {
 	}
 	more := make(chan struct{})
 	read, firstRead := readPipe(t, filepath.Join(tt.local, "read.pipe"), 64<<10, more)
-	<-firstRead
+	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	stopped := make(chan struct{})
 	go func() { tr.close(); close(stopped) }()
 	returnsSoon(t, "rat stopping", stopped)
@@ -547,7 +565,7 @@ func TestLocalPipeWholeBeforeCommand(t *testing.T) {
 		t.Fatalf("expected the portal ready, got %q", text)
 	}
 	shortWait(t, 300*time.Millisecond)
-	<-served
+	returnsSoon(t, "the stream served whole", served)
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal from "+
 		"/remote/src.bin to out.pipe is open, and nothing came through yet.") {
 		t.Errorf("expected the portal still open, nothing read, got %q", text)
@@ -583,7 +601,7 @@ func TestLocalPipeCutBeforeCommand(t *testing.T) {
 		t.Fatalf("expected the portal ready, got %q", text)
 	}
 	shortWait(t, 300*time.Millisecond)
-	<-served
+	returnsSoon(t, "the stream served and cut", served)
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal from "+
 		"/remote/src.bin to out.pipe is open, and nothing came through yet.") {
 		t.Errorf("expected the portal still open, the cut unseen, got %q", text)
@@ -639,7 +657,7 @@ func holdPumpAtOpening(t *testing.T, tr *transfers) (reached chan struct{}, rele
 	release = sync.OnceFunc(func() { close(held) })
 	tr.pumpOpening = func(string) {
 		close(reached)
-		<-held
+		released(t, "the test letting the pump open its end of the pipe", held)
 	}
 	t.Cleanup(release)
 	return reached, release

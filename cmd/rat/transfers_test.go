@@ -46,6 +46,8 @@ const fakeChunk = 32 << 10
 // are those of ratd, which TestRealRatdAnswersAsFake checks, TestRealRatdEmptiesInPlaceAsFake
 // when a file written in place is emptied.
 type fakeTransfers struct {
+	// t is the test the fake serves, for a handler of it to fail the test from its own goroutine
+	t *testing.T
 	// mu guards the fields below
 	mu         sync.Mutex
 	requests   int
@@ -163,7 +165,9 @@ func (f *fakeTransfers) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if first && stall != nil {
-			<-stall
+			if !released(f.t, "the test releasing the upload stalled after its first chunk", stall) {
+				return
+			}
 		}
 		time.Sleep(pause)
 	}
@@ -286,7 +290,9 @@ func (f *fakeTransfers) download(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 		if off == 0 && stall != nil {
-			<-stall
+			if !released(f.t, "the test releasing the download stalled after its first chunk", stall) {
+				return
+			}
 		}
 		time.Sleep(pause)
 	}
@@ -324,7 +330,7 @@ func startTransfers(t *testing.T) *transferTest {
 func startTransfersAt(t *testing.T, local string) *transferTest {
 	t.Helper()
 	bundle := newBundle(t)
-	fake := &fakeTransfers{}
+	fake := &fakeTransfers{t: t}
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", newMCPServer().handler)
 	mux.HandleFunc("POST "+connect.UploadPath, fake.upload)
@@ -439,6 +445,51 @@ func shortWait(t *testing.T, wait time.Duration) {
 	saved := transferWait
 	transferWait = wait
 	t.Cleanup(func() { transferWait = saved })
+}
+
+// stepBound is how long a test of the transfers, the portals and the pipes waits for a step that
+// blocks: a channel a handler of the fake ratd or a goroutine of the test sends on, the other end
+// of a pipe being opened, the bytes a command reads from one. None of those steps ends on its own,
+// so a release that never comes leaves the test waiting until the test binary's own timeout, where
+// the run says only that something never came, minutes later and naming nothing it expected. It is
+// the bound returnsSoon gives a step of a local pipe and exchangeBound an answer of rat, far above
+// the slowest release these tests wait for, which takes about two seconds.
+const stepBound = 10 * time.Second
+
+// cameSoon returns what was sent on ch, failing the test unless something is sent within
+// stepBound, what naming the release that never came. For the test's own goroutine: a step that
+// blocks on another one gives up with released instead, t.Fatalf being forbidden there. It is
+// returnsSoon for a channel carrying a value, and for the test files of the transfers and the
+// portals that build on every system, returnsSoon living in a file of Unix alone.
+func cameSoon[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(stepBound):
+		t.Fatalf("%s did not happen within %s", what, stepBound)
+		var none T
+		return none
+	}
+}
+
+// released waits for ch, which a line of the test body closes, from a goroutine the test started,
+// a handler of the fake ratd or a goroutine of rat running a hook of the test: it reports whether
+// ch was closed within stepBound, and fails the test naming what the test body was to do when it
+// was not, for the caller to end then. A failure off the test's goroutine is reported with
+// t.Errorf, never t.Fatalf, which the testing package forbids there; and the caller ending is what
+// keeps the report inside the test, a step left blocked reporting nothing at all, or reporting
+// after the test completed, which panics. Whoever starts such a step joins it before the test
+// completes, with released again in a cleanup where nothing else does.
+func released(t *testing.T, what string, ch <-chan struct{}) bool {
+	t.Helper()
+	select {
+	case <-ch:
+		return true
+	case <-time.After(stepBound):
+		t.Errorf("%s did not happen within %s", what, stepBound)
+		return false
+	}
 }
 
 // TestTransferTools guards the tools rat offers: none of its own without a transfers directory;
@@ -1622,7 +1673,7 @@ func holdFirst(t *testing.T, names ...string) map[string]func() {
 		delete(holds, filepath.Base(q.destination()))
 		mu.Unlock()
 		if hold != nil {
-			<-hold
+			released(t, "the test releasing the local side of the transfer to "+q.destination(), hold)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -1881,7 +1932,7 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 			case entered <- struct{}{}:
 			default:
 			}
-			<-held
+			released(t, "the test releasing the local side of the download to exists.bin", held)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -1895,7 +1946,7 @@ func TestTransferCancelDuringPrepare(t *testing.T) {
 	go func() {
 		_, _ = tt.session.CallTool(context.Background(), &mcp.CallToolParams{Name: downloadTool, Arguments: args})
 	}()
-	<-entered
+	cameSoon(t, "the local side of the download to exists.bin reached", entered)
 	// the cancel asked while the local side is held, released then
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -1928,7 +1979,7 @@ func TestTransferPrepareHeld(t *testing.T) {
 			case entered <- struct{}{}:
 			default:
 			}
-			<-held
+			released(t, "the test releasing the local side of the download to held.bin", held)
 		}
 	}
 	t.Cleanup(func() { preparing = hook })
@@ -1952,7 +2003,7 @@ func TestTransferPrepareHeld(t *testing.T) {
 			done <- text.Text
 		}
 	}()
-	<-entered
+	cameSoon(t, "the local side of the download to held.bin reached", entered)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if text, isError := tt.callContext(t, ctx, downloadTool, map[string]any{"remote_path": remote,

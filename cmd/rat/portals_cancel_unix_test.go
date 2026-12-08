@@ -94,7 +94,7 @@ func TestPortalNotToldReadyOnceCancelAsked(t *testing.T) {
 	args := map[string]any{"remote_path": "/remote/out.pipe", "local_path": "out.tar", "remote_pipe": true}
 	dropped(t, tr, downloadTool, args)
 	j := onlyJob(t, tr)
-	<-j.ready
+	returnsSoon(t, "the portal opening", j.ready)
 	cancelArgs := map[string]any{"remote_path": "/remote/out.pipe", "local_path": "out.tar", "remote_pipe": true,
 		"cancel": true}
 	for range 2 {
@@ -467,7 +467,7 @@ func TestPortalCancelOpeningAnswered(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("ratd was never asked to close the portal")
 	}
-	if text := <-canceled; !strings.Contains(text, "still ending") {
+	if text := cameSoon(t, "the answer of the cancel", canceled); !strings.Contains(text, "still ending") {
 		t.Errorf("expected the cancel told still ending while ratd does not answer the close, got %q", text)
 	}
 	// ratd slower than transferWait after the cancel was asked: the link must not be cut meanwhile.
