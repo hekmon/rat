@@ -20,8 +20,8 @@ import (
 )
 
 // transfersFlag is the flag offering the file transfers, rat's own: they copy files between the
-// machine of the harness and one machine, so they are not offered with a file naming several
-// servers, where a transfer would have to name the server it copies to.
+// machine of the harness and the machine of a ratd, in both modes, a call of the file mode naming
+// the server it copies to or from as every other call does there.
 const transfersFlag = "transfers-dir"
 
 func main() {
@@ -61,15 +61,11 @@ func command(stdin io.Reader, stdout, logs io.Writer) *cli.Command {
 			if err != nil {
 				return err
 			}
-			if target == nil && cmd.IsSet(transfersFlag) {
-				return fmt.Errorf("%w: --%s copies files to and from one machine, not with --%s", flags.ErrCombination,
-					transfersFlag, flags.ServersFlag)
-			}
 			logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: level}))
 			ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
 			defer stop()
 			if target == nil {
-				return runServers(ctx, logger, file, stdin, stdout)
+				return runServers(ctx, logger, file, cmd.String(transfersFlag), stdin, stdout)
 			}
 			return run(ctx, logger, *target, cmd.String(transfersFlag), stdin, stdout)
 		},

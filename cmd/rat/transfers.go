@@ -29,12 +29,19 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/hekmon/cunits/v3"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // The file transfers of rat copy files by path between the transfers directory, on the machine
 // of the harness, and the machine of ratd, their bytes never reaching a model: rat offers
 // upload_file and download_file when started with --transfers-dir, and runs them itself, over
 // the transfer endpoints of ratd (see package connect). See File transfers in the README.
+//
+// Both modes of rat offer them: the relay against the one ratd it reaches, whose calls name no
+// server, the bridge against every server of its file, each call naming the one it copies to or
+// from (see servers.go). One transfers serves them all, holding one target per server and one job
+// map for every transfers directory: the directory is one whatever the server, so a local path
+// names one file, and two transfers of two servers meeting at it must see each other (see join).
 
 // Names of the tools of rat, declared with those of ratd, which its copy hints name.
 const (
@@ -147,7 +154,11 @@ type toolDefinition struct {
 
 // transferRequest is a call of a transfer tool.
 type transferRequest struct {
-	tool              string
+	tool string
+	// server is the server the call named, one of those the transfers reach (see transfers.at), and
+	// empty in the single mode, whose calls name none: a job records it, which is what lets a
+	// refusal tell which server holds a destination or a pipe (see join)
+	server            string
 	local, remote     string
 	overwrite, cancel bool
 	// inPlace writes an upload into the file it replaces (connect.UploadOptions)
@@ -194,15 +205,52 @@ func (q transferRequest) destination() string {
 }
 
 // key identifies the transfer of the request: its destination, which one transfer at a time
-// writes, its paths cleaned as they were read (see request).
+// writes, its paths cleaned as they were read (see request), and, for an upload, the server it
+// writes to.
+//
+// The two tools are keyed asymmetrically because a destination is a file on one machine or on the
+// other. An upload writes a remote path: the same path on two servers is two files, which two
+// calls must both reach, so the server is part of the key and the two are two jobs. A download
+// writes a local path: the same path is one file whatever the server, the transfers directory
+// being one for every server, so the key is that path alone and the second call is refused rather
+// than left to write the same file (see join).
 func (q transferRequest) key() string {
+	if q.upload() {
+		return q.tool + "\x00" + q.server + "\x00" + q.destination()
+	}
 	return q.tool + "\x00" + q.destination()
 }
 
-// cleanRemote returns remote, a path of ratd's machine, lexically clean, its ~ kept: with path,
-// not filepath, for a path of that machine, rat running on Windows too. Its spellings (a doubled
-// slash, a dot, a parent) then make one transfer; what ~ stands for, and the links of that
-// machine, rat can not know, ~/x and its absolute path staying two. A relative path is left as it
+// sameCopy tells whether other is the copy the request is, both having been found by one key: the
+// same source, to or from the same server. The key already holds the tool and the destination, and
+// the server of an upload (see key); for a download, two servers meeting at one local path are
+// told apart here.
+func (q transferRequest) sameCopy(other transferRequest) bool {
+	return q.source() == other.source() && q.server == other.server
+}
+
+// onServer names the server of the request, after a path of it, in a text of rat: nothing in the
+// single mode, which reaches one ratd and whose calls name no server.
+func (q transferRequest) onServer() string {
+	if q.server == "" {
+		return ""
+	}
+	return " on " + q.server
+}
+
+// andItsServer adds the server of a job to the paths a call is told to use to reach it again:
+// nothing in the single mode, where the paths alone name a transfer.
+func (q transferRequest) andItsServer() string {
+	if q.server == "" {
+		return ""
+	}
+	return " and that server"
+}
+
+// cleanRemote returns remote, a path of ratd's machine, lexically clean, its ~ kept: with path, not filepath, for a
+// path of that machine, rat running on Windows too. Its spellings (a doubled slash, a dot, a parent) then make one
+// transfer of a server; what ~ stands for, and the links of that machine, rat can not know, ~/x and its absolute path
+// staying two, as the same path on two servers names two files and makes two transfers. A relative path is left as it
 // is, for ratd to refuse: cleaned, ./~/x would become ~/x, which ratd reads as its home.
 func cleanRemote(remote string) string {
 	if rest, ok := strings.CutPrefix(remote, "~/"); ok {
@@ -216,16 +264,29 @@ func cleanRemote(remote string) string {
 	return remote
 }
 
-// transfers runs the file transfers of rat. Each transfer is a job, identified by its destination,
-// found again by its paths, as terminals are by name: a call starts it or joins it, and waits for
-// it transferWait at most; a longer one goes on, and the same call again waits for the rest, or
-// tells how it ended. Jobs are kept in memory, until told or until rat stops, which ends them.
+// target is a ratd the transfers run against: the peer reaching it, which carries the client of
+// its bundle and its address, and reachText, telling why it could not be reached, as the mode
+// holding it tells it. The relay has one, the bridge one per server of its file: one transfers
+// serves every server, and each job records the server it runs against (see transfers.at).
+type target struct {
+	peer      peer
+	reachText func(error) string
+}
+
+// transfers runs the file transfers of rat. Each transfer is a job, identified by its destination
+// and, for an upload, by its server, found again by its paths and its server, as terminals are by
+// name: a call starts it or joins it, and waits for it transferWait at most; a longer one goes on,
+// and the same call again waits for the rest, or tells how it ended. Jobs are kept in memory,
+// until told or until rat stops, which ends them.
+//
+// One transfers serves every server of a file naming several, rather than one per server: two
+// servers share one transfers directory, so a local path names one file for both, and only one job
+// map sees the transfer of one server meeting the transfer of another at a local path (see join).
 type transfers struct {
 	logger *slog.Logger
-	client *http.Client
-	server string
-	// reachText tells why ratd could not be reached, as the relay tells it
-	reachText func(error) string
+	// targets are the ratd the transfers reach, by the name a call gives: one at the empty name in
+	// the single mode, whose calls name no server, one per server of the file in the bridge
+	targets map[string]target
 	// dir is the transfers directory, absolute and its links resolved: the prefix of every local
 	// path rat opens (see withinDir and fullPath)
 	dir string
@@ -238,8 +299,12 @@ type transfers struct {
 	jobs   map[string]*job
 	// running counts the jobs running, waited for when rat stops: each removes its temporary file
 	running sync.WaitGroup
-	// definitions are the definitions of the two tools, added to the tool list of ratd
+	// definitions are the definitions of the two tools as the relay serves them, added to the tool
+	// list ratd answers (see addTools); nil in the bridge, which serves served instead
 	definitions []json.RawMessage
+	// served are the definitions of the two tools as the bridge serves them, from its own release,
+	// each taking the argument naming the server to act on; nil in the relay
+	served []*mcp.Tool
 	// pumpOpening, nil outside tests, is called with the path of a local pipe as its pump is about to
 	// open its end, the portal ready: a test puts another file at that path there, the open then
 	// finding it instead of the pipe made. Set before the first job starts, never after: a field
@@ -249,8 +314,26 @@ type transfers struct {
 }
 
 // newTransfers returns the transfers of rat between dir, an existing directory, and the ratd at
-// server, through client, reachText telling why ratd could not be reached.
-func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, reachText func(error) string) (*transfers, error) {
+// server, through client, reachText telling why ratd could not be reached: those of the single
+// mode, whose calls name no server, and whose two tools are added to the tool list ratd answers
+// (see newServerTransfers for a file naming several servers).
+func newTransfers(logger *slog.Logger, client *http.Client, server, dir string,
+	reachText func(error) string) (*transfers, error) {
+	return newServerTransfers(logger, dir, nil, map[string]target{
+		"": {peer: newPeer(client, server), reachText: reachText}})
+}
+
+// newServerTransfers returns the transfers of rat between dir, an existing directory, and the ratd
+// of each target, by the name its calls give it. names are the servers of the file in their order,
+// the enum of the argument naming the server, and nil in the single mode, whose one target is at
+// the empty name: that is what decides how the two tools are served, as definitions added to the
+// tool list of ratd or as definitions of the bridge taking one argument more.
+//
+// Every call reaching these transfers must name one of the targets: the bridge refuses a name it
+// does not reach before the call gets here (see callTransfer in servers.go), and the single mode
+// names none.
+func newServerTransfers(logger *slog.Logger, dir string, names []string,
+	targets map[string]target) (*transfers, error) {
 	absolute, err := filepath.Abs(dir)
 	if err == nil {
 		absolute, err = filepath.EvalSymlinks(absolute)
@@ -261,8 +344,7 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 	if info, err := os.Stat(absolute); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("%s is not a directory", dir)
 	}
-	t := &transfers{logger: logger, client: client, server: server, reachText: reachText, dir: absolute,
-		jobs: map[string]*job{}}
+	t := &transfers{logger: logger, targets: targets, dir: absolute, jobs: map[string]*job{}}
 	t.ctx, t.stop = context.WithCancel(context.Background())
 	for _, tool := range []struct {
 		name, first, other, inPlace, more string
@@ -282,6 +364,15 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 		}
 		description := tool.first + " " + fmt.Sprintf(transferDescription, absolute, tool.other,
 			tools.MaxWaitSeconds, tool.inPlace) + tool.more
+		if names != nil {
+			// the bridge serves its own definitions, through the library, with the argument naming the
+			// server added to the schema as it is added to the nine tools of ratd: the same string and
+			// the same place, so that an agent reads the same thing of every tool it is given
+			tools.AddServerArgument(schema, names)
+			t.served = append(t.served, &mcp.Tool{Name: tool.name, Description: description, InputSchema: schema,
+				Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), OpenWorldHint: new(false)}})
+			continue
+		}
 		definition, err := json.Marshal(toolDefinition{
 			Name:        tool.name,
 			Description: description,
@@ -294,6 +385,13 @@ func newTransfers(logger *slog.Logger, client *http.Client, server, dir string, 
 		t.definitions = append(t.definitions, definition)
 	}
 	return t, nil
+}
+
+// at returns the ratd the transfers run the request against: the target of the server its call
+// named, which the caller checked before the call reached them (see newServerTransfers), the one
+// target of the single mode when it named none.
+func (t *transfers) at(q transferRequest) target {
+	return t.targets[q.server]
 }
 
 // handles tells whether tool is one of the transfer tools.
@@ -339,15 +437,14 @@ func (t *transfers) addTools(body []byte) []byte {
 	return added
 }
 
-// call runs a call of tool with arguments, and returns the text it tells the agent, whether it is
-// an error, and told, never nil, which the caller calls as it writes that text, and only then: it
-// forgets the job whose outcome the text tells. Forgotten before, by call itself, the outcome
-// would be lost with a text dropped, the harness having canceled the call meanwhile (G8: kept
-// until told). It waits for its transfer until ctx is done (the call canceled, or rat stopping),
-// which never cuts the transfer.
-func (t *transfers) call(ctx context.Context, tool string, arguments json.RawMessage) (text string, isError bool,
-	told func()) {
-	q, refused := t.request(tool, arguments)
+// call runs a call of tool on server with arguments, server being empty in the single mode, and returns the text it
+// tells the agent, whether it is an error, and told, never nil, which the caller calls as it writes that text, and
+// only then: it forgets the job whose outcome the text tells. Forgotten before, by call itself, the outcome would be
+// lost with a text dropped, the harness having canceled the call meanwhile (G8: kept until told). It waits for its
+// transfer until ctx is done (the call canceled, or rat stopping), which never cuts the transfer.
+func (t *transfers) call(ctx context.Context, tool, server string, arguments json.RawMessage) (text string,
+	isError bool, told func()) {
+	q, refused := t.request(tool, server, arguments)
 	if refused != "" {
 		return refused, true, func() {}
 	}
@@ -375,8 +472,8 @@ func (t *transfers) forgetting(j *job) func() {
 // it, as ratd refuses one, and so is a destination naming a directory by its form
 // (connect.NamesDirectory). Both paths are cleaned, the remote one lexically when ratd takes it
 // (see cleanRemote).
-func (t *transfers) request(tool string, arguments json.RawMessage) (transferRequest, string) {
-	q := transferRequest{tool: tool}
+func (t *transfers) request(tool, server string, arguments json.RawMessage) (transferRequest, string) {
+	q := transferRequest{tool: tool, server: server}
 	var err error
 	if tool == uploadTool {
 		var in uploadInput
@@ -463,31 +560,44 @@ func (t *transfers) fullPath(local string) string {
 	return filepath.Join(t.dir, local)
 }
 
-// join returns the job of the destination of q, or a new one, which checks the local file first
-// (see run). A call from the source of that job joins it, running or ended, whatever its overwrite
-// and in_place: the job keeps what the call starting it asked, and the answer tells what the job
-// did (see runUpload), never what the joining call asked. Its options are not compared: a
-// comparison makes the answer depend on the call and on the state of the job at once (joined,
-// refused, or the job forgotten for the copy asked to start), a case analysis the agent can not
-// foresee from its call, and the job forgotten loses an outcome not told yet. The rule an agent
-// learns from the descriptions instead: the same paths join the copy as it was asked; to copy with
-// other options, cancel it (or let it end and be told), then call again, at the price of a call or
-// two. A call from another source is another copy rather than other options: refused while that
-// job runs, and once it ended, its outcome not told yet, told that outcome instead, the job, ended,
-// for the caller to forget once told: the next call starts the transfer asked.
+// join returns the job of the destination of q, or a new one, which checks the local file first (see run). A call
+// from the source of that job, on its server, joins it, running or ended, whatever its overwrite and in_place: the
+// job keeps what the call starting it asked, and the answer tells what the job did (see runUpload), never what the
+// joining call asked. Its options are not compared: a comparison makes the answer depend on the call and on the state
+// of the job at once (joined, refused, or the job forgotten for the copy asked to start), a case analysis the agent
+// can not foresee from its call, and the job forgotten loses an outcome not told yet. The rule an agent learns from
+// the descriptions instead: the same paths join the copy as it was asked; to copy with other options, cancel it (or
+// let it end and be told), then call again, at the price of a call or two. A call from another source, or from
+// another server, is another copy rather than other options: refused while that job runs, and once it ended, its
+// outcome not told yet, told that outcome instead, the job, ended, for the caller to forget once told: the next call
+// starts the transfer asked. A download of two servers meets here: its key is its local path, which one job writes at
+// a time, so the second is told which server holds that path, and from where, and may cancel it.
+//
+// A portal whose local path another portal holds is refused in the same way, whatever the two
+// servers and whatever the two keys: one pipe is made at the transfers directory plus the local
+// path the agent gave, shared by every server, and two portals can not have their pipe there. A
+// refusal rather than the job of neither, and the path is not scoped per server: the transfers
+// directory is the one directory the paths of every server are relative to.
 func (t *transfers) join(q transferRequest) (j *job, refused string, ended *job) {
 	t.jobsMu.Lock()
 	defer t.jobsMu.Unlock()
 	if j := t.jobs[q.key()]; j != nil {
 		switch {
-		case j.request.source() == q.source():
+		case j.request.sameCopy(q):
 			// running or ended: await tells which, an ended job told once, then forgotten
 			return j, "", nil
 		case j.hasEnded():
-			return nil, endedText(j) + fmt.Sprintf(" Nothing was copied from %s: call again to copy it.", q.source()), j
+			return nil, endedText(j) + fmt.Sprintf(" Nothing was copied from %s%s: call again to copy it.", q.source(),
+				q.onServer()), j
 		default:
-			return nil, fmt.Sprintf("A transfer to %s from %s is under way: wait for it with its paths, or stop it "+
-				"with cancel.", q.destination(), j.request.source()), nil
+			return nil, fmt.Sprintf("A transfer to %s from %s%s is under way: wait for it with its paths%s, or stop it "+
+				"with cancel.", q.destination(), j.request.source(), j.request.onServer(),
+				j.request.andItsServer()), nil
+		}
+	}
+	if q.localPipe {
+		if holder := t.portalHolding(q.local); holder != nil {
+			return nil, portalHeldText(q, holder), nil
 		}
 	}
 	ctx, cancel := context.WithCancel(t.ctx)
@@ -500,6 +610,27 @@ func (t *transfers) join(q transferRequest) (j *job, refused string, ended *job)
 		go t.giveUpOpening(j, transferWait)
 	}
 	return j, "", nil
+}
+
+// portalHolding returns the job whose portal holds the pipe at local, a path relative to the
+// transfers directory, under way or ended and not told yet, and nil when none does. Called under
+// the lock of the jobs: the jobs are few (one per transfer an agent has under way), and keeping a
+// second map of the local paths would be a second thing to hold right.
+func (t *transfers) portalHolding(local string) *job {
+	for _, j := range t.jobs {
+		if j.request.localPipe && j.request.local == local {
+			return j
+		}
+	}
+	return nil
+}
+
+// portalHeldText refuses a portal at the local path the portal of j already holds, telling which
+// server holds it and between which paths, so that the agent knows which call to cancel: one pipe
+// is made per local path, whatever the server (see join).
+func portalHeldText(q transferRequest, j *job) string {
+	return fmt.Sprintf("%s is already the pipe of the portal from %s to %s%s: close that portal with cancel, or give "+
+		"another local_path.", q.local, j.request.source(), j.request.destination(), j.request.onServer())
 }
 
 // giveUpOpening cuts the opening of the portal of j, a cancel asked, if it is not answered within
@@ -729,11 +860,12 @@ func endedAgo(j *job, called time.Time) string {
 	return fmt.Sprintf(" It ended %s ago.", agoText(time.Since(j.ended)))
 }
 
-// endedText tells how j ended, for a call to its destination from another source, which found it
-// ended, its outcome not told yet: as a call with its paths would tell it.
+// endedText tells how j ended, for a call to its destination from another source or another
+// server, which found it ended, its outcome not told yet: as a call with its paths and its server
+// would tell it.
 func endedText(j *job) string {
-	return fmt.Sprintf("The transfer to %s from %s ended %s ago: %s", j.request.destination(), j.request.source(),
-		agoText(time.Since(j.ended)), j.text)
+	return fmt.Sprintf("The transfer to %s from %s%s ended %s ago: %s", j.request.destination(), j.request.source(),
+		j.request.onServer(), agoText(time.Since(j.ended)), j.text)
 }
 
 // forget removes j from the jobs, unless another job took its place.
@@ -745,11 +877,11 @@ func (t *transfers) forget(j *job) {
 	}
 }
 
-// cancel stops the transfer of the paths of q, for a call made at called, and tells how it ended:
-// canceled, the destination left as it was, or ended before the cancel could stop it, how long ago
-// if before the call (see endedAgo), with told, which forgets the job told (see call). It waits
-// for the job transferWait at most, whatever the cancel takes, the job going on after: a portal
-// closed by its job (see closeOnCancel), the outcome then told by the next call.
+// cancel stops the transfer of the paths of q, on its server, for a call made at called, and tells how it ended:
+// canceled, the destination left as it was, or ended before the cancel could stop it, how long ago if before the call
+// (see endedAgo), with told, which forgets the job told (see call). It waits for the job transferWait at most,
+// whatever the cancel takes, the job going on after: a portal closed by its job (see closeOnCancel), the outcome then
+// told by the next call.
 func (t *transfers) cancel(ctx context.Context, q transferRequest, called time.Time) (text string, isError bool,
 	told func()) {
 	t.jobsMu.Lock()
@@ -766,12 +898,15 @@ func (t *transfers) cancel(ctx context.Context, q transferRequest, called time.T
 		defer stop()
 		text, isError := t.closeUnknown(closing, q)
 		return text, isError, func() {}
-	case j.request.source() != q.source() && j.hasEnded():
+	case !j.request.sameCopy(q) && j.hasEnded():
 		// ended, its outcome not told yet: told now, and forgotten once told, as join does
 		return endedText(j) + " Nothing to cancel.", false, t.forgetting(j)
-	case j.request.source() != q.source():
-		return fmt.Sprintf("The transfer to %s under way is from %s, not %s: nothing canceled.", q.destination(),
-			j.request.source(), q.source()), true, func() {}
+	case !j.request.sameCopy(q):
+		// another source, or the same source on another server, which a download of two servers
+		// meeting at one local path is (see join): each named with its server, or the sentence would
+		// read as one path that is not itself
+		return fmt.Sprintf("The transfer to %s under way is from %s%s, not %s%s: nothing canceled.", q.destination(),
+			j.request.source(), j.request.onServer(), q.source(), q.onServer()), true, func() {}
 	}
 	// A portal is closed by its job (see closeOnCancel), which asks ratd, then cuts its link, and
 	// keeps ratd's answer in its outcome: the cancel only marks it, the close outliving the call, and
@@ -1075,6 +1210,9 @@ func destinationText(j *job) string {
 func (t *transfers) failureText(j *job, err error) (string, bool, bool) {
 	var refused *connect.Refusal
 	var failed *connect.TransferError
+	// the ratd of the job, whose address a text naming one names, and which tells why it was not
+	// reached
+	at := t.at(j.request)
 	switch {
 	case j.gaveUp.Load() && !isReady(j):
 		// the opening cut by rat, a cancel asked and ratd not answering: whether it reached ratd is
@@ -1108,10 +1246,10 @@ func (t *transfers) failureText(j *job, err error) (string, bool, bool) {
 		// refused or failing as it opens is told as it is, a cancel racing it or not
 		return canceledText(j), false, true
 	case errors.Is(err, connect.ErrNoPortals):
-		return noPortalsText(t.server), true, false
+		return noPortalsText(at.peer.address), true, false
 	case errors.Is(err, connect.ErrNoTransfers):
 		return fmt.Sprintf("The ratd at %s is older than this rat and serves no file transfers: whoever runs it must "+
-			"upgrade it.", t.server), true, false
+			"upgrade it.", at.peer.address), true, false
 	case errors.Is(err, connect.ErrChanged) && j.request.remotePipe:
 		return fmt.Sprintf("%s changed while it was read: it may still be written. The portal from %s to %s is cut "+
 				"after %s sent. %s", j.request.local, j.request.local, j.request.remote, sentText(j), portalCutText(j)),
@@ -1135,9 +1273,9 @@ func (t *transfers) failureText(j *job, err error) (string, bool, bool) {
 			sentence(failed.Reason), destinationText(j)), true, false
 	case j.request.remotePipe && isReady(j):
 		// ratd lost once the portal was ready: the link is cut, ratd packs up as it sees it
-		return t.reachText(err) + " " + portalCutText(j), true, false
+		return at.reachText(err) + " " + portalCutText(j), true, false
 	default:
-		return t.reachText(err), true, false
+		return at.reachText(err), true, false
 	}
 }
 
@@ -1184,7 +1322,8 @@ func (t *transfers) closeUnknown(ctx context.Context, q transferRequest) (text s
 		endpoint = connect.UploadPath
 	}
 	none := fmt.Sprintf("No transfer to %s is under way: nothing to cancel.", q.destination())
-	text, closed, err := connect.ClosePortal(ctx, t.client, t.server, endpoint, q.remote)
+	at := t.at(q)
+	text, closed, err := connect.ClosePortal(ctx, at.peer.client, at.peer.address, endpoint, q.remote)
 	var refused *connect.Refusal
 	switch {
 	case closed:
@@ -1199,7 +1338,7 @@ func (t *transfers) closeUnknown(ctx context.Context, q transferRequest) (text s
 		return fmt.Sprintf("No transfer to %s is under way on this side. %s %s", q.destination(), refused.Text,
 			notToldText(q)), true
 	default:
-		return fmt.Sprintf("No transfer to %s is under way on this side. %s %s", q.destination(), t.reachText(err),
+		return fmt.Sprintf("No transfer to %s is under way on this side. %s %s", q.destination(), at.reachText(err),
 			notToldText(q)), true
 	}
 }
@@ -1213,20 +1352,21 @@ func (t *transfers) closeRemote(ctx context.Context, q transferRequest) (string,
 		endpoint = connect.UploadPath
 	}
 	remote := q.remote
-	text, _, err := connect.ClosePortal(ctx, t.client, t.server, endpoint, remote)
+	at := t.at(q)
+	text, _, err := connect.ClosePortal(ctx, at.peer.client, at.peer.address, endpoint, remote)
 	var refused *connect.Refusal
 	switch {
 	case err == nil:
 		return text, false
 	case errors.Is(err, connect.ErrNoPortals):
-		return noPortalsText(t.server), true
+		return noPortalsText(at.peer.address), true
 	case errors.Is(err, connect.ErrNoTransfers):
 		return fmt.Sprintf("The ratd at %s is older than this rat and serves no file transfers: whoever runs it must "+
-			"upgrade it.", t.server), true
+			"upgrade it.", at.peer.address), true
 	case errors.As(err, &refused):
 		return refused.Text + " " + notToldText(q), true
 	default:
-		return t.reachText(err) + " " + notToldText(q), true
+		return at.reachText(err) + " " + notToldText(q), true
 	}
 }
 
@@ -1317,7 +1457,8 @@ func (t *transfers) runUpload(ctx context.Context, j *job, source *os.File) (str
 	if j.request.remotePipe {
 		return t.runUploadPipe(ctx, j, source)
 	}
-	up, err := connect.Upload(t.ctx, ctx.Done(), t.client, t.server, countedFile{File: source, job: j},
+	at := t.at(j.request)
+	up, err := connect.Upload(t.ctx, ctx.Done(), at.peer.client, at.peer.address, countedFile{File: source, job: j},
 		j.request.remote, connect.UploadOptions{Overwrite: j.request.overwrite, InPlace: j.request.inPlace})
 	if err != nil {
 		return t.failureText(j, err)
@@ -1341,7 +1482,9 @@ func (t *transfers) runUpload(ctx context.Context, j *job, source *os.File) (str
 // ratd to close the portal (see closeOnCancel), and rat stopping, cut it whatever was sent: a
 // portal closed always closes, where a file upload sent whole waits for its answer.
 func (t *transfers) runUploadPipe(ctx context.Context, j *job, source *os.File) (string, bool, bool) {
-	up, err := connect.StartPipeUpload(ctx, t.client, t.server, countedFile{File: source, job: j}, j.request.remote)
+	at := t.at(j.request)
+	up, err := connect.StartPipeUpload(ctx, at.peer.client, at.peer.address, countedFile{File: source, job: j},
+		j.request.remote)
 	if err != nil {
 		return t.failureText(j, err)
 	}
@@ -1419,7 +1562,8 @@ func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool
 		return t.runDownloadIntoPipe(ctx, j)
 	}
 	local := j.request.local
-	download, err := connect.StartDownload(ctx, t.client, t.server, j.request.remote,
+	at := t.at(j.request)
+	download, err := connect.StartDownload(ctx, at.peer.client, at.peer.address, j.request.remote,
 		connect.DownloadOptions{Pipe: j.request.remotePipe})
 	if err != nil {
 		return t.failureText(j, err)

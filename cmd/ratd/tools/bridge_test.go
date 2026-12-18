@@ -57,9 +57,11 @@ func TestBridgeDescriptions(t *testing.T) {
 	}
 }
 
-// TestBridgeDefinitions guards the tools the bridge serves: the nine of ratd and list_servers, ten,
+// TestBridgeDefinitions guards the tools defined here: the nine of ratd and list_servers, ten,
 // sorted by name, each with the annotations of ratd for the nine, and for list_servers a schema
-// taking no argument and the annotations of a tool that reads every server.
+// taking no argument and the annotations of a tool that reads every server. The two file transfers
+// rat serves with a transfers directory are not among them: it builds them itself, and joins them
+// to this list where it serves them (see cmd/rat).
 func TestBridgeDefinitions(t *testing.T) {
 	definitions, err := BridgeDefinitions([]string{"one"})
 	if err != nil {

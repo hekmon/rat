@@ -13,8 +13,12 @@ import (
 
 // The bridge is rat started with a file naming several servers: it answers the handshake and the
 // tool list itself, from its own release, and sends each tool call to the server the call names
-// (see cmd/rat). Its ten tools are defined here, next to those of ratd: the nine of ratd, each
-// with one argument more naming the server to act on, and list_servers, which rat answers itself.
+// (see cmd/rat). The ten tools it serves whatever else it was started with are defined here, next
+// to those of ratd: the nine of ratd, each with one argument more naming the server to act on, and
+// list_servers, which rat answers itself. With a transfers directory it serves two more, its own
+// file transfers, which it builds itself: only the texts of their copy hints are here (see
+// CopyHints), their definitions living where rat runs them, and the argument naming the server is
+// added to their schemas as it is added here (see AddServerArgument).
 //
 // The descriptions reword ratd's for a machine the bridge does not know: it serves one tool list
 // for every server, so no number of a machine (a read budget, the size of a screen) and no result
@@ -23,12 +27,13 @@ import (
 // words is its own string here, free to drift. The annotations and the input schemas are ratd's
 // own (Annotations, Schemas), written once.
 
-// ListServers is the name of the tool of the bridge naming the servers it reaches. The nine others
-// are ratd's.
+// ListServers is the name of the tool of the bridge naming the servers it reaches. The nine tools
+// it serves beside it are ratd's; the two it serves with a transfers directory are rat's own
+// ([UploadFile], [DownloadFile]).
 const ListServers = "list_servers"
 
 // ServerArgument is the argument every tool of ratd takes in the bridge, naming the server the
-// call acts on.
+// call acts on, as do the two file transfers of rat there.
 const ServerArgument = "server"
 
 // The texts of the bridge: what it says in other words than ratd, a machine of its own being
@@ -102,10 +107,13 @@ func bridgeDescriptions() map[string]string {
 	}
 }
 
-// BridgeDefinitions returns the definitions of the ten tools of the bridge for the servers named,
-// sorted by name: the nine of ratd, each with the annotations and the input schema of ratd plus
-// the argument naming the server to act on, and list_servers, which takes no argument. The names
-// are the names of the servers of the file, in their order: they are the enum of that argument.
+// BridgeDefinitions returns the definitions of the ten tools the bridge serves whatever else it
+// was started with, for the servers named, sorted by name: the nine of ratd, each with the
+// annotations and the input schema of ratd plus the argument naming the server to act on, and
+// list_servers, which takes no argument. The names are the names of the servers of the file, in
+// their order: they are the enum of that argument. The two file transfers rat serves with a
+// transfers directory are not here: rat builds them where it runs them, and adds the same argument
+// to their schemas (see AddServerArgument).
 //
 // The definitions do not depend on which server answers, nor on what any of them tells: with
 // several servers one is always down or of another version, and a tool list that changed with them
@@ -148,32 +156,44 @@ func BridgeDefinitions(names []string) ([]*mcp.Tool, error) {
 }
 
 // bridgeSchemas returns the input schema of each tool of ratd as the bridge serves it, by name:
-// the schema of ratd (Schemas) with one property more, server, last among the properties and last
-// in required, whose enum holds the names given.
+// the schema of ratd (Schemas) with one property more, server, naming the server to act on (see
+// AddServerArgument).
 //
-// The enum is what an agent reads, not a gate: the bridge checks the name itself, the MCP library
-// never being asked to validate a call (it would answer a text of its own, where the bridge tells
-// which servers it reaches and that list_servers names them).
+// The enum of that argument is what an agent reads, not a gate: the bridge checks the name itself,
+// the MCP library never being asked to validate a call (it would answer a text of its own, where
+// the bridge tells which servers it reaches and that list_servers names them).
 func bridgeSchemas(names []string) (map[string]*jsonschema.Schema, error) {
 	schemas, err := Schemas()
 	if err != nil {
 		return nil, err
 	}
+	for _, schema := range schemas {
+		AddServerArgument(schema, names)
+	}
+	return schemas, nil
+}
+
+// AddServerArgument adds to schema, the input schema of a tool rat serves with a file naming
+// several servers, the argument naming the server to act on: a string whose enum holds the names
+// given, in their order, last among the properties and last in required. The nine tools of ratd
+// take it here (see bridgeSchemas), the two file transfers of rat where rat builds them (see
+// cmd/rat): one argument, one description, added the same way to both, so that an agent reads the
+// same thing of every tool of the bridge.
+//
+// The enum is what an agent reads, not a gate: rat checks the name itself (see bridgeSchemas).
+func AddServerArgument(schema *jsonschema.Schema, names []string) {
 	enum := make([]any, len(names))
 	for i, name := range names {
 		enum[i] = name
 	}
-	for _, schema := range schemas {
-		if schema.Properties == nil {
-			// list_windows takes no argument of ratd's: the server is its first
-			schema.Properties = map[string]*jsonschema.Schema{}
-		}
-		schema.Properties[ServerArgument] = &jsonschema.Schema{Type: "string", Enum: enum,
-			Description: serverArgumentDescription}
-		// last among the properties, and last required: the arguments of the tool first, as ratd
-		// orders them, then what the bridge adds
-		schema.PropertyOrder = append(schema.PropertyOrder, ServerArgument)
-		schema.Required = append(schema.Required, ServerArgument)
+	if schema.Properties == nil {
+		// list_windows takes no argument of ratd's: the server is its first
+		schema.Properties = map[string]*jsonschema.Schema{}
 	}
-	return schemas, nil
+	schema.Properties[ServerArgument] = &jsonschema.Schema{Type: "string", Enum: enum,
+		Description: serverArgumentDescription}
+	// last among the properties, and last required: the arguments of the tool first, as ratd
+	// orders them, then what the bridge adds
+	schema.PropertyOrder = append(schema.PropertyOrder, ServerArgument)
+	schema.Required = append(schema.Required, ServerArgument)
 }

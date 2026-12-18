@@ -284,7 +284,8 @@ func (r *relay) callTransfer(ctx context.Context, id jsonrpc.ID, msg message, p 
 	c := &call{cancel: cancel}
 	newProtocol := r.protocol(p) >= headersProtocol
 	r.start(id, c, func() {
-		text, isError, told := r.transfers.call(callCtx, p.Name, p.Arguments)
+		// no server named: the relay reaches one ratd, and its transfers hold the one target
+		text, isError, told := r.transfers.call(callCtx, p.Name, "", p.Arguments)
 		transferAnswering(c)
 		// nothing written, the job is kept for the next call
 		if !c.answering(callCtx) {

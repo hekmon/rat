@@ -50,12 +50,21 @@ func serversFile(t *testing.T, list ...aServer) string {
 	return file
 }
 
-// startBridge runs rat on the servers file at path, logging from level, until the test ends.
+// startBridge runs rat on the servers file at path, logging from level, until the test ends,
+// without the file transfers: it serves the ten tools of the bridge alone (see
+// startBridgeTransfers for the twelve).
 func startBridge(t *testing.T, path string, level slog.Level) *ratProcess {
+	t.Helper()
+	return startBridgeTransfers(t, path, level, "")
+}
+
+// startBridgeTransfers is startBridge offering the file transfers between transfersDir and the
+// server each of their calls names, unless it is empty.
+func startBridgeTransfers(t *testing.T, path string, level slog.Level, transfersDir string) *ratProcess {
 	t.Helper()
 	return startProcess(t, level, func(ctx context.Context, logger *slog.Logger, stdin io.Reader,
 		stdout io.Writer) error {
-		return runServers(ctx, logger, path, stdin, stdout)
+		return runServers(ctx, logger, path, transfersDir, stdin, stdout)
 	})
 }
 
@@ -142,9 +151,10 @@ func textOf(t *testing.T, answer string) (string, bool) {
 	return response.Result.Content[0].Text, response.Result.IsError
 }
 
-// TestBridgeFlagsOfTheModes guards which flags start which mode: rat starts with --servers alone,
-// or with --server and --bundle, and refuses to start for anything else, with an error of its own
-// naming the flags, or the one of the command line library for a flag given twice.
+// TestBridgeFlagsOfTheModes guards which flags start which mode: rat starts with --servers, or
+// with --server and --bundle, either of them with --transfers-dir, and refuses to start for
+// anything else, with an error of its own naming the flags, or the one of the command line library
+// for a flag given twice.
 func TestBridgeFlagsOfTheModes(t *testing.T) {
 	bundle := newBundle(t)
 	alice := mtls.ClientDir(bundle, "alice")
@@ -159,6 +169,10 @@ func TestBridgeFlagsOfTheModes(t *testing.T) {
 	for _, args := range [][]string{
 		{"--servers", file},
 		{"--server", "127.0.0.1:1", "--bundle", alice},
+		// the transfers go with either mode: with a file naming several servers, each of their calls
+		// names the server it copies to or from
+		{"--servers", file, "--transfers-dir", t.TempDir()},
+		{"--server", "127.0.0.1:1", "--bundle", alice, "--transfers-dir", t.TempDir()},
 	} {
 		if err := start(args...); err != nil {
 			t.Errorf("%v: expected rat to start, got %v", args, err)
@@ -170,7 +184,7 @@ func TestBridgeFlagsOfTheModes(t *testing.T) {
 		{"--server", "127.0.0.1:1"},
 		{"--bundle", alice},
 		{},
-		{"--servers", file, "--transfers-dir", t.TempDir()},
+		{"--transfers-dir", t.TempDir()},
 	} {
 		err := start(args...)
 		if err == nil || !strings.Contains(err.Error(), "--") {
@@ -190,9 +204,10 @@ func TestBridgeFlagsOfTheModes(t *testing.T) {
 
 // TestBridgeEmptyServersPath guards that --servers given an empty value is the file mode all the
 // same: which mode rat is in is what the flags on the command line say, not what their values
-// hold, so an empty path is a path no file is at, refused by the reader of the file, and the
-// transfers are refused with it as they are with any path. Read from the value instead, rat would
-// take an empty path for the single mode, where neither --server nor --bundle was given.
+// hold, so an empty path is a path no file is at, refused by the reader of the file, with a
+// transfers directory as without one, the file being read before the directory is checked. Read
+// from the value instead, rat would take an empty path for the single mode, where neither --server
+// nor --bundle was given.
 func TestBridgeEmptyServersPath(t *testing.T) {
 	start := func(args ...string) error {
 		var out strings.Builder
@@ -205,8 +220,8 @@ func TestBridgeEmptyServersPath(t *testing.T) {
 		t.Errorf("an empty path: expected the error of the reader, got %v", err)
 	}
 	if err := start("--servers", "", "--transfers-dir", t.TempDir()); err == nil ||
-		!strings.Contains(err.Error(), "--transfers-dir") {
-		t.Errorf("an empty path with the transfers: expected an error naming the flags, got %v", err)
+		!strings.Contains(err.Error(), servers.ErrRead.Error()) {
+		t.Errorf("an empty path with the transfers: expected the error of the reader, got %v", err)
 	}
 }
 
@@ -218,7 +233,7 @@ func TestBridgeWrongFile(t *testing.T) {
 		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err := runServers(context.Background(), slog.New(slog.DiscardHandler), file, strings.NewReader(aCall(1,
+		err := runServers(context.Background(), slog.New(slog.DiscardHandler), file, "", strings.NewReader(aCall(1,
 			tools.ListWindows, `{"server":"a"}`)+"\n"), io.Discard)
 		if err == nil || (!strings.Contains(err.Error(), servers.ErrContent.Error()) &&
 			!strings.Contains(err.Error(), servers.ErrSyntax.Error())) {
@@ -226,7 +241,7 @@ func TestBridgeWrongFile(t *testing.T) {
 		}
 	}
 	missing := filepath.Join(t.TempDir(), "missing.toml")
-	if err := runServers(context.Background(), slog.New(slog.DiscardHandler), missing, strings.NewReader(""),
+	if err := runServers(context.Background(), slog.New(slog.DiscardHandler), missing, "", strings.NewReader(""),
 		io.Discard); err == nil || !strings.Contains(err.Error(), servers.ErrRead.Error()) {
 		t.Errorf("a missing file: expected the error of the reader, got %v", err)
 	}

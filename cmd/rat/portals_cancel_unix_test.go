@@ -78,7 +78,7 @@ func dropped(t *testing.T, tr *transfers, tool string, args map[string]any) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, _ = tr.call(ctx, tool, raw)
+	_, _, _ = tr.call(ctx, tool, "", raw)
 }
 
 // TestPortalNotToldReadyOnceCancelAsked checks that a call made once the close of a portal was
@@ -383,7 +383,7 @@ func TestPortalReadyToldAgainOnceDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	// answered ready, then dropped: told is not called, as the relay does of a call canceled meanwhile
-	if text, _, _ := tr.call(context.Background(), downloadTool, raw); !strings.HasPrefix(text, "The portal is open: ") {
+	if text, _, _ := tr.call(context.Background(), downloadTool, "", raw); !strings.HasPrefix(text, "The portal is open: ") {
 		t.Fatalf("expected the portal told ready, got %q", text)
 	}
 	if text, _ := callTold(t, tr, context.Background(), downloadTool, args); !strings.HasPrefix(text, "The portal is open: ") {

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/hekmon/rat/connect"
-	"github.com/hekmon/rat/mtls"
 	"golang.org/x/sys/unix"
 )
 
@@ -270,15 +269,7 @@ func TestRealRatdPortalProgress(t *testing.T) {
 // aliceClient returns an HTTP client of alice for the ratd of tt, as rat builds it.
 func aliceClient(t *testing.T, tt *transferTest) *http.Client {
 	t.Helper()
-	side, err := mtls.Load(mtls.ClientDir(tt.bundle, "alice"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := connect.HTTPClient(side)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client
+	return clientOf(t, tt.bundle)
 }
 
 // The tests of the portals of an upload against ratd itself: rat sends a local file, ratd writes
@@ -686,7 +677,7 @@ func callTold(t *testing.T, tr *transfers, ctx context.Context, tool string, arg
 		t.Error(err)
 		return err.Error(), true
 	}
-	text, isError, told := tr.call(ctx, tool, raw)
+	text, isError, told := tr.call(ctx, tool, "", raw)
 	told()
 	return text, isError
 }
@@ -729,7 +720,7 @@ func TestRealRatdPipeUploadCancelDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	// dropped: told not called
-	_, _, _ = tr.call(canceled, uploadTool, raw)
+	_, _, _ = tr.call(canceled, uploadTool, "", raw)
 	text, isError := callTold(t, tr, context.Background(), uploadTool, args)
 	letMore()
 	data := received(t, read)
@@ -796,7 +787,7 @@ func TestRealRatdPipeCancelRacesRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the call starting the job, whose answer is dropped
-	go func() { _, _, _ = tr.call(context.Background(), uploadTool, raw) }()
+	go func() { _, _, _ = tr.call(context.Background(), uploadTool, "", raw) }()
 	returnsSoon(t, "the local side of the upload reached", entered)
 	j := onlyJob(t, tr)
 	args["cancel"] = true
@@ -837,7 +828,7 @@ func TestRealRatdPortalReadyAfterTemporary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text, isError, told := tr.call(context.Background(), downloadTool, raw)
+	text, isError, told := tr.call(context.Background(), downloadTool, "", raw)
 	j := onlyJob(t, tr)
 	told()
 	if !isError || text != "Writing out.tar failed: permission denied." {
@@ -866,7 +857,7 @@ func TestRealRatdPortalEndedBeforeReadyTold(t *testing.T) {
 		canceled, cancel := context.WithCancel(context.Background())
 		cancel()
 		// dropped: told not called
-		_, _, _ = tr.call(canceled, downloadTool, raw)
+		_, _, _ = tr.call(canceled, downloadTool, "", raw)
 		j := onlyJob(t, tr)
 		returnsSoon(t, "the portal opening", j.ready)
 		if err := cameSoon(t, stepBound, "the command writing into "+pipe+" ending",

@@ -46,8 +46,8 @@ func (t *transfers) pumpOpens(p *pipe.Pipe) {
 //   - The link lost, ratd's trailer telling a failure (from a remote pipe: a close asked by another
 //     rat, Q21, or ratd stopping), or a size that is not the one told: Broken (P5). The name is
 //     removed at once (P9), the end kept open, the command seeing no end: the job does not end, it
-//     holds that end, known by its paths (P8), every call told it broken, until a cancel closes it
-//     or rat stops.
+//     holds that end, known by its paths and its server (P8), every call told it broken, until a
+//     cancel closes it or rat stops.
 //   - A cancel, or rat stopping (Q5), closes the side of rat at once, whatever the command does
 //     (P12): the read of the body cut by ctx first, then closing set, the other end opened only if
 //     the pump had not passed its open, a command it never saw then looked for (see
@@ -66,7 +66,8 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 		return refused, true, false
 	}
 	defer p.Unpin()
-	download, err := connect.StartDownload(ctx, t.client, t.server, q.remote,
+	at := t.at(q)
+	download, err := connect.StartDownload(ctx, at.peer.client, at.peer.address, q.remote,
 		connect.DownloadOptions{Pipe: q.remotePipe})
 	if err != nil {
 		t.removePipe(p)
@@ -345,6 +346,7 @@ func readingCommandText(p *pipe.Pipe, end pipe.End) string {
 // cancel), while rat stopping cuts it whatever was sent (see connect.UploadStream).
 func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool, bool) {
 	q := j.request
+	at := t.at(q)
 	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
 	if refused := t.makePipe(p, q.local); refused != "" {
 		return refused, true, false
@@ -354,7 +356,7 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 	goAhead := make(chan struct{})
 	results := make(chan uploadResult, 1)
 	go func() {
-		up, err := connect.UploadStream(t.ctx, ctx.Done(), t.client, t.server, body, 0o600, q.remote,
+		up, err := connect.UploadStream(t.ctx, ctx.Done(), at.peer.client, at.peer.address, body, 0o600, q.remote,
 			connect.UploadOptions{Overwrite: q.overwrite, InPlace: q.inPlace}, func() { close(goAhead) })
 		results <- uploadResult{up, err}
 	}()
@@ -562,13 +564,14 @@ func writingCommandText(j *job, p *pipe.Pipe, reached, closedByCommand bool, wha
 // (see closeOnCancel), and rat stopping cuts it, whatever was sent.
 func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bool, bool) {
 	q := j.request
+	at := t.at(q)
 	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
 	if refused := t.makePipe(p, q.local); refused != "" {
 		return refused, true, false
 	}
 	defer p.Unpin()
 	body, stream := io.Pipe()
-	up, err := connect.StartPipeUploadStream(ctx, t.client, t.server, body, q.remote)
+	up, err := connect.StartPipeUploadStream(ctx, at.peer.client, at.peer.address, body, q.remote)
 	if err != nil {
 		t.removePipe(p)
 		text, isError, canceled := t.failureText(j, err)

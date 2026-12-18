@@ -28,7 +28,9 @@ import (
 // The bridge is rat started with a file naming several servers (--servers): it answers the MCP
 // handshake and the tool list itself, from its own release, and sends each tool call to the server
 // the call names. Its tools are the nine of ratd, each taking one argument more naming that
-// server, and list_servers, which tells which servers it reaches and what each says of itself.
+// server, and list_servers, which tells which servers it reaches and what each says of itself;
+// with a transfers directory, upload_file and download_file as well, which it runs itself against
+// the server their call names, as the relay runs them against its one ratd (see transfers).
 // The relay of one server (--server and --bundle) is the other mode, untouched by this one: see
 // relay, and the README for the design of both.
 
@@ -65,6 +67,11 @@ const (
 	// call its handler returns from, so a canceled call can not be left unanswered. What the server
 	// had already done stands, rat having no way to undo it.
 	callCanceledText = "This call was canceled. Whatever the server had already done stands: read the window to see."
+	// transferCanceledText answers a call of a transfer tool the harness canceled: canceling a call
+	// ends its wait, never the transfer, which goes on in rat with the outcome it will tell. Its %s
+	// is the tool called.
+	transferCanceledText = "This call was canceled. The transfer goes on: call %s again with the same paths and " +
+		"server to follow it, or with cancel to stop it."
 )
 
 // The first line of the block list_servers returns for a server, one per state it can be in.
@@ -79,7 +86,10 @@ const (
 // bridgeInstructions are the instructions the bridge sends its harness. They name no tool of a
 // machine and no fact of one: what holds on each server is list_servers', since a harness may not
 // pass instructions on, and nothing an agent needs lives in them alone. They end with the generic
-// copy hint of the texts of ratd: the file transfers are not offered with a servers file.
+// copy hint of the texts of ratd, which holds whether or not the transfers are offered: offered,
+// the two tools point at themselves, in their own descriptions, which a harness always shows, and
+// the hint is one text whatever rat was started with, where naming the tools here would be a
+// second instructions to keep true.
 const bridgeInstructions = "rat gives you persistent terminals on several machines: commands run there, not " +
 	"where you run. Each machine is a server, named in the configuration of this bridge, and every tool but " +
 	tools.ListServers + " takes a server argument naming the one it acts on. Call " + tools.ListServers + " " +
@@ -116,15 +126,23 @@ type bridge struct {
 	// ids numbers the requests the bridge sends: its own identifiers, never those of its harness,
 	// which the library answers
 	ids atomic.Int64
+	// transfers runs the file transfers against the server each of their calls names, nil without a
+	// transfers directory: the bridge then relays alone, as the relay does without one. One for every
+	// server (see transfers), holding the target of each.
+	transfers *transfers
 }
 
 // runServers serves the tools of rat over stdin and stdout, sending each call to the server it
-// names among those the file at path names, until stdin ends or ctx is done. It reads the file and
-// loads the bundles first, failing while the harness still shows it for a file it refuses; a
+// names among those the file at path names, until stdin ends or ctx is done, offering the file
+// transfers between transfersDir and the server each of their calls names unless it is empty. It
+// reads the file and loads the bundles first, then checks the transfers directory, failing while
+// the harness still shows it for a file or a directory it refuses; a
 // bundle that does not load fails its server alone, told on stderr, the others serving. No server
 // is reached, and no CRL fetched, before the first message it answers: a server briefly down does
-// not fail the startup of the harness.
-func runServers(ctx context.Context, logger *slog.Logger, path string, stdin io.Reader, stdout io.Writer) error {
+// not fail the startup of the harness. Once stopping, it cuts the transfers under way, waiting for
+// them to remove their temporary files.
+func runServers(ctx context.Context, logger *slog.Logger, path, transfersDir string, stdin io.Reader,
+	stdout io.Writer) error {
 	list, err := servers.Read(path)
 	if err != nil {
 		return err
@@ -146,13 +164,32 @@ func runServers(ctx context.Context, logger *slog.Logger, path string, stdin io.
 	if err != nil {
 		return err
 	}
+	transfersText := "none"
+	if transfersDir != "" {
+		// one transfers for every server, each target reached through the peer of its server, built
+		// from its bundle: a job records the server it runs against, and two servers meeting at a local
+		// path of the one transfers directory see each other (see transfers)
+		targets := make(map[string]target, len(b.servers))
+		for name, s := range b.servers {
+			targets[name] = target{peer: s.peer, reachText: func(err error) string {
+				return s.peer.failureText(context.Background(), err, 0)
+			}}
+		}
+		if b.transfers, err = newServerTransfers(logger, transfersDir, b.names, targets); err != nil {
+			return fmt.Errorf("transfers directory: %w", err)
+		}
+		defer b.transfers.close()
+		definitions = append(definitions, b.transfers.served...)
+		transfersText = b.transfers.dir
+	}
 	b.schemas = make(map[string]*jsonschema.Schema, len(definitions))
 	for _, definition := range definitions {
 		if schema, ok := definition.InputSchema.(*jsonschema.Schema); ok {
 			b.schemas[definition.Name] = schema
 		}
 	}
-	logger.Info("relaying", "version", version.String(), "file", path, "servers", len(list), "loaded", loaded)
+	logger.Info("relaying", "version", version.String(), "file", path, "servers", len(list), "loaded", loaded,
+		"transfers", transfersText)
 	// the harness leaving, a signal, or a message the library refused, which ends its session: rat
 	// has nothing left to do either way, and its stop is told rather than returned
 	reason := "end of input"
@@ -233,7 +270,12 @@ func (b *bridge) serve(ctx context.Context, definitions []*mcp.Tool, stdin io.Re
 	server.AddReceivingMiddleware(keepResultBytes)
 	for _, definition := range definitions {
 		handler := mcp.ToolHandler(b.listServers)
-		if definition.Name != tools.ListServers {
+		switch {
+		case definition.Name == tools.ListServers:
+		case b.transfers != nil && b.transfers.handles(definition.Name):
+			// rat runs them itself, on the server the call names: they reach no MCP endpoint
+			handler = b.callTransfer(definition.Name)
+		default:
 			handler = b.callTool(definition.Name)
 		}
 		// (*Server).AddTool, not the generic mcp.AddTool: the schema is served as it is and nothing is
@@ -251,17 +293,11 @@ func (b *bridge) serve(ctx context.Context, definitions []*mcp.Tool, stdin io.Re
 // refused or the harness canceled.
 func (b *bridge) callTool(tool string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		name, arguments, ok := splitServer(req.Params.Arguments)
-		if !ok {
-			return toolError(fmt.Sprintf(noServerText, b.namesText()))
+		s, arguments, refused := b.serverOf(req.Params.Arguments)
+		if refused != nil {
+			return refused, nil
 		}
-		s := b.servers[name]
-		switch {
-		case s == nil:
-			return toolError(fmt.Sprintf(unknownServerText, strconv.Quote(name), b.namesText()))
-		case s.loadErr != nil:
-			return toolError(fmt.Sprintf(notLoadedText, strconv.Quote(name), shown(s.loadErr.Error())))
-		}
+		name := s.name
 		// bounded as a call of the relay is: a call waiting (wait_window) gets what it waits on top
 		timeout := requestTimeout
 		if tool == tools.WaitWindow {
@@ -284,6 +320,55 @@ func (b *bridge) callTool(tool string) mcp.ToolHandler {
 		default:
 			return toolError(fmt.Sprintf(unreachableText, strconv.Quote(name), shown(got.why)))
 		}
+	}
+}
+
+// serverOf returns the server the arguments of a call name and those arguments without the member
+// naming it, or the tool result refusing the call: naming no server, naming one the bridge does
+// not reach, or naming one whose bundle did not load. Every tool of the bridge is refused the same
+// way, the two file transfers of rat as the nine of ratd, from this one code: an agent meets one
+// sentence per mistake, whichever tool it called.
+func (b *bridge) serverOf(arguments json.RawMessage) (*server, json.RawMessage, *mcp.CallToolResult) {
+	refusing := func(text string) (*server, json.RawMessage, *mcp.CallToolResult) {
+		result, _ := toolError(text)
+		return nil, nil, result
+	}
+	name, rest, ok := splitServer(arguments)
+	if !ok {
+		return refusing(fmt.Sprintf(noServerText, b.namesText()))
+	}
+	s := b.servers[name]
+	switch {
+	case s == nil:
+		return refusing(fmt.Sprintf(unknownServerText, strconv.Quote(name), b.namesText()))
+	case s.loadErr != nil:
+		return refusing(fmt.Sprintf(notLoadedText, strconv.Quote(name), shown(s.loadErr.Error())))
+	}
+	return s, rest, nil
+}
+
+// callTransfer returns the handler of a file transfer of rat in the bridge: rat runs it itself, on
+// the server the call names, as the relay runs it on its one ratd (see transfers). It is never
+// sent to a server as a call: the MCP endpoint of ratd does not know these tools. A bad server is
+// refused as it is for the tools of ratd (see serverOf), before any job starts, any byte is
+// written and any temporary file is made.
+//
+// A call the harness cancels is told the transfer goes on, the library writing a response for
+// every call its handler returns from: its outcome is not taken (told is not called), and the next
+// call with its paths and its server is given it.
+func (b *bridge) callTransfer(tool string) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		s, arguments, refused := b.serverOf(req.Params.Arguments)
+		if refused != nil {
+			return refused, nil
+		}
+		text, isError, told := b.transfers.call(ctx, tool, s.name, arguments)
+		if text == "" && ctx.Err() != nil {
+			// the only answer with no text: the call was canceled, or rat is stopping
+			return toolError(fmt.Sprintf(transferCanceledText, tool))
+		}
+		told()
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}, IsError: isError}, nil
 	}
 }
 

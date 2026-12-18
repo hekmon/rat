@@ -22,8 +22,10 @@
 // # The tools of the bridge
 //
 // [BridgeDefinitions] gives the ten tools rat serves when it is started with a file naming several
-// servers: the nine of ratd, each taking one argument more naming the server to act on
-// ([ServerArgument]), and [ListServers], which rat answers itself. They are here rather than in
+// servers, whatever else it was started with: the nine of ratd, each taking one argument more
+// naming the server to act on ([ServerArgument]), and [ListServers], which rat answers itself.
+// With a transfers directory it serves its own two file transfers there as well, which it builds
+// and runs itself, taking that same argument ([AddServerArgument]). They are here rather than in
 // cmd/rat because their descriptions reword ratd's for a machine the bridge does not know, and a
 // sentence written in the same words on both sides is one string, reached from both, so that
 // neither drifts from the other; a sentence the bridge says in other words is its own, free to
