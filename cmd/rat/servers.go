@@ -86,10 +86,9 @@ const (
 // bridgeInstructions are the instructions the bridge sends its harness. They name no tool of a
 // machine and no fact of one: what holds on each server is list_servers', since a harness may not
 // pass instructions on, and nothing an agent needs lives in them alone. They end with the generic
-// copy hint of the texts of ratd, which holds whether or not the transfers are offered: offered,
-// the two tools point at themselves, in their own descriptions, which a harness always shows, and
-// the hint is one text whatever rat was started with, where naming the tools here would be a
-// second instructions to keep true.
+// copy hint of the texts of ratd, which holds where rat offers no copy by path: where it offers
+// its two file transfers, the sentence naming them takes its place, here as in the descriptions
+// the bridge serves (see runServers).
 const bridgeInstructions = "rat gives you persistent terminals on several machines: commands run there, not " +
 	"where you run. Each machine is a server, named in the configuration of this bridge, and every tool but " +
 	tools.ListServers + " takes a server argument naming the one it acts on. Call " + tools.ListServers + " " +
@@ -164,6 +163,7 @@ func runServers(ctx context.Context, logger *slog.Logger, path, transfersDir str
 	if err != nil {
 		return err
 	}
+	instructions := bridgeInstructions
 	transfersText := "none"
 	if transfersDir != "" {
 		// one transfers for every server, each target reached through the peer of its server, built
@@ -181,6 +181,16 @@ func runServers(ctx context.Context, logger *slog.Logger, path, transfersDir str
 		defer b.transfers.close()
 		definitions = append(definitions, b.transfers.served...)
 		transfersText = b.transfers.dir
+		// the transfers offered, the texts pointing a copy by path at "a tool copying files by path if
+		// you have one" name the two tools instead, as the relay rewords the answers of ratd (see
+		// replaceCopyHints): the instructions of the bridge and the descriptions of write_file and
+		// read_file, which carry the generic hints of ratd as ratd serves them (see tools.CopyHints)
+		for _, hint := range tools.CopyHints() {
+			instructions = strings.ReplaceAll(instructions, hint.Generic, hint.Direct)
+			for _, definition := range definitions {
+				definition.Description = strings.ReplaceAll(definition.Description, hint.Generic, hint.Direct)
+			}
+		}
 	}
 	b.schemas = make(map[string]*jsonschema.Schema, len(definitions))
 	for _, definition := range definitions {
@@ -193,7 +203,7 @@ func runServers(ctx context.Context, logger *slog.Logger, path, transfersDir str
 	// the harness leaving, a signal, or a message the library refused, which ends its session: rat
 	// has nothing left to do either way, and its stop is told rather than returned
 	reason := "end of input"
-	switch err = b.serve(ctx, definitions, stdin, stdout); {
+	switch err = b.serve(ctx, instructions, definitions, stdin, stdout); {
 	case ctx.Err() != nil:
 		reason = "signal"
 	case err != nil:
@@ -255,13 +265,15 @@ func (b *bridge) load(ctx context.Context, entry servers.Server) *server {
 }
 
 // serve answers the messages of stdin on stdout with the MCP library, until stdin ends or ctx is
-// done. The library is what answers the handshake and the tool list inside ratd too: a new protocol
-// version then arrives with an upgrade of it, rather than written by hand. What it does with input
+// done, instructions being what it sends its harness and definitions the tools it serves. The
+// library is what answers the handshake and the tool list inside ratd too: a new protocol version
+// then arrives with an upgrade of it, rather than written by hand. What it does with input
 // no working harness sends is what rat does: a line that is not JSON-RPC, or over 16 MiB, ends the
 // session, the calls in flight losing their answers.
-func (b *bridge) serve(ctx context.Context, definitions []*mcp.Tool, stdin io.Reader, stdout io.Writer) error {
+func (b *bridge) serve(ctx context.Context, instructions string, definitions []*mcp.Tool, stdin io.Reader,
+	stdout io.Writer) error {
 	server := mcp.NewServer(&mcp.Implementation{Name: "rat", Version: version.Module()}, &mcp.ServerOptions{
-		Instructions: bridgeInstructions,
+		Instructions: instructions,
 		// tools and nothing else: rat answers no logging call in this mode, and its tool list never
 		// changes while it runs, being its own release's
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},

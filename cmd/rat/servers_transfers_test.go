@@ -223,7 +223,7 @@ func schemaOf(t *testing.T, tool *mcp.Tool) struct {
 }
 
 // TestBridgeTransferTools guards the tools rat serves with a file naming several servers and a
-// transfers directory (G1): twelve, sorted by name, the ten of the bridge and its own two file
+// transfers directory: twelve, sorted by name, the ten of the bridge and its own two file
 // transfers, eleven of them taking the argument naming the server to act on, list_servers alone
 // taking none, with the names of the servers of the file as its enum, in their order.
 func TestBridgeTransferTools(t *testing.T) {
@@ -259,8 +259,49 @@ func TestBridgeTransferTools(t *testing.T) {
 	}
 }
 
+// TestBridgeCopyHintsReplaced guards that the bridge offering the file transfers puts the sentences
+// naming them in place of the generic copy hints of the texts of ratd, as the relay does in the
+// answers it relays: in the instructions it sends its harness and in the descriptions of write_file
+// and read_file, which it serves from its own release. A bridge without a transfers directory
+// leaves the generic ones, having no copy by path to name.
+func TestBridgeCopyHintsReplaced(t *testing.T) {
+	direct := map[string]string{}
+	for _, hint := range tools.CopyHints() {
+		direct[hint.Generic] = hint.Direct
+	}
+	file := serversFile(t, newFakeServers(t, "one")["one"].entry)
+	for _, tc := range []struct{ what, dir string }{
+		{"with the transfers", t.TempDir()},
+		{"without them", ""},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			session := connectHarness(t, startBridgeTransfers(t, file, slog.LevelInfo, tc.dir), "")
+			ctx, cancel := context.WithTimeout(context.Background(), exchangeBound)
+			defer cancel()
+			list, err := session.ListTools(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			texts := map[string]string{"instructions": session.InitializeResult().Instructions}
+			for _, tool := range list.Tools {
+				texts[tool.Name] = tool.Description
+			}
+			for name, generic := range map[string]string{tools.WriteFile: tools.WriteFileCopyHint,
+				tools.ReadFile: tools.ReadFileCopyHint, "instructions": tools.InstructionsCopyHint} {
+				expected, replaced := direct[generic], generic
+				if tc.dir == "" {
+					expected, replaced = generic, direct[generic]
+				}
+				if !strings.Contains(texts[name], expected) || strings.Contains(texts[name], replaced) {
+					t.Errorf("%s: expected %q, got %q", name, expected, texts[name])
+				}
+			}
+		})
+	}
+}
+
 // TestBridgeTransferReachesItsServer guards that a transfer reaches the ratd its server argument
-// names, over that server's own bundle, and contacts no other server (G2).
+// names, over that server's own bundle, and contacts no other server.
 func TestBridgeTransferReachesItsServer(t *testing.T) {
 	bt := startBridgeTransfersTest(t, "one", "two")
 	content := randomFile(t, filepath.Join(bt.local, "up.bin"), 64<<10, 0o644)
@@ -283,7 +324,7 @@ func TestBridgeTransferReachesItsServer(t *testing.T) {
 }
 
 // TestBridgeUploadIsAJobPerServer guards that one file uploaded to the same remote path on two
-// servers is two jobs, both of which arrive (G3): a remote path is a file on each machine, so the
+// servers is two jobs, both of which arrive: a remote path is a file on each machine, so the
 // server is part of the key of an upload. Were it not, the second call would be answered by the
 // job of the first, which tells the copy done, and the second machine would never be asked.
 func TestBridgeUploadIsAJobPerServer(t *testing.T) {
@@ -307,8 +348,33 @@ func TestBridgeUploadIsAJobPerServer(t *testing.T) {
 	}
 }
 
+// TestBridgeTransferLogsItsServer guards that the line rat logs when a transfer ends names the
+// server it ran against: one file uploaded to the same remote path on two servers is two copies
+// (see TestBridgeUploadIsAJobPerServer), whose lines hold the same paths and the same size, so an
+// operator tells which machine each copy went to by that name alone.
+func TestBridgeTransferLogsItsServer(t *testing.T) {
+	bt := startBridgeTransfersTest(t, "one", "two")
+	randomFile(t, filepath.Join(bt.local, "up.bin"), 64<<10, 0o644)
+	// one remote path for the two servers, as an agent copying a file to every machine gives it:
+	// what the two lines differ in is their server, the paths and the size being the same
+	remote := filepath.Join(bt.servers["one"].remote, "up.bin")
+	bt.expect(t, uploadTool, transferArgs("one", "up.bin", remote, nil), false,
+		"Uploaded up.bin to "+remote+" (64 KiB): created.")
+	bt.expect(t, uploadTool, transferArgs("two", "up.bin", remote, map[string]any{"overwrite": true}), false,
+		"Uploaded up.bin to "+remote+" (64 KiB): replaced by a new file.")
+	// the line of a job is written before the call it answers: a call told the copy done finds it
+	ended := "msg=transfer direction=" + uploadTool + " local=up.bin remote=" + remote + " outcome=ok"
+	for _, name := range []string{"one", "two"} {
+		if !slices.ContainsFunc(strings.Split(bt.rat.logs.String(), "\n"), func(line string) bool {
+			return strings.Contains(line, ended) && strings.Contains(line, "server="+name)
+		}) {
+			t.Errorf("expected the copy to %s logged with its server:\n%s", name, bt.rat.logs)
+		}
+	}
+}
+
 // TestBridgeDownloadHoldsOneLocalPath guards that a download whose local path a job of another
-// server already holds is refused (G4), with a sentence naming that server and the remote path it
+// server already holds is refused, with a sentence naming that server and the remote path it
 // copies from: the transfers directory is one for every server, so that path is one file, which
 // one download at a time writes.
 func TestBridgeDownloadHoldsOneLocalPath(t *testing.T) {
@@ -333,7 +399,7 @@ func TestBridgeDownloadHoldsOneLocalPath(t *testing.T) {
 }
 
 // TestBridgeTransferJoinsItsOwnServer guards that a transfer joins the job of another call only
-// when the two are identical (G5): the same paths on the same server wait for one copy, told once,
+// when the two are identical: the same paths on the same server wait for one copy, told once,
 // where the same paths on another server are a copy of their own.
 func TestBridgeTransferJoinsItsOwnServer(t *testing.T) {
 	shortWait(t, 300*time.Millisecond)
@@ -349,12 +415,12 @@ func TestBridgeTransferJoinsItsOwnServer(t *testing.T) {
 	if got := bt.servers["one"].fake.count(); got != 1 {
 		t.Errorf("expected one transfer request for the two calls, got %d", got)
 	}
-	// the same paths on another server: refused rather than joined, that path being held (G4)
+	// the same paths on another server: refused rather than joined, that path being held
 	bt.expect(t, downloadTool, transferArgs("two", "out.bin", remote, nil), true,
 		"A transfer to out.bin from "+remote+" on one is under way: ")
 }
 
-// TestBridgeTransferCanceledCallKeepsItsJob guards a transfer call the harness cancels (G7): its
+// TestBridgeTransferCanceledCallKeepsItsJob guards a transfer call the harness cancels: its
 // wait ends, the transfer goes on, and its outcome is kept for the next call with its paths and
 // its server, rather than consumed by the call that was canceled.
 func TestBridgeTransferCanceledCallKeepsItsJob(t *testing.T) {
@@ -381,8 +447,8 @@ func TestBridgeTransferCanceledCallKeepsItsJob(t *testing.T) {
 	}
 }
 
-// TestBridgeTransferRefusesItsServer guards the refusals of a transfer call by its server argument
-// (G8), each with a sentence of its own and no job started: no server, a server the bridge does
+// TestBridgeTransferRefusesItsServer guards the refusals of a transfer call by its server argument,
+// each with a sentence of its own and no job started: no server, a server the bridge does
 // not reach, a server whose bundle did not load, and a server whose ratd serves no transfer
 // endpoints. The first three are the refusals the nine tools of ratd give, from one code.
 //
@@ -445,7 +511,7 @@ func TestBridgeTransferRefusesItsServer(t *testing.T) {
 }
 
 // TestBridgeTransferKeepsItsOwnBound guards that a transfer call is not cut by the bound the bridge
-// puts on a call it sends to a server (G9): a transfer answers itself after transferWait, telling
+// puts on a call it sends to a server: a transfer answers itself after transferWait, telling
 // its progress, where a request bounded below it would be cut and the call told the server did not
 // answer, losing the progress an agent needs to know the transfer is alive.
 func TestBridgeTransferKeepsItsOwnBound(t *testing.T) {
@@ -465,8 +531,8 @@ func TestBridgeTransferKeepsItsOwnBound(t *testing.T) {
 	}
 }
 
-// TestBridgeTransfersStopWithRat guards that the transfers of the bridge are closed when it stops
-// (G11): a transfer under way is cut and its temporary file removed before rat exits, as the relay
+// TestBridgeTransfersStopWithRat guards that the transfers of the bridge are closed when it stops:
+// a transfer under way is cut and its temporary file removed before rat exits, as the relay
 // closes its own.
 func TestBridgeTransfersStopWithRat(t *testing.T) {
 	bt := startBridgeTransfersTest(t, "one", "two")
@@ -486,7 +552,7 @@ func TestBridgeTransfersStopWithRat(t *testing.T) {
 }
 
 // TestRelayTransferToolsNameNoServer guards that the two file transfers the relay serves are what
-// they were (G12): the same descriptions as the bridge serves, word for word, and schemas naming
+// they were: the same descriptions as the bridge serves, word for word, and schemas naming
 // no server, the argument being the bridge's alone. A call of the relay reaches the one ratd of
 // its bundle, and has no server to name.
 func TestRelayTransferToolsNameNoServer(t *testing.T) {
@@ -524,7 +590,7 @@ func TestRelayTransferToolsNameNoServer(t *testing.T) {
 	}
 }
 
-// TestTransfersOneForEveryServer guards the state the refusals of the bridge rest on (G14): one
+// TestTransfersOneForEveryServer guards the state the refusals of the bridge rest on: one
 // transfers serves every server, holding one job map, and each job records the server it runs
 // against. One per server would answer a call of its own server as well, and lose every refusal
 // naming another: two job maps never see each other's local paths.

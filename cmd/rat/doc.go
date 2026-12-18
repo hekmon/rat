@@ -56,9 +56,10 @@
 // machine of a ratd, their bytes never reaching a model. In the relay, rat adds them to the tool
 // list ratd answers; in the bridge, it serves them in its own list, each of their calls naming the
 // server it copies to or from, as every other call does there. It answers their calls itself, over
-// the transfer endpoints of ratd (package connect), naming them in the copy hints of the texts of
-// ratd it relays. A transfer outlasting a call goes on as a job, found again by its paths and its
-// server. An end of a transfer may be a named pipe, a portal: one ratd makes on its
+// the transfer endpoints of ratd (package connect), and names them in the copy hints of the texts
+// of ratd: in the answers the relay passes on, and in the instructions and tool descriptions the
+// bridge serves of its own. A transfer outlasting a call goes on as a job, found again by its
+// paths and its server. An end of a transfer may be a named pipe, a portal: one ratd makes on its
 // machine (remote_pipe), one rat makes in its directory (local_pipe, not on Windows), or both. The
 // directory is one for every server: a local path names one file, and a transfer of one server is
 // refused the destination or the pipe a transfer of another holds there. Without the directory,

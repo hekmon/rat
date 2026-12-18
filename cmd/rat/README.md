@@ -357,15 +357,19 @@ such pipe in its file system: `local_pipe` is refused there, before anything is 
 **The texts of ratd name the tools.** The descriptions of `write_file` and `read_file`, and the
 instructions, point a file the agent only moves to "a tool copying files by path if you have
 one": ratd can not know whether its client offers one. rat, offering its transfers, puts in place
-of each such sentence one naming its tools ("use upload_file"), in the answers carrying them
-(`initialize`, `server/discover` from protocol 2026-07-28 on, `tools/list`): found as they are,
-none of their characters being one JSON escapes, the rest of the answer left untouched. The
-sentences are declared in package `cmd/ratd/tools` with both sides; a ratd of another version,
-whose sentences differ, keeps its generic ones, still true. Rejected: ratd naming the tools of rat
-conditionally, which a harness connected directly never has; rat rewriting the texts of ratd
-freely, which a sentence changed between versions would silently miss; a header telling ratd
-that rat offers its transfers, for ratd to write its texts accordingly, a header of rat's own on
-`/mcp`.
+of each such sentence one naming its tools ("use upload_file"). The relay replaces them in the
+answers carrying them (`initialize`, `server/discover` from protocol 2026-07-28 on, `tools/list`):
+found as they are, none of their characters being one JSON escapes, the rest of the answer left
+untouched. The bridge serves its instructions and the descriptions of the nine tools from its own
+release, no answer of a server carrying them, and replaces them there, as it starts: an agent of
+the file mode reading `write_file` is pointed at the two tools too. What it passes on of a server
+is the instructions `list_servers` returns, where the generic sentence is left as that server
+wrote it, true of an agent that has such a tool. The sentences are declared in package
+`cmd/ratd/tools` with both sides; a ratd of another version, whose sentences differ, keeps its
+generic ones, still true. Rejected: ratd naming the tools of rat conditionally, which a harness
+connected directly never has; rat rewriting the texts of ratd freely, which a sentence changed
+between versions would silently miss; a header telling ratd that rat offers its transfers, for
+ratd to write its texts accordingly, a header of rat's own on `/mcp`.
 
 ## Errors
 

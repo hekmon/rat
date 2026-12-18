@@ -136,8 +136,13 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 			"%s The pipe is deleted, but a command reading it still waits, having seen no end of its input: stop it "+
 			"in its shell, then call %s again with cancel to close the portal.", q.remote, q.local,
 			sizeText(p.Moved()), sizeText(download.Size), cause, q.tool)
-		t.logger.Info("portal broken", "direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
-			"error", end.LinkErr)
+		broken := []any{"direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
+			"error", end.LinkErr}
+		if q.server != "" {
+			// the server of the portal, as the line of a transfer ending names it (see run)
+			broken = append(broken, "server", q.server)
+		}
+		t.logger.Info("portal broken", broken...)
 		close(j.broken)
 		// P5: the job holds the end open, the command seeing no end, until a cancel or rat stopping
 		<-ctx.Done()
@@ -225,8 +230,13 @@ func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, e
 			"The local pipe %s is deleted, but a command reading it still waits, having seen no end of its input: stop "+
 			"it in its shell, then call %s again with cancel to close the portal.", q.remote, q.local,
 			sizeText(p.Moved()), cause, q.local, q.tool)
-		t.logger.Info("portal broken", "direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
-			"error", end.LinkErr)
+		broken := []any{"direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
+			"error", end.LinkErr}
+		if q.server != "" {
+			// the server of the portal, as the line of a transfer ending names it (see run)
+			broken = append(broken, "server", q.server)
+		}
+		t.logger.Info("portal broken", broken...)
 		close(j.broken)
 		// P5: the job holds the end open, the command seeing no end, until a cancel (which asks ratd
 		// first, see closeOnCancel) or rat stopping

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -611,6 +612,40 @@ func TestUploadFromPipeGoAhead(t *testing.T) {
 	expectNothingLeft(t, tr.dir)
 	close(release)
 	openUploadPipe(t, tr, "/remote/dst.bin", nil)
+}
+
+// TestUploadFromPipeHoldsItsLocalPath guards a second portal asking for the pipe of one already
+// open, to another remote path: refused, told which portal holds that pipe and between which
+// paths, so that the agent knows which call to cancel. The two are two jobs, their remote paths
+// differing (see key), so nothing but the pipe tells rat they meet: the local path is where rat
+// makes one pipe, and the first portal keeps it, ratd never asked for the second.
+func TestUploadFromPipeHoldsItsLocalPath(t *testing.T) {
+	hang := make(chan struct{})
+	// as in TestUploadFromPipeCutBeforeCommand: released once the test opened the portal, which
+	// takes a call of its own, the refusal that follows taking none of its own time
+	bound := transferWait + exchangeBound + stepBound
+	var asked atomic.Int64
+	tr := uploadPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusContinue)
+		if !released(t, bound, "the test releasing the upload gone ahead, its portal open", hang) {
+			return
+		}
+	})
+	// before the fake stops, which waits for its handler
+	release := sync.OnceFunc(func() { close(hang) })
+	t.Cleanup(release)
+	openUploadPipe(t, tr, "/remote/dst.bin", nil)
+	text, isError := callTold(t, tr, context.Background(), uploadTool, uploadPipeArgs("/remote/other.bin", nil))
+	if want := "in.pipe is already the pipe of the portal from in.pipe to /remote/dst.bin: close that portal with " +
+		"cancel, or give another local_path."; !isError || text != want {
+		t.Errorf("expected the pipe told held by the portal holding it, got %v: %q, expected %q", isError, text, want)
+	}
+	// the pipe of the first portal, untouched, and nothing asked of ratd for the second
+	expectFIFO(t, filepath.Join(tr.dir, "in.pipe"))
+	if got := asked.Load(); got != 1 {
+		t.Errorf("expected the refused portal to ask ratd nothing, got %d requests", got)
+	}
 }
 
 // expectCut checks the upload from the local pipe of tr told cut (Cut, nothing held): an error

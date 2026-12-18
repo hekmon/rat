@@ -1163,8 +1163,16 @@ func (t *transfers) run(ctx context.Context, j *job) {
 	case isError:
 		outcome = "error"
 	}
-	t.logger.Info("transfer", "direction", j.request.tool, "local", j.request.local, "remote", j.request.remote,
-		"outcome", outcome, "bytes", j.moved.Load(), "duration", time.Since(j.started))
+	line := []any{"direction", j.request.tool, "local", j.request.local, "remote", j.request.remote,
+		"outcome", outcome, "bytes", j.moved.Load(), "duration", time.Since(j.started)}
+	if j.request.server != "" {
+		// which machine the copy went to or came from: the transfers directory is one for every
+		// server, so two jobs of two servers may hold the same two paths (see key), their lines then
+		// differing in nothing else. Nothing in the single mode, whose calls name no server, as its
+		// texts name none (see onServer)
+		line = append(line, "server", j.request.server)
+	}
+	t.logger.Info("transfer", line...)
 	close(j.done)
 }
 
