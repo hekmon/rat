@@ -822,7 +822,8 @@ mark with the change making it true.
   already sent.
 - **G8. Nothing waits on a transfer.** A tool call waits 50 seconds at most
   (`tools.MaxWaitSeconds`), and stopping ratd or rat cuts their transfers at once. A transfer still
-  running is found again by its paths, and its outcome kept until told.
+  running is found again by its paths, and by the machine its call named where rat reaches several,
+  its outcome kept until told.
 - **G9. No byte to the model.** A transfer tells paths, sizes, modes and the errors of the system,
   never content.
 
@@ -880,12 +881,13 @@ as it was.
 - **L11. Windows** (rat only): built and vetted, not tested.
 - **L12. rat restarting** cuts its transfers and forgets their outcomes: G3 holds, a file written
   in place is unknown.
-- **L13. One file, two transfers.** rat knows a transfer by its destination as written, cleaned:
-  `~/x` and the absolute path it stands for, or two paths through a link of ratd's machine, are
-  two transfers of rat to one file, as are those of two rats. G3 and G7 hold for each: without
-  `in_place` the last one placed stays, whole, and writes in place go one at a time. A write
-  in place told done (an upload with `in_place`, `write_file`) may have written a file another
-  transfer replaced by a new one meanwhile: its bytes are then in no file at the path.
+- **L13. One file, two transfers.** rat knows a transfer by its destination as written, cleaned,
+  and an upload by the machine it writes to as well: `~/x` and the absolute path it stands for, or
+  two paths through a link of ratd's machine, are two transfers of rat to one file, as are those of
+  two rats, where one remote path on two machines is two transfers to two files. G3 and G7 hold for
+  each: without `in_place` the last one placed stays, whole, and writes in place go one at a time.
+  A write in place told done (an upload with `in_place`, `write_file`) may have written a file
+  another transfer replaced by a new one meanwhile: its bytes are then in no file at the path.
 - **L14. Directories.** The missing directories of an upload are created before the go-ahead and
   left by whatever ends it; an upload cut, canceled, told unreachable or whose answer was lost does
   not name them.
@@ -1091,12 +1093,13 @@ Q23 are of that kind), and no code.
   every option of the transfer of a file. A new file made from a pipe takes the bits of that source
   as from any other, those of the pipe, 0600, minus the umask.
 - **P8. A close packs up.** `cancel` closes the portal of its paths: each side closes its end and
-  deletes its pipe. The paths alone name it: it works after a cut and, for a portal ratd holds (a
-  remote pipe), from a rat started again and from another rat of the session (a cut rat has not
-  told yet: Q20; a local pipe another rat holds: Q21). A portal whose only pipe is local is its
-  rat's alone, ratd holding a transfer of a file and no portal: no other rat closes it, and a rat
-  started again finds none (the pipe a killed rat leaves: Q9). A portal broken is known by its
-  paths until closed, and opening another there is refused meanwhile.
+  deletes its pipe. Its paths name it, with the machine its call names where rat reaches several:
+  it works after a cut and, for a portal ratd holds (a remote pipe), from a rat started again and
+  from another rat of the session (a cut rat has not told yet: Q20; a local pipe another rat holds:
+  Q21). A portal whose only pipe is local is its rat's alone, ratd holding a transfer of a file and
+  no portal: no other rat closes it, and a rat started again finds none (the pipe a killed rat
+  leaves: Q9). A portal broken is known by its paths until closed, and opening another there is
+  refused meanwhile.
 - **P9. The names go first.** At a close, and at a cut as it sees it (Q15, Q22), each side deletes
   its pipe at once (a download its client does not take: Q24), whatever becomes of a command
   still at it: a command arriving later is told there is no such file, rather than left waiting
@@ -1106,17 +1109,17 @@ Q23 are of that kind), and no code.
 - **P11. Each command is accounted for.** An answer about a portal that ended tells, for each
   pipe, what its command saw: the end of its input once all of it came; the end of its input
   after N bytes of a stream that was not whole; a broken pipe; or that it still waits.
-- **P12. Nothing waits on a portal.** A tool call waits 50 seconds at most, the same paths again
-  following the portal, and stopping rat or ratd is never delayed by one (G8). The outcome of a
-  transfer rat runs is kept until told (Q18 for a close it runs none for). No byte reaches the
-  model (G9).
+- **P12. Nothing waits on a portal.** A tool call waits 50 seconds at most, the same paths and the
+  same machine again following the portal, and stopping rat or ratd is never delayed by one (G8).
+  The outcome of a transfer rat runs is kept until told (Q18 for a close it runs none for). No byte
+  reaches the model (G9).
 
 **Outcomes.** Every answer about a portal conveys one of these states, the opening cut of Q17
 aside, which tells that ratd's side is not known.
 
 | State | When | What the agent does |
 |---|---|---|
-| Ready | it opened | starts its commands, calls again with the same paths |
+| Ready | it opened | starts its commands, calls again with the same paths and machine |
 | Done | its source ended and all of it was delivered | reads the exit statuses of its commands |
 | Stopped | the command reading left before the end of the source; the command writing got a broken pipe | reads why in its terminal |
 | Cut, nothing held | the link lost or the source failing, the destination a file: the file untouched, a command still writing got a broken pipe. A command that had closed its end, all it wrote taken, saw nothing of what failed after it: ratd failing to write the file, untouched, or its answer lost, the file then written or not, as for a file upload | fixes the cause, opens again; the answer lost, checks the file first |
@@ -1185,10 +1188,11 @@ aside, which tells that ratd's side is not known.
   it by its path only once it made it. Not answered within 50 seconds of the cancel, the opening
   is cut on rat's side and told so: whether it reached ratd is not known, and the same `cancel`
   again asks ratd.
-- **Q18. A close rat has no transfer for.** A `cancel` finding no transfer in rat (rat restarted,
-  a cut already told) is one request to ratd, and its answer is its telling: rat has nothing to
-  keep it in. The answer lost, the harness giving up on the call, what the command at the pipe
-  saw is told to nobody, and the same `cancel` again tells nothing is open there, which is true.
+- **Q18. A close rat has no transfer for.** A `cancel` finding no transfer in rat (rat restarted, a
+  cut already told, an upload closed on another machine) is one request to the ratd its call names,
+  and its answer is its telling: rat has nothing to keep it in. The answer lost, the harness giving
+  up on the call, what the command at the pipe saw is told to nobody, and the same `cancel` again
+  tells nothing is open there, which is true.
 - **Q19. Ready and a cancel crossing.** A call made once a `cancel` was asked is not told ready.
   A call already waiting for the opening when the `cancel` comes may be: the portal did open,
   and the `cancel` then tells it closed. Both answers are true, in that order; the agent, which

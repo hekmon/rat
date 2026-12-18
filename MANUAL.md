@@ -539,7 +539,8 @@ One entry per machine in a harness repeats the same nine tool definitions in the
 model, machine after machine, about 17.8 kB each, where only the machine to act on differs. rat
 started with a file naming the machines is one entry for all of them: the nine tools take one
 argument more, `server`, naming the machine to act on, and a tenth tool, `list_servers`, tells
-which machines answer and what each says of itself.
+which machines answer and what each says of itself. With `--transfers-dir`, the two file transfers
+come as well, taking that argument too: twelve tools, eleven of them naming a machine.
 
 Write the file, one table per machine under `servers`, each with the address of its ratd and the
 client directory to present to it:
@@ -606,9 +607,11 @@ What to know when running it that way:
   the descriptions of `create_window`, `list_windows`, `send_text` and `wait_window` name it again
   for what a machine's terminals may do; `read_window` and `read_file` name the read budget as that
   machine's instead, its value told nowhere in that mode.
-- **The file transfers are not offered**: `--transfers-dir` is refused with `--servers`. A transfer
-  copies files between the machine of the harness and one machine; use an entry of its own, with
-  `--server` and `--bundle`, for a machine agents copy files to and from.
+- **The file transfers name their machine too**: `upload_file` and `download_file` take the
+  `server` argument as every other tool does, and one transfers directory serves every machine. A
+  remote path is a file on each machine, so one file uploaded to the same path on two machines is
+  two transfers, both arriving; a local path is one file whatever the machine, so a second download
+  into a path a transfer already holds is refused, told which machine holds it.
 - **Nothing is shared between machines**: a window of one is not a window of another, each machine
   has its own `main`, and a file written on one is not on the others. Each machine still keeps rat
   to the session its certificate names, as it does with one entry per machine.
@@ -661,12 +664,12 @@ transfer. In the harness, with its client directory:
   is a new file in its place, unless written in place: it belongs to the user that wrote it, and
   its hard links and extended attributes are lost.
 - **Long transfers.** A call waits 50 seconds at most; a longer copy goes on in rat, the agent told
-  its progress, and finds it again by calling with the same paths. Stopping rat (the harness
-  quitting) or ratd cuts the transfers under way, removing their temporary files: only a file
-  already received whole may still be written, an upload by ratd, a download by rat. A file
-  written in place may be left partly written, which nobody tells the agent when rat itself
-  stopped. A transfers directory on a file system that stops answering (a stale NFS mount) holds
-  the exit of rat until it answers.
+  its progress, and finds it again by calling with the same paths, and the same `server` where rat
+  reaches several machines. Stopping rat (the harness quitting) or ratd cuts the transfers under
+  way, removing their temporary files: only a file already received whole may still be written, an
+  upload by ratd, a download by rat. A file written in place may be left partly written, which
+  nobody tells the agent when rat itself stopped. A transfers directory on a file system that
+  stops answering (a stale NFS mount) holds the exit of rat until it answers.
 - **Pipes, for a stream.** With `remote_pipe`, `local_pipe` or both, an end of a transfer is a
   named pipe instead of a file, which makes it a portal: what a command of the agent writes into a
   pipe is copied as it comes, into a file or into the pipe of the other machine, where another

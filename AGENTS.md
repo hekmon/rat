@@ -30,13 +30,15 @@ at once, and to know what they leave behind.
 - **`rat` (bridge)**: a stdio MCP server reaching ratd, for harnesses that can not present a
   client certificate (most of them). It has two modes, chosen by how it is started. With
   `--server` and `--bundle` it relays every message to that one ratd, as they are, presenting the
-  certificate, and adds what needs the machine of the harness, which ratd can not reach: with
-  `--transfers-dir`, the file transfers `upload_file` and `download_file`, which it runs itself,
-  a named pipe at their local end included, which it makes in that directory (not on Windows).
-  With `--servers`, a file naming several servers, it is the bridge of all of them: it answers the
-  handshake and the tool list itself, from its own release, with the nine tools of ratd each
-  taking one argument more naming the server to act on and `list_servers` of its own, and sends
-  each call to the server the call names. The transfers are not offered there.
+  certificate. With `--servers`, a file naming several servers, it is the bridge of all of them:
+  it answers the handshake and the tool list itself, from its own release, with the nine tools of
+  ratd each taking one argument more naming the server to act on and `list_servers` of its own,
+  and sends each call to the server the call names. In both modes it adds what needs the machine
+  of the harness, which ratd can not reach: with `--transfers-dir`, the file transfers
+  `upload_file` and `download_file`, which it runs itself, a named pipe at their local end
+  included, which it makes in that directory (not on Windows). In the bridge each of their calls
+  names its server too: twelve tools there, eleven of them naming a server, with one transfers
+  directory for all of them.
 - **`rat-tool`**: the utility. It creates and inspects bundles, and checks a running ratd end to
   end, or every ratd a servers file names. It holds every secondary feature, so that ratd keeps a
   single mode and rat the two above, each chosen by how it is started.
@@ -50,10 +52,11 @@ at once, and to know what they leave behind.
 - **`cmd/ratd/tools`**: the definitions of ratd's tools (names, types, schemas, descriptions and
   annotations, for the facts of a machine handed as plain values), which ratd serves and rat
   reads to build the requests it relays, and the definitions of the ten tools rat serves with a
-  file naming several servers, whose descriptions reword ratd's for a machine the bridge does not
-  know, every sentence written in the same words on both sides one string reached from both; and
-  what else the two agree on: the names of rat's own tools, the bounds of a wait, the copy hints
-  of ratd's texts and what rat puts in their place.
+  file naming several servers whatever else it was started with, whose descriptions reword ratd's
+  for a machine the bridge does not know, every sentence written in the same words on both sides
+  one string reached from both; and what else the two agree on: the names of rat's own tools, the
+  argument naming the server, which the two file transfers rat serves there take as well, the
+  bounds of a wait, the copy hints of ratd's texts and what rat puts in their place.
 - **`internal`**: what the binaries share and no other program imports: the mechanics of a named
   pipe, for the portals (`pipe`), telling that a file changed while it was read (`stamp`), the
   names of the temporary files of a transfer (`tempname`), the flags naming a ratd and a client

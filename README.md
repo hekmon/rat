@@ -184,7 +184,7 @@ itself, in every session, or miss:
 
 ratd adds nine tools to your harness, and instructions telling agents how to use them: the
 terminals are on another machine, and sending a command does not wait for it. rat adds two more
-with `--transfers-dir`, and one more with `--servers`.
+with `--transfers-dir`, and one more with `--servers`: twelve with both.
 
 **Terminals**
 
@@ -221,8 +221,8 @@ Local paths are within the transfers directory: relative to it, or absolute and 
 
 **Several machines**, added by rat with `--servers`, in place of `--server` and `--bundle`: the
 nine tools of the terminals and of the files then take one argument more, `server`, naming the
-machine to act on, and the file transfers are not offered (see [Several
-machines](MANUAL.md#several-machines)):
+machine to act on, and so do the two file transfers where `--transfers-dir` is given as well (see
+[Several machines](MANUAL.md#several-machines)):
 
 | Tool | Parameters | What it does |
 |---|---|---|
@@ -370,8 +370,9 @@ fails if any failed (the form of the file is in [`cmd/rat-tool/README.md`](cmd/r
 reaches every machine the file names, each tool taking a `server` argument naming the one to act
 on, and a `list_servers` tool telling which machines answer and what each says of itself. One
 entry per machine repeats the same nine tool definitions in the context of the model, machine
-after machine; one entry for all of them does not. The file transfers are not offered that way
-(see [Several machines](MANUAL.md#several-machines)).
+after machine; one entry for all of them does not. The file transfers come that way too, with
+`--transfers-dir`, each of their calls naming the machine it copies to or from, as every other
+call does (see [Several machines](MANUAL.md#several-machines)).
 
 A harness able to present a client certificate, and to accept the server without checking its
 host name, can target `https://host:7281/mcp` directly, without rat.
