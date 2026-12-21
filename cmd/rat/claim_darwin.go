@@ -16,7 +16,7 @@ import (
 //
 // What an ordinary open can not do is open a file its owner has no permission to read (measured: a
 // file of mode 0 in a writable directory, which os.Rename over succeeds all the same) or a Unix
-// socket at all. A claim is then left unpinned rather than refused (see holdOpen).
+// socket at all. A claim is then left unpinned rather than refused (see takeClaim).
 func pinFile(path string) (pinnedFile, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_SYMLINK|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {

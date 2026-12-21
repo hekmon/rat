@@ -156,6 +156,55 @@ func TestTransferRefusedAtAnotherSpellingOfAFile(t *testing.T) {
 	expectNoTemporary(t, tt.local)
 }
 
+// TestTransferRefusedAtAnotherNormalisationOfAFile guards that same refusal over the spelling
+// nothing a reader sees tells apart: a transfer whose local path reaches a file the directory holds
+// under the other Unicode normalisation of the very same name, with no second job anywhere. It is
+// refused, and the refusal names the name the file has, so that the agent can ask for it. Where the
+// two normalisations are two files of that file system, the second transfer is served and the
+// directory holds both, each under the name its call gave.
+//
+// Driven beside the case spelling because the names this refusal compares are strings of bytes: the
+// directory answers with the normalisation the file was created under, and a call giving the other
+// one matches no entry, while the file system reaching one file by both is what makes a sentence
+// about a name no entry carries necessary at all. Its answer reads as naming one file twice, the
+// two spellings printing the same.
+func TestTransferRefusedAtAnotherNormalisationOfAFile(t *testing.T) {
+	tt := startTransfers(t)
+	nfc, nfd := normalisations(t, "back.bin")
+	oneFile := namesOneFile(t, tt.local, nfc, nfd)
+	first := filepath.Join(tt.remote, "first.bin")
+	kept := randomFile(t, first, 2<<10, 0o644)
+	second := filepath.Join(tt.remote, "second.bin")
+	other := randomFile(t, second, 1<<10, 0o644)
+	tt.expect(t, downloadTool, map[string]any{"remote_path": first, "local_path": nfc}, false,
+		"Downloaded "+first+" to "+nfc+" (2 KiB): created.")
+	args := map[string]any{"remote_path": second, "local_path": nfd, "overwrite": true}
+	if !oneFile {
+		tt.expect(t, downloadTool, args, false, "Downloaded "+second+" to "+nfd+" (1 KiB): created.")
+		expectContent(t, filepath.Join(tt.local, nfc), kept, 0o644&^umask())
+		expectContent(t, filepath.Join(tt.local, nfd), other, 0o644&^umask())
+		return
+	}
+	// with overwrite, which is what refreshing a file gives: refused all the same, the name being
+	// the thing the agent got wrong, and told which normalisation the file is stored under
+	refusal := nfd + " reaches " + nfc + ", which is the name this file system holds for it. Call download_file " +
+		"again with " + nfc + ", or give a name no file of that directory has."
+	for _, call := range []map[string]any{{"remote_path": second, "local_path": nfd}, args} {
+		if text, isError := tt.call(t, downloadTool, call); !isError || text != refusal {
+			t.Errorf("expected %q, got %v: %q", refusal, isError, text)
+		}
+	}
+	// nothing replaced, and the upload of that name refused the same way
+	expectContent(t, filepath.Join(tt.local, nfc), kept, 0o644&^umask())
+	upRefusal := nfd + " reaches " + nfc + ", which is the name this file system holds for it. Call upload_file " +
+		"again with " + nfc + ", or give a name no file of that directory has."
+	if text, isError := tt.call(t, uploadTool, map[string]any{"remote_path": filepath.Join(tt.remote, "up.bin"),
+		"local_path": nfd}); !isError || text != upRefusal {
+		t.Errorf("expected %q, got %v: %q", upRefusal, isError, text)
+	}
+	expectNoTemporary(t, tt.local)
+}
+
 // normalisations returns one name in the two Unicode normalisations a file system may fold: NFC,
 // where é is a single code point, and NFD, where it is an e followed by a combining accent. The
 // same pair cmd/ratd spells for its own half of a transfer (see spellingsOf there), so that the two

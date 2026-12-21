@@ -95,7 +95,7 @@ func TestDownloadClaimsItsDestinationBeforeItsBody(t *testing.T) {
 	}
 	// what checkLocal says of it is what another job of this rat meets only when nothing live holds
 	// the path: here the claim answers first, and the sentence names the job (see
-	// TestUploadRefusedAtTheDestinationOfADownload)
+	// TestOneFileOneJobAcrossKinds)
 	tr := &transfers{dir: tt.local}
 	if refused := tr.checkLocal("big.bin", info, transferRequest{tool: uploadTool}); refused == "" {
 		t.Error("expected checkLocal to refuse what holds a download's destination")

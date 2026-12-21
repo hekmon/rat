@@ -9,7 +9,7 @@ import (
 // pinFile holds the file at path open, with an ordinary open: the systems left are those with
 // neither Linux's O_PATH nor the flags of macOS, Windows among them, where no test of rat runs at
 // all. An open that refuses the file leaves the claim unpinned rather than refusing the transfer
-// (see holdOpen), which is what keeps a download working wherever the kinds of file a claim is
+// (see takeClaim), which is what keeps a download working wherever the kinds of file a claim is
 // taken on can not be opened.
 func pinFile(path string) (pinnedFile, error) {
 	file, err := os.Open(path)

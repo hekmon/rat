@@ -13,7 +13,7 @@ import (
 // nothing more, needs no permission on it and blocks on nothing, which a FIFO would. O_NOFOLLOW is
 // not optional — the placeholder of a download is a symbolic link leading nowhere, which O_PATH
 // alone resolves and fails ENOENT for — and these are the flags internal/pipe already pins the pipe
-// of a portal with (see Pin there), so a claim is held the way a pipe already is.
+// of a portal with (see pin there), so a claim is held the way a pipe already is.
 func pinFile(path string) (pinnedFile, error) {
 	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {

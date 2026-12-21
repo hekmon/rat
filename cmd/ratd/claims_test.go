@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -488,7 +489,10 @@ func TestUploadThroughLinkedDirectory(t *testing.T) {
 // TestThirdTransferRefusedAtTwoUploadsInPlace guards the one pair of transfers ratd lets share a
 // remote path — two uploads writing in place, which fileLocks serialises — against everything else
 // arriving there: both hold an entry of their own, so a third transfer meets one of them whichever
-// of the two is still running, and is refused before its body.
+// of the two is still running, and is refused before its body. Both moments are driven: an upload
+// arriving while the two are under way, which the first of the pair answers for, and one arriving
+// once the first has been answered and the second is writing, which only the second's own entry
+// answers for.
 //
 // With an entry for the first alone, the path is free the moment that one is answered, while the
 // second is still writing into the file: a third upload then replaces the file under it and both
@@ -528,8 +532,18 @@ func TestThirdTransferRefusedAtTwoUploadsInPlace(t *testing.T) {
 		second <- err
 	}()
 	expectWaiting(t, waiting, path)
-	if held := claimsAt(r.d, path); len(held) != 2 {
+	held := claimsAt(r.d, path)
+	if len(held) != 2 {
 		t.Errorf("expected both uploads writing in place to hold their path, %d claims held", len(held))
+	}
+	// the first of the two moments a third transfer may arrive in: both under way, which the first
+	// of the pair answers for
+	refused := "An upload to " + path + " is under way: wait for it to end, or cancel it, before using that path."
+	early := &fileBody{content: []byte("early")}
+	resp, text, err := sendTransfer(client, newUpload(t, r.addr, path, early, "0644", true))
+	expectRefused(t, "an upload while both of the pair are under way", resp, text, err, http.StatusConflict, refused)
+	if taken := early.taken.Load(); taken != 0 {
+		t.Errorf("expected that upload refused before its body, got %d bytes taken", taken)
 	}
 	// the first ends: the second takes the lock and writes, holding the path by its own entry
 	if err := feed.Close(); err != nil {
@@ -538,11 +552,24 @@ func TestThirdTransferRefusedAtTwoUploadsInPlace(t *testing.T) {
 	if err := <-first; err != nil {
 		t.Fatalf("the first upload: %v", err)
 	}
-	eventually(t, "the second upload holding its path alone", func() bool { return len(claimsAt(r.d, path)) == 1 })
+	// Waited for by the entry of the first going, not by one entry being left: the second moment is
+	// what this test is named for, and a wait for one entry left never reaches it where the second
+	// holds none — the very state the third transfer below must fail on, which would otherwise be
+	// reported as a wait that timed out, about a count, with nothing said of what a transfer
+	// arriving there is served or refused.
+	var firstHeld *claim
+	if len(held) > 0 {
+		firstHeld = held[0]
+	}
+	eventually(t, "the claim of the first upload in place released", func() bool {
+		return !slices.Contains(claimsAt(r.d, path), firstHeld)
+	})
+	if left := claimsAt(r.d, path); len(left) != 1 {
+		t.Errorf("expected the second upload holding its path alone, %d claims held", len(left))
+	}
 	third := &fileBody{content: []byte("third")}
-	resp, text, err := sendTransfer(client, newUpload(t, r.addr, path, third, "0644", true))
-	expectRefused(t, "a third upload", resp, text, err, http.StatusConflict,
-		"An upload to "+path+" is under way: wait for it to end, or cancel it, before using that path.")
+	resp, text, err = sendTransfer(client, newUpload(t, r.addr, path, third, "0644", true))
+	expectRefused(t, "a third upload", resp, text, err, http.StatusConflict, refused)
 	if taken := third.taken.Load(); taken != 0 {
 		t.Errorf("expected the third upload refused before its body, got %d bytes taken", taken)
 	}

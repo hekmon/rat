@@ -29,7 +29,7 @@ import (
 // its own claim by those numbers in order to replace it, would then rename over that stranger, in a
 // directory shared with the commands of agents by design. A descriptor keeps the inode alive: its
 // numbers are given to no other file while the claim is held. This is what internal/pipe already
-// does for the pipe of a portal, and for this reason (see Pin there).
+// does for the pipe of a portal, and for this reason (see pin there).
 //
 // Three kinds of claim, one registry:
 //
@@ -448,9 +448,13 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string) {
 	pin, err := pinFile(full)
 	if err != nil {
 		// The placeholder is a kind an open can hold on every system rat is released for (see
-		// claimTarget), so this is a system whose open refuses it all the same — Windows resolves
-		// the link and finds nothing — and the claim is taken on the look alone rather than the
-		// download being refused for want of a descriptor.
+		// claimTarget), so this open fails for one of two reasons. A system that refuses the kind
+		// all the same, which is Windows, where it resolves the link and finds nothing, so that
+		// every claim of a download there is unpinned; or, on Linux and macOS, the placeholder
+		// just created being gone again — its name removed, or its directory no longer
+		// searchable — which is this state reached by timing rather than by platform. Either way
+		// the claim is taken on the look alone rather than the download being refused for want of
+		// a descriptor.
 		t.logger.Warn("the placeholder of a download could not be held open: its identity rests on what is on disk",
 			"path", full, "error", err)
 	}
