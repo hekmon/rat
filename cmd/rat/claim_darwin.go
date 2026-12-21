@@ -35,6 +35,13 @@ func (p filePin) sameFile(info os.FileInfo) bool {
 	return err == nil && os.SameFile(info, held)
 }
 
+// holdsLink is true, nothing here reading a link through a descriptor: an empty path names the file
+// a descriptor holds on Linux alone (measured on macOS 27.2, of the descriptor pinFile takes:
+// readlinkat with an empty path gives "not a directory", and a read of that descriptor "operation
+// not permitted"). So what the descriptor holds is told from the look of the path beside it, which
+// answers about whatever is at the name, a file that took it inside the open included.
+func (p filePin) holdsLink(string) bool { return true }
+
 func (p filePin) release() {
 	_ = p.file.Close()
 }

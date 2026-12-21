@@ -38,6 +38,20 @@ func (p pathPin) sameFile(info fs.FileInfo) bool {
 	return held.Dev == want.Dev && held.Ino == want.Ino
 }
 
+// holdsLink reads the link the descriptor holds, through the descriptor and not through the path:
+// readlinkat with an empty path answers about the link an O_PATH|O_NOFOLLOW descriptor names, which
+// is the one way to ask what the create made rather than what is at the name now. A descriptor
+// holding anything else answers nothing — a regular file gives EINVAL — so what took the name as
+// this descriptor was being taken is told from the placeholder rat made, which names itself.
+//
+// The buffer is one byte longer than the target: readlinkat truncates silently, so a link leading
+// somewhere longer would otherwise pass for one leading exactly to target.
+func (p pathPin) holdsLink(target string) bool {
+	read := make([]byte, len(target)+1)
+	n, err := unix.Readlinkat(p.fd, "", read)
+	return err == nil && string(read[:n]) == target
+}
+
 func (p pathPin) release() {
 	_ = unix.Close(p.fd)
 }

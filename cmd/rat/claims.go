@@ -82,6 +82,20 @@ func (c *claim) names(info fs.FileInfo) bool {
 	return c.info != nil && os.SameFile(info, c.info)
 }
 
+// holdsItsPlaceholder tells whether the descriptor of this claim, taken on a placeholder, holds the
+// placeholder its download created and not a file that took the name as the descriptor was being
+// taken: the one question about what was created, where every other question here is about what is
+// at the path now. A placeholder names itself (see claimTarget), so reading the link the descriptor
+// holds answers it — where a system lets a link be read through a descriptor at all. Where none
+// does, the answer is true and the look of the path beside it is all there is: a file that took the
+// name inside that one open is then held as this download's own.
+//
+// Asked of a placeholder claim, and true of one no descriptor holds: there is nothing to read, and
+// the identity of such a claim is the look of what was created, taken when it was known.
+func (c *claim) holdsItsPlaceholder() bool {
+	return c.pin == nil || c.pin.holdsLink(claimTarget(c.path))
+}
+
 // pinnedFile is a descriptor rat keeps open on the file a claim holds, which answers whether
 // another path reaches that file. Taken by pinFile, written once per system (claim_linux.go,
 // claim_darwin.go, claim_other.go), the call being the only thing that differs.
@@ -90,6 +104,12 @@ type pinnedFile interface {
 	// False where the descriptor can no longer be asked, which refuses nothing that should have
 	// been refused and is therefore the answer that fails safe here.
 	sameFile(info fs.FileInfo) bool
+	// holdsLink tells whether the descriptor holds a symbolic link leading to target, read through
+	// the descriptor itself, which is what tells the placeholder a download created from a file
+	// that took its name meanwhile (see claim.holdsItsPlaceholder). Only a system that can read a
+	// link through a descriptor answers it; the others return true, having nothing to read, and
+	// leave the question to the look their caller makes beside it
+	holdsLink(target string) bool
 	// release closes the descriptor, after which the numbers of the file may go to another file
 	release()
 }
@@ -105,6 +125,10 @@ func (p openPin) sameFile(info fs.FileInfo) bool {
 	held, err := p.file.Stat()
 	return err == nil && os.SameFile(info, held)
 }
+
+// holdsLink is asked of no claim of this kind: what was created is a question about a download's
+// placeholder, and the source of an upload is a file of the agent's own, opened and never created.
+func (p openPin) holdsLink(string) bool { return true }
 
 func (p openPin) release() {}
 
@@ -149,9 +173,13 @@ func (t *transfers) release(j *job) {
 	}
 	if c.placeholder {
 		// as pipe.Remove does of a pipe: what is at the path now may be the file this download put
-		// there, or someone else's, and neither is rat's to delete
+		// there, or someone else's, and neither is rat's to delete. Two things are asked of the
+		// descriptor for that, not one: that the path names the file it holds, and that what it
+		// holds is the placeholder this download made — a claim refused for holding a file it did
+		// not make is still recorded here, and its file is at the path, so the first question alone
+		// would have the removal delete a file of someone else's
 		switch info, err := os.Lstat(c.path); {
-		case err == nil && c.names(info):
+		case err == nil && c.names(info) && c.holdsItsPlaceholder():
 			if err := os.Remove(c.path); err != nil {
 				t.logger.Warn("failed to remove the placeholder of a download", "path", c.path, "error", err)
 			}
@@ -310,7 +338,10 @@ func spellingText(local, stored string) string {
 // tells the path to use instead when a link leads under the transfers directory, which would be
 // advice about rat's own live claim, and a link naming itself resolves nowhere on any system
 // (measured: "too many levels of symbolic links"), where a link to a name that merely does not
-// exist would take that form the day a file of that name appeared. Rejected: an empty regular file,
+// exist would take that form the day a file of that name appeared. A link naming itself is also
+// what tells the descriptor holds the link rat made: read through the descriptor, its target is
+// this same name, where a file that took the name while the descriptor was being taken has no such
+// target (see claim.holdsItsPlaceholder). Rejected: an empty regular file,
 // which prepare and checkLocal accept, so an upload at a download's destination would read it and
 // be told "created" after sending nothing; and a Unix socket, which macOS can not open at all.
 func claimTarget(full string) string {
@@ -431,6 +462,16 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string) {
 	t.hold(c, nil)
 	made, err := os.Lstat(full)
 	switch {
+	case !c.holdsItsPlaceholder():
+		// The descriptor holds a file this download did not make: something took the name between
+		// the create and the open, no system call doing both at once. Read from the descriptor
+		// itself, which is the only thing that answers about what was created — a look of the path
+		// answers about what is at it now, and that is the same file as the one held here, which
+		// is why the comparison below sees nothing wrong with it. The download lets go rather than
+		// holding what it did not make, as the pipe of a portal does of a path taken as it was
+		// made; what took the name is left there, this claim naming nothing of its own and the
+		// release ending this download removing nothing (see holdsItsPlaceholder).
+		return nil, takenText(local)
 	case err != nil:
 		// Made and not found: the claim could not be taken, and the look is what failed, told as
 		// internal/pipe tells the look that follows its own mkfifo (Make hands that error back as
@@ -438,11 +479,13 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string) {
 		// this look fails in most, the placeholder removed and the name free.
 		return nil, t.localFailure(err, "Claiming", local)
 	case pin != nil && !pin.sameFile(made):
-		// The gap nothing closes: no system call creates a file and hands back a descriptor of what
-		// it created, so between the create and the open the name may have been taken by someone
-		// else, and the download lets go rather than holding what it did not make. What is at the
-		// name is left there, this claim holding another file than the one that answers to it, and
-		// internal/pipe names that state ErrTaken for the pipe of a portal.
+		// The name answers to another file than the descriptor holds: it was taken after the
+		// descriptor was, where the case above is about a name taken before. The placeholder this
+		// download made is still what it holds, and nothing of it was lost, but the name it took
+		// is another file's now and the download lets go rather than copying towards it;
+		// internal/pipe names that state ErrTaken for the pipe of a portal. Where no link can be
+		// read through a descriptor this is the only one of the two windows anything sees, and a
+		// file that took the name before the open is held as this download's own.
 		return nil, takenText(local)
 	case pin == nil:
 		// the identity of a claim no descriptor holds is the look of what was created, recorded now

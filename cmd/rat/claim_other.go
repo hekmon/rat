@@ -29,6 +29,12 @@ func (p filePin) sameFile(info os.FileInfo) bool {
 	return err == nil && os.SameFile(info, held)
 }
 
+// holdsLink is true: these systems read no link through a descriptor either, and Windows, where the
+// open resolves the placeholder instead of holding it, takes no descriptor at all. What the
+// descriptor holds is told from the look of the path beside it, which answers about whatever is at
+// the name, a file that took it inside the open included.
+func (p filePin) holdsLink(string) bool { return true }
+
 func (p filePin) release() {
 	_ = p.file.Close()
 }
