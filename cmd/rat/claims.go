@@ -468,24 +468,23 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string) {
 		// itself, which is the only thing that answers about what was created — a look of the path
 		// answers about what is at it now, and that is the same file as the one held here, which
 		// is why the comparison below sees nothing wrong with it. The download lets go rather than
-		// holding what it did not make, as the pipe of a portal does of a path taken as it was
-		// made; what took the name is left there, this claim naming nothing of its own and the
-		// release ending this download removing nothing (see holdsItsPlaceholder).
+		// holding what it did not make; what took the name is left there, this claim naming nothing
+		// of its own and the release ending this download removing nothing (see
+		// holdsItsPlaceholder). The pipe of a portal has no such answer, a FIFO naming nothing:
+		// what takes its name as it is made is held as the pipe (see internal/pipe).
 		return nil, takenText(local)
 	case err != nil:
-		// Made and not found: the claim could not be taken, and the look is what failed, told as
-		// internal/pipe tells the look that follows its own mkfifo (Make hands that error back as
-		// it came). Not takenText, which says another file holds the name and is false of the state
-		// this look fails in most, the placeholder removed and the name free.
+		// Made and not found: the claim could not be taken, and the look is what failed, told as the
+		// system told it. Not takenText, which says another file holds the name and is false of the
+		// state this look fails in most, the placeholder removed and the name free.
 		return nil, t.localFailure(err, "Claiming", local)
 	case pin != nil && !pin.sameFile(made):
 		// The name answers to another file than the descriptor holds: it was taken after the
 		// descriptor was, where the case above is about a name taken before. The placeholder this
 		// download made is still what it holds, and nothing of it was lost, but the name it took
-		// is another file's now and the download lets go rather than copying towards it;
-		// internal/pipe names that state ErrTaken for the pipe of a portal. Where no link can be
-		// read through a descriptor this is the only one of the two windows anything sees, and a
-		// file that took the name before the open is held as this download's own.
+		// is another file's now and the download lets go rather than copying towards it. Where no
+		// link can be read through a descriptor this is the only one of the two windows anything
+		// sees, and a file that took the name before the open is held as this download's own.
 		return nil, takenText(local)
 	case pin == nil:
 		// the identity of a claim no descriptor holds is the look of what was created, recorded now
@@ -497,7 +496,7 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string) {
 }
 
 // takenText refuses a claim whose path was taken between the file being created and the descriptor
-// holding it, in the words makePipe tells the same state of the pipe of a portal.
+// holding it: what is at the name was opened by nothing of rat's, and nothing of it was touched.
 func takenText(local string) string {
 	return fmt.Sprintf("%s was taken by something else as rat claimed it: nothing was opened.", local)
 }

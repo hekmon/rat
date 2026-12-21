@@ -169,3 +169,66 @@ func TestAbandonAfterTheEnd(t *testing.T) {
 	}
 	_ = end.File.Close()
 }
+
+// TestMakeHoldsThePipeItMade guards what a pipe is told from: Make takes it from the descriptor it
+// opens of what its mkfifo made, not from a look of its path, and keeps hold of it, so a file that
+// takes the name afterwards is never the pipe made — Remove leaves it where it is, and the open of
+// an end finds another file than the pipe (End.NotMade). Where nothing holds the pipe, the numbers
+// of one removed are given to the next file created, which then passes for it: measured in a
+// container on overlayfs (golang:1.27, linux/arm64, 2026-12-21), the numbers were reused in 500 of
+// 500 cycles with nothing holding them and in 0 of 500 with the descriptor held. The control below
+// tells which of the two the file system of this run does: on APFS it gives the numbers of a
+// removed file to no other file, which is what answers for a pipe where no descriptor of one can be
+// had (see pin_other.go).
+func TestMakeHoldsThePipeItMade(t *testing.T) {
+	dir := t.TempDir()
+	p := New(filepath.Join(dir, "out.pipe"), PumpReads)
+	if err := p.Make(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Unpin)
+	// the pipe deleted by someone else (rm in a terminal) and its name taken by a file of theirs
+	if err := os.Remove(p.Path()); err != nil {
+		t.Fatal(err)
+	}
+	theirs := []byte("not the pipe of the portal\n")
+	if err := os.WriteFile(p.Path(), theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The control: a pipe of the same directory, held by nothing, removed and its name taken the
+	// same way. Logged and not asserted: whether its numbers are given to that file is the file
+	// system's answer, and it is what the assertions below are worth on this run.
+	control := New(filepath.Join(dir, "control.pipe"), PumpReads)
+	if err := control.Make(); err != nil {
+		t.Fatal(err)
+	}
+	control.Unpin()
+	if err := os.Remove(control.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(control.Path(), theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next, err := os.Lstat(control.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("with nothing holding a pipe removed, the file created at its name has its numbers: %v",
+		os.SameFile(next, control.made))
+	if err := p.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(p.Path()); err != nil || string(got) != string(theirs) {
+		t.Errorf("expected the file that took the name of the pipe left as it was, got %q, %v", got, err)
+	}
+	file, end := p.openEnd(os.O_RDONLY)
+	if file != nil {
+		t.Cleanup(func() { _ = file.Close() })
+	}
+	if end != nil && end.File != nil {
+		t.Cleanup(func() { _ = end.File.Close() })
+	}
+	if end == nil || !end.NotMade {
+		t.Errorf("expected the open of an end to find another file than the pipe made, got %v, %+v", file, end)
+	}
+}

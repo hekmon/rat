@@ -734,11 +734,10 @@ func (b movingBody) Read(p []byte) (int, error) {
 	return b.download.Read(p)
 }
 
-// makePipe makes p, the pipe of the portal of j, where nothing may be, and pins it, telling why it
-// could not: something there, refused, nothing touched (Q9: a pipe left by a rat killed too, rat
-// deleting no pipe it did not make); the path taken between the pipe made and its pin, left as it
-// is, not the pipe made; anything else as the system tells it, the pipe made then removed. No
-// directory is made for a pipe (P1).
+// makePipe makes p, the pipe of the portal of j, where nothing may be, telling why it could not:
+// something there, refused, nothing touched (Q9: a pipe left by a rat killed too, rat deleting no
+// pipe it did not make); anything else as the system tells it, the pipe made then removed, taking
+// hold of it being what failed then. No directory is made for a pipe (P1).
 //
 // The pipe made is the claim of the portal on its local path, recorded so that another job reaching
 // that file under another name finds it (see claims.go).
@@ -751,22 +750,18 @@ func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
 		case errors.Is(err, fs.ErrNotExist):
 			return t.localFailure(err, "Making the pipe", local) + " Its directory must exist: none is made for a pipe."
 		}
-		return t.localFailure(err, "Making the pipe", local)
-	}
-	err := p.Pin()
-	switch {
-	case errors.Is(err, pipe.ErrTaken):
-		// not removed: what is there now is not the pipe made
-		return fmt.Sprintf("%s was taken by something else as rat made its pipe there: nothing was opened.", local)
-	case err != nil:
+		// Anything else: the pipe was made and taking hold of it is what failed, so what was made
+		// is removed, a portal that could not open leaving nothing. Removing is nothing where
+		// nothing was made.
 		t.removePipe(p)
 		return t.localFailure(err, "Making the pipe", local)
 	}
-	// The look is of a pipe the pin already holds, so it can not be of another file than the one
-	// made; its numbers are no other file's while the pin holds them. The descriptor is
-	// internal/pipe's own and not reachable here, which is why the claim carries the look rather
-	// than a pin of its own, and why outside Linux, where that pin does nothing, the identity of a
-	// pipe rests on what is on disk — the same ground pipe.Remove and openEnd already stand on.
+	// The pipe holds its own identity, taken from the descriptor of what its mkfifo made, so a file
+	// that took the name is never the pipe. That descriptor is internal/pipe's own and not
+	// reachable here, which is why the claim carries a look of the path instead: it is of that pipe
+	// unless something replaced it since the mkfifo, a file put there then being what the
+	// claim holds while the portal itself opens nothing of it, its pump finding another file than
+	// the pipe made (pipe.End.NotMade).
 	if info, err := os.Lstat(p.Path()); err == nil {
 		t.hold(&claim{job: j, path: p.Path(), info: info}, nil)
 	} else {

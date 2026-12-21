@@ -9,8 +9,12 @@
 //
 // A Pipe is made (Make) at its path, where nothing may be, mkfifo failing where anything is, and is
 // told from what may take its path later, deleted by someone else (rm in a terminal) or replaced,
-// by the device and inode numbers it had once made (os.SameFile). Linux reuses those numbers: the
-// pipe is pinned (Pin) for as long as its owner needs it. Every operation by its path checks that
+// by the device and inode numbers it had once made (os.SameFile). Those numbers are taken from a
+// descriptor of the pipe where one can be had, not from a look of its path, which answers about
+// whatever the name holds by then — what took the name since the mkfifo included; that descriptor
+// also holds the pipe, Linux giving the numbers of a file removed to the next file created, until
+// its owner lets go of it (Unpin). Where no descriptor of a FIFO can be had, a look answers
+// instead, with the window that leaves (see pin). Every operation by its path checks that
 // the path names the pipe made, and a file or a link someone else put there is left untouched:
 // opening the other end and removing it look before; the open of an end, blocking, can only look at
 // what it opened (see openEnd).

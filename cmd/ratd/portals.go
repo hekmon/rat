@@ -474,26 +474,21 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 			}
 			return failed(http.StatusConflict, r)
 		}
-		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
-	}
-	// The pipe made is what the claim holds from now on, looked at before the pin: a look that
-	// found another file is caught by the pin, which compares the descriptor it takes with the pipe
-	// as made and refuses the opening (ErrTaken), so no claim is left holding what it did not make.
-	// A look failing leaves the claim its string, as it was between add and here.
-	if info, err := os.Lstat(path); err == nil {
-		d.portals.pipeMade(p.claim, info)
-	}
-	err := p.pipe.Pin()
-	switch {
-	case errors.Is(err, pipe.ErrTaken):
-		// not removed: what is there now is not the pipe made
-		return failed(http.StatusConflict, result{err: err, attrs: attrs, text: fmt.Sprintf("%s was taken by "+
-			"something else as the portal made its pipe there: nothing was opened.", path)})
-	case err != nil:
-		// the pin itself failing (no descriptor left): the pipe made is removed, an opening that
-		// fails leaving nothing, and the reason of the system told
+		// Anything else: the pipe was made and taking hold of it is what failed (no descriptor
+		// left), so the pipe made is removed, an opening that fails leaving nothing (P2), and the
+		// reason of the system told. Removing is nothing where nothing was made.
 		d.removePipe(p)
 		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
+	}
+	// The pipe made is what the claim holds from now on, by the identity the pipe itself holds:
+	// taken from the descriptor of what the mkfifo made, so that a file which took the name is
+	// never the pipe. That descriptor stays internal/pipe's, which is why the look here is of the
+	// path: it is of that pipe unless something replaced it since the mkfifo, a file put
+	// there then being what the claim holds, while the portal itself opens nothing of it, the open
+	// of its end finding another file than the pipe made (End.NotMade). A look failing leaves the
+	// claim its string, as it was between add and here.
+	if info, err := os.Lstat(path); err == nil {
+		d.portals.pipeMade(p.claim, info)
 	}
 	return p, attrs, nil
 }

@@ -15,10 +15,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ErrTaken is the error of Pin finding, at the path of a pipe just made, another file than that
-// pipe.
-var ErrTaken = errors.New("not the pipe made")
-
 // Pipe is a named pipe at a path, made by the process, and the state its pump shares with whoever
 // runs and leaves it.
 type Pipe struct {
@@ -26,9 +22,10 @@ type Pipe struct {
 	// way tells whether the pump reads the pipe or writes into it, which tells how a leave looks
 	// for a command (see OtherEnd)
 	way Way
-	// made is the pipe as made, told apart from what may take its path later
+	// made is the pipe as made, taken from the descriptor holding it where one can be had (see
+	// pin), told apart from what may take its path later
 	made fs.FileInfo
-	// unpin lets go of what keeps made the pipe at its path alone (see Pin)
+	// unpin lets go of what keeps made the pipe at its path alone (see pin)
 	unpin func()
 	// pastOpen tells the pump opened its end while closing was not set: a command opened the pipe,
 	// and the pump no longer waits in its open. seen tells a leave found a command the pump never
@@ -93,23 +90,37 @@ func (p *Pipe) Moved() int64 {
 }
 
 // Make makes p, a named pipe readable and writable by its user alone, where nothing may be, and
-// records what it made. It fails where anything is (fs.ErrExist), atomically, mkfifo creating the
-// pipe or failing: no look before it. Failing, it made nothing, unless the look at what it made
-// failed (its error then not fs.ErrExist), the pipe then left at its path.
+// takes what it made as the pipe: from the descriptor it opens of it where one can be had, from a
+// look of its path elsewhere (see pin). It fails where anything is (fs.ErrExist), atomically,
+// mkfifo creating the pipe or failing: no look before it. Failing otherwise, either the mkfifo
+// failed and nothing was made, or taking hold of what it made failed, the pipe then at its path and
+// taken as made by a look of it; the two are not told apart, and a caller that removes the pipe on
+// every failure (Remove) leaves nothing either way, nothing being made for Remove to delete where
+// the mkfifo is what failed. Only a look failing too leaves the pipe at its path with nothing
+// naming it as made.
 func (p *Pipe) Make() error {
 	if err := unix.Mkfifo(p.path, 0o600); err != nil {
 		return &fs.PathError{Op: "mkfifo", Path: p.path, Err: err}
 	}
-	made, err := os.Lstat(p.path)
-	if err != nil {
+	// Nothing between the mkfifo and the pin: what takes the name in the one call it leaves is
+	// taken for the pipe, and a look here, or a caller left to pin between two calls of its own,
+	// would widen that window rather than close it, no call making a pipe and returning a
+	// descriptor of it.
+	if err := p.pin(); err != nil {
+		// Nothing to take the pipe from but its name, and the pipe made at that name: the look
+		// answers for it, as it does where no descriptor of a FIFO can be had at all, so that what
+		// was made is still removed and an opening that fails leaves nothing. What the look may
+		// name instead is what took the name since the mkfifo, the window a pin taken narrows.
+		if made, lookErr := os.Lstat(p.path); lookErr == nil {
+			p.made = made
+		}
 		return err
 	}
-	p.made = made
 	return nil
 }
 
-// Unpin lets go of what Pin holds, once the pipe is no longer needed: a pump left behind (see
-// Abandon) then touches nothing more. It does nothing without a pin.
+// Unpin lets go of what Make holds of the pipe, once it is no longer needed: a pump left behind
+// (see Abandon) then touches nothing more. It does nothing where nothing is held (see pin).
 func (p *Pipe) Unpin() {
 	p.unpin()
 }
@@ -498,10 +509,14 @@ func (o *Other) Close() {
 	_ = unix.Close(o.watch)
 }
 
-// Remove deletes p, if its path still names it: another file put there is not p's to delete. It
-// returns the error of the removal, none if the pipe was already gone.
+// Remove deletes p, if its path still names the pipe Make took as made: another file put there is
+// not p's to delete, and neither is anything where Make took nothing as made, a pipe nothing names
+// not being deleted by its name (see Make). What took the name inside the one call Make leaves open
+// is what it took as made, and is deleted here as the pipe itself. It returns the error of the
+// removal, none if the pipe was already gone.
 func (p *Pipe) Remove() error {
 	info, err := os.Lstat(p.path)
+	// nothing taken as made answers to no file: os.SameFile is false of it, whatever is at the path
 	if err != nil || !os.SameFile(info, p.made) {
 		return nil
 	}
