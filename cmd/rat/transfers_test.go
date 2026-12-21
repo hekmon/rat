@@ -1295,24 +1295,29 @@ func TestDownloadFileLongName(t *testing.T) {
 	expectNoTemporary(t, tt.local)
 }
 
-// TestDownloadFileAppearedAtLink guards a local file appearing at the destination of a download as
-// its temporary file is linked there, after the last look: the link fails, where a rename would
-// replace the file, and the file found then is not replaced, kept as it appeared.
-func TestDownloadFileAppearedAtLink(t *testing.T) {
-	// set before rat starts, and restored once it stopped (cleanups run in reverse order)
-	link := linkLocal
-	linkLocal = func(oldname, newname string) error {
-		if err := os.WriteFile(newname, []byte("appeared"), 0o600); err != nil {
-			t.Error(err)
-		}
-		return link(oldname, newname)
-	}
-	t.Cleanup(func() { linkLocal = link })
+// TestDownloadFileAppearedAtTheClaim guards a local file appearing at the destination of a download
+// between the look of its local side and the claim it takes there, which the request to ratd and
+// its answer lie between: the claim is refused rather than taken, the download is told what
+// appeared and that nothing was written, and the file is kept exactly as it appeared, neither
+// replaced nor removed. It replaces TestDownloadFileAppearedAtLink, which guarded the same race at
+// the link that ended the copy: a download now holds its destination from before its first byte, so
+// nothing can appear there that late.
+func TestDownloadFileAppearedAtTheClaim(t *testing.T) {
 	tt := startTransfers(t)
 	remote := filepath.Join(tt.remote, "app.bin")
 	randomFile(t, remote, 1<<10, 0o644)
+	// the fake writes the file as the download is asked for, before it answers: after the look of
+	// prepare, before the claim
+	tt.fake.set(func(f *fakeTransfers) {
+		f.meanwhile = func() {
+			if err := os.WriteFile(filepath.Join(tt.local, "x.bin"), []byte("appeared"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "x.bin"}, true,
-		"x.bin exists: set overwrite to replace it.")
+		"x.bin appeared while "+remote+" was being asked for: a file is there. Nothing was copied and nothing there "+
+			"was touched: call download_file again.")
 	expectContent(t, filepath.Join(tt.local, "x.bin"), []byte("appeared"), 0o600)
 	expectNoTemporary(t, tt.local)
 }
@@ -1354,7 +1359,10 @@ func TestDownloadFileWithoutHardLinks(t *testing.T) {
 		return &os.LinkError{Op: "linkat", Old: oldname, New: newname, Err: linkErr.Load().(error)}
 	}
 	t.Cleanup(func() { linkLocal = link })
+	var dir string
+	freeAtPlacing(t, &dir)
 	tt := startTransfers(t)
+	dir = tt.local
 	remote := filepath.Join(tt.remote, "app.bin")
 	content := randomFile(t, remote, 1<<10, 0o644)
 	// ENOTSUP and EOPNOTSUPP are one on Linux: each file is named after its rank
@@ -1395,7 +1403,10 @@ func TestDownloadFilePlacedReplyLost(t *testing.T) {
 		return &os.LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.ENOENT}
 	}
 	t.Cleanup(func() { linkLocal, renameLocal = link, rename })
+	var dir string
+	freeAtPlacing(t, &dir)
 	tt := startTransfers(t)
+	dir = tt.local
 	remote := filepath.Join(tt.remote, "app.bin")
 	content := randomFile(t, remote, 1<<10, 0o644)
 	for _, download := range []struct {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"sync"
 	"syscall"
 
@@ -62,7 +63,7 @@ func (t *transfers) pumpOpens(p *pipe.Pipe) {
 func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bool, bool) {
 	q := j.request
 	p := pipe.New(t.fullPath(q.local), pipe.PumpWrites)
-	if refused := t.makePipe(p, q.local); refused != "" {
+	if refused := t.makePipe(j, p); refused != "" {
 		return refused, true, false
 	}
 	defer p.Unpin()
@@ -358,7 +359,7 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 	q := j.request
 	at := t.at(q)
 	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
-	if refused := t.makePipe(p, q.local); refused != "" {
+	if refused := t.makePipe(j, p); refused != "" {
 		return refused, true, false
 	}
 	defer p.Unpin()
@@ -576,7 +577,7 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 	q := j.request
 	at := t.at(q)
 	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
-	if refused := t.makePipe(p, q.local); refused != "" {
+	if refused := t.makePipe(j, p); refused != "" {
 		return refused, true, false
 	}
 	defer p.Unpin()
@@ -733,17 +734,20 @@ func (b movingBody) Read(p []byte) (int, error) {
 	return b.download.Read(p)
 }
 
-// makePipe makes p, the pipe of a portal at local, where nothing may be, and pins it, telling why
-// it could not: something there, refused, nothing touched (Q9: a pipe left by a rat killed too, rat
+// makePipe makes p, the pipe of the portal of j, where nothing may be, and pins it, telling why it
+// could not: something there, refused, nothing touched (Q9: a pipe left by a rat killed too, rat
 // deleting no pipe it did not make); the path taken between the pipe made and its pin, left as it
 // is, not the pipe made; anything else as the system tells it, the pipe made then removed. No
 // directory is made for a pipe (P1).
-func (t *transfers) makePipe(p *pipe.Pipe, local string) string {
+//
+// The pipe made is the claim of the portal on its local path, recorded so that another job reaching
+// that file under another name finds it (see claims.go).
+func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
+	local := j.request.local
 	if err := p.Make(); err != nil {
 		switch {
 		case errors.Is(err, fs.ErrExist):
-			return fmt.Sprintf("%s exists: rat makes the pipe of a portal itself, at a path where nothing is, and "+
-				"touched nothing there. A pipe left there by a rat that was killed is removed by hand.", local)
+			return t.pipeExistsText(j)
 		case errors.Is(err, fs.ErrNotExist):
 			return t.localFailure(err, "Making the pipe", local) + " Its directory must exist: none is made for a pipe."
 		}
@@ -758,7 +762,39 @@ func (t *transfers) makePipe(p *pipe.Pipe, local string) string {
 		t.removePipe(p)
 		return t.localFailure(err, "Making the pipe", local)
 	}
+	// The look is of a pipe the pin already holds, so it can not be of another file than the one
+	// made; its numbers are no other file's while the pin holds them. The descriptor is
+	// internal/pipe's own and not reachable here, which is why the claim carries the look rather
+	// than a pin of its own, and why outside Linux, where that pin does nothing, the identity of a
+	// pipe rests on what is on disk — the same ground pipe.Remove and openEnd already stand on.
+	if info, err := os.Lstat(p.Path()); err == nil {
+		t.hold(&claim{job: j, path: p.Path(), info: info})
+	} else {
+		t.logger.Warn("the pipe of a portal could not be looked at: another name of it is not refused", "path",
+			p.Path(), "error", err)
+	}
 	return ""
+}
+
+// pipeExistsText refuses the portal of j, something being at the path its pipe is made at: a job of
+// this rat holding or reading that file is named, so that the agent knows which of its own calls to
+// cancel, and nothing tells it to remove by hand what may be its own live pipe or the file its own
+// upload is sending. Where nothing of this rat is there — a file of the user's, a pipe a killed rat
+// left — the sentence says what rat did and did not do, with the name the directory holds for the
+// file when the call gave another.
+func (t *transfers) pipeExistsText(j *job) string {
+	local := j.request.local
+	spelling := ""
+	if info, err := os.Lstat(t.fullPath(local)); err == nil {
+		if holder := t.claimOn(info, j, true); holder != nil {
+			return heldText(j.request, holder)
+		}
+		if stored := t.spellingHeld(local, info); stored != "" {
+			spelling = spellingText(local, stored) + " "
+		}
+	}
+	return spelling + fmt.Sprintf("%s exists: rat makes the pipe of a portal itself, at a path where nothing is, and "+
+		"touched nothing there. A pipe left there by a rat that was killed is removed by hand.", local)
 }
 
 // removePipe deletes p, if its path still names it: another file put there is not rat's to delete.

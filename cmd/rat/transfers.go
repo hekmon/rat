@@ -229,6 +229,19 @@ func (q transferRequest) sameCopy(other transferRequest) bool {
 	return q.source() == other.source() && q.server == other.server
 }
 
+// sameTransfer tells whether other asks for the transfer the request asks for: the same copy
+// (sameCopy) between the same ends. A portal is not the plain copy of the same paths and a pipe at
+// one end is not a pipe at the other, so a call that differs in local_pipe or remote_pipe asks for
+// another transfer and does not join (see join), where today it would be told the progress of a
+// copy and no pipe would be made for it.
+//
+// Only join compares the ends. A cancel finds its job by sameCopy alone, so a cancel reaches the
+// transfer of its paths whatever it says of a pipe: an agent coming back to a portal does not have
+// to remember how it opened it, which is what cancel promises already.
+func (q transferRequest) sameTransfer(other transferRequest) bool {
+	return q.sameCopy(other) && q.localPipe == other.localPipe && q.remotePipe == other.remotePipe
+}
+
 // onServer names the server of the request, after a path of it, in a text of rat: nothing in the
 // single mode, which reaches one ratd and whose calls name no server.
 func (q transferRequest) onServer() string {
@@ -297,6 +310,12 @@ type transfers struct {
 	// jobsMu guards jobs, the transfers under way or ended and not told yet, by key
 	jobsMu sync.Mutex
 	jobs   map[string]*job
+	// claimsMu guards claims, what each live job holds or reads on the file system, by job: the
+	// half of the lookup of a path the keys above can not answer, two strings not being two files
+	// (see claims.go). Its own lock, taken where a job looks at the file system, jobsMu being
+	// released before any disk act
+	claimsMu sync.Mutex
+	claims   map[*job]*claim
 	// running counts the jobs running, waited for when rat stops: each removes its temporary file
 	running sync.WaitGroup
 	// definitions are the definitions of the two tools as the relay serves them, added to the tool
@@ -344,7 +363,8 @@ func newServerTransfers(logger *slog.Logger, dir string, names []string,
 	if info, err := os.Stat(absolute); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("%s is not a directory", dir)
 	}
-	t := &transfers{logger: logger, targets: targets, dir: absolute, jobs: map[string]*job{}}
+	t := &transfers{logger: logger, targets: targets, dir: absolute, jobs: map[string]*job{},
+		claims: map[*job]*claim{}}
 	t.ctx, t.stop = context.WithCancel(context.Background())
 	for _, tool := range []struct {
 		name, first, other, inPlace, more string
@@ -583,21 +603,23 @@ func (t *transfers) join(q transferRequest) (j *job, refused string, ended *job)
 	defer t.jobsMu.Unlock()
 	if j := t.jobs[q.key()]; j != nil {
 		switch {
-		case j.request.sameCopy(q):
+		case j.request.sameTransfer(q):
 			// running or ended: await tells which, an ended job told once, then forgotten
 			return j, "", nil
 		case j.hasEnded():
 			return nil, endedText(j) + fmt.Sprintf(" Nothing was copied from %s%s: call again to copy it.", q.source(),
 				q.onServer()), j
+		case j.request.sameCopy(q):
+			// the same copy between other ends, which is another transfer: it does not join, and
+			// nothing it could do with its own paths would reach the job that holds the key
+			return nil, otherKindText(q, j), nil
 		default:
-			return nil, fmt.Sprintf("A transfer to %s from %s%s is under way: wait for it with its paths%s, or stop it "+
-				"with cancel.", q.destination(), j.request.source(), j.request.onServer(),
-				j.request.andItsServer()), nil
+			return nil, transferHeldText(j.request, ""), nil
 		}
 	}
 	if q.localPipe {
 		if holder := t.portalHolding(q.local); holder != nil {
-			return nil, portalHeldText(q, holder), nil
+			return nil, portalHeldText(q.local, holder, ""), nil
 		}
 	}
 	ctx, cancel := context.WithCancel(t.ctx)
@@ -625,12 +647,14 @@ func (t *transfers) portalHolding(local string) *job {
 	return nil
 }
 
-// portalHeldText refuses a portal at the local path the portal of j already holds, telling which
-// server holds it and between which paths, so that the agent knows which call to cancel: one pipe
-// is made per local path, whatever the server (see join).
-func portalHeldText(q transferRequest, j *job) string {
-	return fmt.Sprintf("%s is already the pipe of the portal from %s to %s%s: close that portal with cancel, or give "+
-		"another local_path.", q.local, j.request.source(), j.request.destination(), j.request.onServer())
+// portalHeldText refuses a job at local, the local path the portal of j already holds, telling
+// which server holds it and between which paths, so that the agent knows which call to cancel: one
+// pipe is made per local path, whatever the server (see join). also is the name the call gave when
+// it reached that pipe under another one, told as well.
+func portalHeldText(local string, j *job, also string) string {
+	return fmt.Sprintf("%s is already the pipe of the portal from %s to %s%s%s: close that portal with cancel, or "+
+		"give another local_path.", local, j.request.source(), j.request.destination(), j.request.onServer(),
+		alsoThat(also, "pipe"))
 }
 
 // giveUpOpening cuts the opening of the portal of j, a cancel asked, if it is not answered within
@@ -674,44 +698,78 @@ var downloaded = func(*job) {}
 // hook for tests, which replace the file there.
 var uploadLooked = func(string) {}
 
-// prepare checks the local side of q before any request: for an upload, the file to send, opened
-// and returned; for a download, the file to write, refused if it exists without overwrite. A
-// symbolic link at the end of the local path is refused, as ratd refuses one at the end of the
-// remote path.
-func (t *transfers) prepare(q transferRequest) (*os.File, string) {
+// prepare checks the local side of j before any request: for an upload, the file to send, opened
+// and returned, which the job then holds and reads until it ends (see claims.go); for a download,
+// the file to write, refused if it exists without overwrite, and returned as found, which decides
+// which form its claim takes (see takeClaim). A symbolic link at the end of the local path is
+// refused, as ratd refuses one at the end of the remote path.
+//
+// The look is also where a job finds what another job of this rat holds or reads at that file,
+// under whatever name: the jobs are keyed by strings, and a call at another spelling of a held path
+// misses every key, so what answers is the claim the file system can be asked about. It is asked
+// before checkLocal, which would otherwise describe rat's own placeholder or rat's own pipe as what
+// it is and advise an agent about it.
+func (t *transfers) prepare(j *job) (*os.File, fs.FileInfo, string) {
+	q := j.request
 	if q.localPipe {
 		// the pipe is made where nothing is, or nothing is made: no look before it (see makePipe)
-		return nil, ""
+		return nil, nil, ""
 	}
 	info, err := os.Lstat(t.fullPath(q.local))
+	if err == nil {
+		// a plain upload reads its source and creates nothing, so a holder refuses it and another
+		// reader does not; everything else would create or replace the file and meets both
+		if holder := t.claimOn(info, j, !q.upload()); holder != nil {
+			return nil, nil, heldText(q, holder)
+		}
+		if stored := t.spellingHeld(q.local, info); stored != "" {
+			return nil, nil, t.spellingRefusal(q, stored)
+		}
+	}
 	if q.upload() {
 		if err != nil {
-			return nil, t.localFailure(err, "Reading", q.local)
+			return nil, nil, t.localFailure(err, "Reading", q.local)
 		}
 		if refused := t.checkLocal(q.local, info, q); refused != "" {
-			return nil, refused
+			return nil, nil, refused
 		}
 		uploadLooked(q.local)
 		// without blocking: a FIFO replacing the file looked at would block until written to
 		file, err := os.OpenFile(t.fullPath(q.local), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
-			return nil, t.localFailure(err, "Reading", q.local)
+			return nil, nil, t.localFailure(err, "Reading", q.local)
 		}
 		// the file opened may not be the one looked at: replaced meanwhile, by a link or a FIFO
 		if opened, err := file.Stat(); err != nil || !os.SameFile(info, opened) {
 			_ = file.Close()
-			return nil, fmt.Sprintf("%s changed while it was opened: upload it again.", q.local)
+			return nil, nil, fmt.Sprintf("%s changed while it was opened: upload it again.", q.local)
 		}
-		return file, ""
+		// the file is read, not held: what this records is that a job which would create or replace
+		// it is refused, and nothing more (see claims.go). The descriptor is the job's own, open
+		// until it ends, which is the pin its identity is asked of
+		t.hold(&claim{job: j, reads: true, path: t.fullPath(q.local), pin: openPin{file: file}})
+		return file, nil, ""
 	}
 	switch {
 	case err == nil:
-		return nil, t.checkLocal(q.local, info, q)
+		if refused := t.checkLocal(q.local, info, q); refused != "" {
+			return nil, nil, refused
+		}
+		return nil, info, ""
 	case errors.Is(err, fs.ErrNotExist):
-		return nil, ""
+		return nil, nil, ""
 	default:
-		return nil, t.localFailure(err, "Writing", q.local)
+		return nil, nil, t.localFailure(err, "Writing", q.local)
 	}
+}
+
+// spellingRefusal refuses q, whose local path reaches a file the directory of that path holds under
+// stored, another name: the call asked about a name no file of that directory has, and every
+// sentence rat could tell about the name it gave — that the file exists, that it is not a regular
+// file, that overwrite would replace it — would be about a spelling nothing there answers to.
+func (t *transfers) spellingRefusal(q transferRequest, stored string) string {
+	return spellingText(q.local, stored) + fmt.Sprintf(" Call %s again with %s, or give a name no file of that "+
+		"directory has.", q.tool, stored)
 }
 
 // checkLocal refuses the local file of q, described by info (from Lstat): a symbolic link, what is
@@ -1140,7 +1198,12 @@ func (t *transfers) run(ctx context.Context, j *job) {
 	// once it waited that nothing moved, rather than every transfer call, and the stop of rat
 	// waiting for them.
 	preparing(j.request)
-	source, refused := t.prepare(j.request)
+	source, found, refused := t.prepare(j)
+	// Every ending of the job lets go of what it holds, before its outcome is told: a download that
+	// did not finish leaves its destination as it found it, and no claim and no descriptor outlives
+	// its job. A download has released its own with its temporary file already (see runDownload),
+	// which this does not undo, release doing nothing twice.
+	defer t.release(j)
 	var text string
 	var isError, canceled bool
 	switch {
@@ -1153,7 +1216,7 @@ func (t *transfers) run(ctx context.Context, j *job) {
 	case j.request.upload():
 		text, isError, canceled = t.runUpload(ctx, j, source)
 	default:
-		text, isError, canceled = t.runDownload(ctx, j)
+		text, isError, canceled = t.runDownload(ctx, j, found)
 	}
 	j.text, j.isError, j.canceled, j.refused, j.ended = text, isError, canceled, refused != "", time.Now()
 	outcome := "ok"
@@ -1173,6 +1236,9 @@ func (t *transfers) run(ctx context.Context, j *job) {
 		line = append(line, "server", j.request.server)
 	}
 	t.logger.Info("transfer", line...)
+	// before the outcome is told: a call reading j.text must not find a claim of this job still
+	// standing, the sentence it reads saying the destination is as it was
+	t.release(j)
 	close(j.done)
 }
 
@@ -1329,7 +1395,9 @@ func (t *transfers) closeUnknown(ctx context.Context, q transferRequest) (text s
 	if q.upload() {
 		endpoint = connect.UploadPath
 	}
-	none := fmt.Sprintf("No transfer to %s is under way: nothing to cancel.", q.destination())
+	// the server the call named: a cancel naming one path and two servers is two questions, and the
+	// answer of each names the machine it was asked of (nothing in the relay, whose calls name none)
+	none := fmt.Sprintf("No transfer to %s%s is under way: nothing to cancel.", q.destination(), q.onServer())
 	at := t.at(q)
 	text, closed, err := connect.ClosePortal(ctx, at.peer.client, at.peer.address, endpoint, q.remote)
 	var refused *connect.Refusal
@@ -1565,7 +1633,7 @@ func (w countedWriter) Write(p []byte) (int, error) {
 //
 // A local pipe (local_pipe), from a remote file or, with remote_pipe, from a remote pipe, is run by
 // runDownloadIntoPipe.
-func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool) {
+func (t *transfers) runDownload(ctx context.Context, j *job, found fs.FileInfo) (string, bool, bool) {
 	if j.request.localPipe {
 		return t.runDownloadIntoPipe(ctx, j)
 	}
@@ -1606,12 +1674,25 @@ func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool
 		return failed(t.localFailure(err, "Writing", local), true, false)
 	}
 	// Whatever happens next, the temporary file goes: put in place, it is already gone, or left as
-	// a second name of the file (see place).
+	// a second name of the file (see place). The claim goes with it, in the same step and after it:
+	// place still holds the claim as it renames over it, and every other ending — a cut, a failure,
+	// a refusal, a cancel — leaves the destination as this download found it.
 	defer func() {
 		if err := os.Remove(tmpName); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			t.logger.Warn("failed to remove the temporary file of a download", "path", tmpName, "error", err)
 		}
+		t.release(j)
 	}()
+	// The destination is claimed before the first byte of the body is written, and not before the
+	// temporary file: both precede the body, and a directory a transfer can not write in refuses the
+	// temporary file first, under the same name a failure of the claim would be told.
+	held, refused, err := t.takeClaim(j, found)
+	switch {
+	case refused != "":
+		return failed(refused, true, false)
+	case err != nil:
+		return failed(t.localFailure(err, "Writing", local), true, false)
+	}
 	// how the portal was closed, a cancel asked: nothing for a file
 	closed := func() closeAnswer { return closeAnswer{} }
 	if download.Pipe {
@@ -1646,7 +1727,7 @@ func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool
 		}
 		return failed(canceledText(j), false, true)
 	}
-	replaced, found, refused, err := t.place(tmpName, local, j.request.overwrite)
+	replaced, placed, refused, err := t.place(tmpName, local, j.request.overwrite, held)
 	switch {
 	case refused != "":
 		return failed(refused, true, false)
@@ -1665,11 +1746,11 @@ func (t *transfers) runDownload(ctx context.Context, j *job) (string, bool, bool
 			sizeText(j.moved.Load()), how)
 	}
 	// a pipe gives no bits to compare with: a file replaced keeps its own, unsaid
-	if modesTold && replaced && !download.Pipe && found.Perm() != download.Mode {
+	if modesTold && replaced && !download.Pipe && placed.Perm() != download.Mode {
 		text += fmt.Sprintf(" It kept its permissions (%s), not those of the remote file (%s).",
-			connect.FormatMode(found), connect.FormatMode(download.Mode))
+			connect.FormatMode(placed), connect.FormatMode(download.Mode))
 	}
-	if note := connect.SpecialBitsNote(found); replaced && note != "" {
+	if note := connect.SpecialBitsNote(placed); replaced && note != "" {
 		text += " " + note
 	}
 	if len(created) > 0 {
@@ -1724,6 +1805,10 @@ func (t *transfers) createTemporary(local string, mode fs.FileMode) (*os.File, s
 	}
 }
 
+// symlinkLocal is os.Symlink, a variable for tests needing a file system that makes no symbolic
+// link, as the claim of a download is one (see takeClaim).
+var symlinkLocal = os.Symlink
+
 // linkLocal is os.Link, a variable for tests needing a file system without hard links.
 var linkLocal = os.Link
 
@@ -1737,7 +1822,18 @@ var renameLocal = os.Rename
 // name, which fails if a file appeared since it was checked, looked at again then; on a file
 // system without hard links (see linkUnsupported), renamed; a link or a rename failing with tmp
 // found in place, as on NFS, told done. refused tells what is found there and not replaced.
-func (t *transfers) place(tmp, local string, overwrite bool) (replaced bool, found fs.FileMode, refused string, err error) {
+//
+// held is the claim this download took on local before its first byte, nil where it took none, and
+// place does not refuse the claim it took itself: it recognises it by the descriptor the claim
+// holds and replaces it. A placeholder is replaced as a free name is filled — the download is told
+// "created", keeps the bits of the remote file and carries neither the permissions sentence nor the
+// special-bits note — where checkLocal would refuse it as what it is, a file of no kind a transfer
+// copies. A claim on a file that was already there is that file, replaced as any file is.
+//
+// Where the claimed file has left the path by now, what is told is what place finds there, which is
+// what the file at that name deserves and no longer what the claim holds.
+func (t *transfers) place(tmp, local string, overwrite bool, held *claim) (replaced bool, found fs.FileMode,
+	refused string, err error) {
 	q := transferRequest{tool: downloadTool, local: local, overwrite: overwrite}
 	target := t.fullPath(local)
 	tmpInfo, err := os.Lstat(tmp)
@@ -1750,6 +1846,9 @@ func (t *transfers) place(tmp, local string, overwrite bool) (replaced bool, fou
 		case err == nil && os.SameFile(info, tmpInfo):
 			// linked, the link failing all the same
 			return false, 0, "", nil
+		case err == nil && held != nil && held.placeholder && held.names(info):
+			// the name this download took before its first byte, filled with the copy it took it for
+			return false, 0, "", renameInPlace(tmp, target, tmpInfo)
 		case err == nil:
 			if refused := t.checkLocal(local, info, q); refused != "" {
 				return false, 0, refused, nil
