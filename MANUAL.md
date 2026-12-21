@@ -671,11 +671,12 @@ transfer. In the harness, with its client directory:
   followed. Neither side syncs to disk: after a power cut, a file just copied may be lost, as
   any file just written; run `sync` where it matters. A rat or a ratd killed during a transfer
   (`SIGKILL`, a crash) leaves its temporary file behind, which can be removed; a rat killed leaves
-  as well, at the destination of every download that was under way, the name it holds there: a
-  symbolic link naming itself, which can be removed too, and which only a kill leaves — a transfer
-  cut, refused or canceled releases it. While a download runs, its destination carries that link
-  rather than being free, which anything on the machine of the harness sees (a program, a human, a
-  command the agent started), and where the other end of the download is a pipe nothing bounds how
+  as well, at the destination of every download that was under way, what it held there: a symbolic
+  link naming itself where the destination was a free name, which can be removed too, and which only
+  a kill leaves — a transfer cut, refused or canceled releases it; where the download was replacing
+  a file, that file, as it was. While a download to a free name runs, its destination carries that
+  link rather than being free, which anything on the machine of the harness sees (a program, a human,
+  a command the agent started), and where the other end of the download is a pipe nothing bounds how
   long that lasts. One exception, asked for: `upload_file` with `in_place` and `overwrite` writes
   into the file it replaces, keeping its
   hard links, owner and extended attributes, where its directory may refuse a new file (a file of

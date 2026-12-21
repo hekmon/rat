@@ -240,3 +240,69 @@ func TestDownloadWithoutAPlaceholder(t *testing.T) {
 	expectGone(t, filepath.Join(tt.local, "failed.bin"))
 	expectNoTemporary(t, tt.local)
 }
+
+// TestDownloadFileGoneAtTheClaim guards a download with overwrite whose destination is removed
+// between the look of its local side and the claim it takes there, which the request to ratd and
+// its answer lie between: it is refused, and what it is told is the claim that could not be taken
+// and the reason the system gave for it, never a write that failed — nothing was written, and the
+// name is free, which is the state the very same call, made again, lands in. It is the other half
+// of TestDownloadFileAppearedAtTheClaim, which guards the file that appears where none was.
+func TestDownloadFileGoneAtTheClaim(t *testing.T) {
+	tt := startTransfers(t)
+	remote := filepath.Join(tt.remote, "app.bin")
+	content := randomFile(t, remote, 1<<10, 0o644)
+	local := filepath.Join(tt.local, "x.bin")
+	randomFile(t, local, 10, 0o644)
+	// the fake removes the file as the download is asked for, before it answers: after the look of
+	// prepare, before the claim
+	tt.fake.set(func(f *fakeTransfers) {
+		f.meanwhile = func() {
+			if err := os.Remove(local); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	args := map[string]any{"remote_path": remote, "local_path": "x.bin", "overwrite": true}
+	tt.expect(t, downloadTool, args, true, "Claiming x.bin failed: no such file or directory.")
+	expectGone(t, local)
+	expectNoTemporary(t, tt.local)
+	// the state that refusal describes is the one the next call lands in: a free name, which it
+	// creates, rather than a destination a write failed at
+	tt.fake.set(func(f *fakeTransfers) { f.meanwhile = nil })
+	tt.expect(t, downloadTool, args, false, "Downloaded "+remote+" to x.bin (1 KiB): created.")
+	expectContent(t, local, content, 0o644&^umask())
+	expectNoTemporary(t, tt.local)
+}
+
+// TestDownloadClaimLookFailures guards the two other refusals a download's claim gives when the
+// look of the name it claims fails, each told as the claim that could not be taken and with the
+// reason that look gave: the create refusing a name whose file is gone by the look, and the
+// placeholder created and not found at the name a moment later. Neither state is a write that
+// failed, and neither is a name another file holds — what the create said of the first ("file
+// exists") and what the second was told of a name taken by something else are both false of a name
+// that holds nothing at all, which is what each look here fails on.
+func TestDownloadClaimLookFailures(t *testing.T) {
+	// set before rat starts, and restored once it stopped (cleanups run in reverse order)
+	symlink := symlinkLocal
+	t.Cleanup(func() { symlinkLocal = symlink })
+	for _, create := range []struct {
+		name string
+		at   func(oldname, newname string) error
+	}{
+		{name: "the name taken at the create and free at the look", at: func(oldname, newname string) error {
+			return &os.LinkError{Op: "symlink", Old: oldname, New: newname, Err: fs.ErrExist}
+		}},
+		{name: "the placeholder made and not found", at: func(string, string) error { return nil }},
+	} {
+		symlinkLocal = create.at
+		t.Run(create.name, func(t *testing.T) {
+			tt := startTransfers(t)
+			remote := filepath.Join(tt.remote, "app.bin")
+			randomFile(t, remote, 1<<10, 0o644)
+			tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "x.bin"}, true,
+				"Claiming x.bin failed: no such file or directory.")
+			expectGone(t, filepath.Join(tt.local, "x.bin"))
+			expectNoTemporary(t, tt.local)
+		})
+	}
+}

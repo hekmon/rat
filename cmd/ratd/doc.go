@@ -11,7 +11,9 @@
 // One ratd process serves one tenant, named by its server certificate: it owns the tmux server of
 // that tenant, and serves several MCP clients over the network (Streamable HTTP, stateless, JSON
 // responses). Clients authenticate with a certificate, over mutual TLS (package mtls); harnesses
-// that can not present one start rat, a stdio MCP server relaying to ratd. Each client works in
+// that can not present one start rat, a stdio MCP server presenting it in their place, which
+// relays every message to one ratd or, given a file naming several, answers the handshake and the
+// tool list itself and sends each call to the server that call names. Each client works in
 // its own tmux session, named by its certificate: agents never see sessions, and a client only
 // reaches its own.
 //

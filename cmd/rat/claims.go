@@ -312,7 +312,11 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string, error)
 		// opened, so the claim holds whatever it opened rather than what a look said was there.
 		made, err := os.Lstat(full)
 		if err != nil {
-			return nil, t.localFailure(err, "Writing", local), nil
+			// What failed is the claim, and what the agent is told is that and the reason the
+			// system gave: "Writing" says a write failed at the destination, which is false of the
+			// state this look fails in most — the file prepare saw is gone, the name is free, and
+			// the very same call made again lands there.
+			return nil, t.localFailure(err, "Claiming", local), nil
 		}
 		pin, refused := t.holdOpen(local, full, made)
 		if refused != "" {
@@ -340,7 +344,10 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string, error)
 		// file of its own, which the next call meets at prepare
 		info, lookErr := os.Lstat(full)
 		if lookErr != nil {
-			return nil, t.localFailure(err, "Writing", local), nil
+			// The claim again, and the reason this look gave, not the one the create gave: the
+			// create said a file is there and this look does not find it, so "file exists" would
+			// be told of a name that holds nothing at all.
+			return nil, t.localFailure(lookErr, "Claiming", local), nil
 		}
 		if holder := t.claimOn(info, j, true); holder != nil {
 			return nil, heldText(j.request, holder), nil
@@ -350,8 +357,11 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string, error)
 	}
 	made, err := os.Lstat(full)
 	if err != nil {
-		// made and gone: what is at the path is not what this download created
-		return nil, takenText(local), nil
+		// Made and not found: the claim could not be taken, and the look is what failed, told as
+		// internal/pipe tells the look that follows its own mkfifo (Make hands that error back as
+		// it came). Not takenText, which says another file holds the name and is false of the state
+		// this look fails in most, the placeholder removed and the name free.
+		return nil, t.localFailure(err, "Claiming", local), nil
 	}
 	pin, refused := t.holdOpen(local, full, made)
 	if refused != "" {

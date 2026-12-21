@@ -885,10 +885,13 @@ as it was.
   lock for two writes clearing and putting back in turn. Rejected as well: refusing such a file,
   which an agent then replaces in a terminal, with the same result.
 - **L3. Power and kills.** No fsync. A ratd or a rat killed leaves `.NAME.rat-RANDOM` behind, and
-  a rat killed leaves as well the claim of every download that was under way: a symbolic link at
-  the destination, naming itself, which no transfer follows and which a transfer of its own takes
-  for a file of no kind it copies. Only a killed rat leaves one, every other ending releasing it,
-  and nothing on disk tells it from a link of the user's own: removing it is theirs to do.
+  a rat killed leaves as well what each download that was under way claimed at its destination:
+  where the name was free, a symbolic link naming itself, which no transfer follows and which a
+  transfer of its own takes for a file of no kind it copies; where `overwrite` replaced a file, that
+  file, as it was, the bytes having gone to the temporary file alone; and on a file system that
+  holds no such link (FAT), nothing, no claim being taken there. Only a killed rat leaves a link,
+  every other ending releasing it, and nothing on disk tells it from a link of the user's own:
+  removing it is theirs to do.
 - **L4. No hard links.** On a file system without them (FAT, sshfs), G4 does not cover a file
   appearing during the copy: it is replaced.
 - **L5. Network file systems.** A transfer tells what the system tells it. What the cache of a
