@@ -16,6 +16,12 @@ import (
 // done. Rejected: refusing the second write while the first ends, which would make the agent call
 // again for a wait of moments. A write from a terminal or another program takes no such lock: only
 // the writes of one ratd go one at a time.
+//
+// This is what arbitrates two writes in place into one file, and it is the only pair it
+// arbitrates: every other pair of transfers meeting one remote path is refused by the claim one of
+// them holds (see portals), which answers before any byte is read, where this lock waits. The two
+// divide the work by what the transfers do to the file — written into, or replaced by a new one —
+// and not by their kind.
 type fileLocks struct {
 	mu sync.Mutex
 	// files holds the locks of the files written or waited for

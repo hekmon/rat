@@ -106,6 +106,17 @@ func (pt *portalTest) closePortal(t *testing.T, client *http.Client, path string
 	return resp, body
 }
 
+// portalHeld returns the portal d holds at path, nil without one: the claim of an upload is not a
+// portal (see portals).
+func portalHeld(d *daemon, path string) *portal {
+	d.portals.mu.Lock()
+	defer d.portals.mu.Unlock()
+	if c := d.portals.open[path]; c != nil {
+		return c.portal
+	}
+	return nil
+}
+
 // readBody reads the rest of body within a bound, and returns it with the error of the read.
 func readBody(t *testing.T, body io.Reader) ([]byte, error) {
 	t.Helper()

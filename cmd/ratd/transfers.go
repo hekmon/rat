@@ -237,11 +237,13 @@ func transferNotRegular(path string, info fs.FileInfo, way direction) *result {
 // permission bits, and its setuid or setgid bit told lost (connect.HeaderNote).
 // What the headers alone refuse is refused before the client sends any byte, when it waits for
 // ratd's go-ahead (Expect: 100-continue): a file existing without Rat-Overwrite, a symbolic link,
-// what is not a regular file, a path the system fails to look at (a name too long), a body that is
-// not bytes. A body cut short (the client failing it, its file having changed, or the connection
-// lost) leaves no file. Missing directories are created, as write_file does, and named in the
-// answer, a 201 or a failure leaving them, for an agent to catch a typo. With Rat-In-Place, a file
-// replaced is written into instead (see uploadInPlace); without it, one ratd's user can write but
+// what is not a regular file, a file its directory holds under another name than the one asked
+// for (see spellingRefusal), a path another transfer of ratd holds (see portals), a path the
+// system fails to look at (a name too long), a body that is not bytes. A body cut short (the
+// client failing it, its file having changed, or the connection lost) leaves no file. Missing
+// directories are created, as write_file does, and named in the answer, a 201 or a failure leaving
+// them, for an agent to catch a typo. With Rat-In-Place, a file replaced is written into instead
+// (see uploadInPlace); without it, one ratd's user can write but
 // not replace by a new file (its directory refusing a new file, the sticky bit a file of another
 // user) is refused telling the agent to set in_place: before any byte is sent when the temporary
 // file can not be created, once they all came when the rename is refused. With Rat-Pipe, the
@@ -312,16 +314,32 @@ func (d *daemon) upload(w http.ResponseWriter, req *http.Request) result {
 	// are there: under one missing, the system stops at it, telling the file missing whatever its
 	// name. Directories are only created for a file that can not exist yet, so only a failure to
 	// look can refuse it then, leaving them, as a write failing later does.
+	session := mtls.PeerName(*req.TLS)
+	writesInPlace := false
 	switch info, err := os.Lstat(path); {
 	case err == nil:
-		if r := checkReplaced(path, info, overwrite); r != nil {
+		if r := d.checkReplaced(path, info, overwrite, session); r != nil {
 			return fail(refusalStatus(r), withAttrs(*r, attrs))
 		}
-		if inPlace {
-			return d.uploadInPlace(w, req, path, attrs, fail, writeFailure)
-		}
+		// in_place means nothing where no file is there to write into: the upload then puts a new
+		// one in place, as without it
+		writesInPlace = inPlace
 	case !errors.Is(err, fs.ErrNotExist):
 		return writeFailure(err)
+	}
+	// The claim of the upload, taken before any byte is read: the go-ahead the client waits for
+	// goes with the first read of the body, so a second transfer meeting this path is refused for
+	// nothing rather than after a whole copy. It holds the path until this upload is answered,
+	// nothing being created at the path before the file is put in place, and a second upload or a
+	// portal meeting it there is told which transfer holds it (see portals).
+	held := &claim{path: path, session: session, inPlace: writesInPlace}
+	if holder := d.portals.add(held); holder != nil {
+		return fail(http.StatusConflict, result{err: fs.ErrExist, attrs: attrs,
+			text: heldText(path, holder, session, "uploading")})
+	}
+	defer d.portals.remove(held)
+	if writesInPlace {
+		return d.uploadInPlace(w, req, path, attrs, fail, writeFailure)
 	}
 	tmp, err := createTemporary(path, mode)
 	if err != nil {
@@ -359,7 +377,7 @@ func (d *daemon) upload(w http.ResponseWriter, req *http.Request) result {
 	case err != nil:
 		return writeFailure(err)
 	}
-	replaced, found, refused, err := placeFile(tmp.Name(), path, overwrite)
+	replaced, found, refused, err := d.placeFile(tmp.Name(), path, overwrite, session)
 	switch {
 	case refused != nil:
 		return fail(refusalStatus(refused), withAttrs(*refused, attrs))
@@ -414,8 +432,10 @@ var inPlaceOpening = func(string) {}
 // if what was opened is not a regular file (the path may name another file by then), before the
 // go-ahead: a refusal leaves the file as it was. A write in place into it through ratd under way is
 // waited for, before the go-ahead too (see fileLocks), a stop of ratd ending the wait with the file
-// as it was. It is emptied only once the body comes, its first bytes or its end (see
-// emptiedOnWrite): a connection lost before, the go-ahead received or not, leaves it as it was too.
+// as it was; an upload putting a new file at that path, or a portal, is refused instead, the claim
+// of this one holding the path while it writes (see portals). It is emptied only once the body
+// comes, its first bytes or its end (see emptiedOnWrite): a connection lost before, the go-ahead
+// received or not, leaves it as it was too.
 // fail and writeFailure are those of upload.
 func (d *daemon) uploadInPlace(w http.ResponseWriter, req *http.Request, path string, attrs []any,
 	fail func(int, result) result, writeFailure func(error) result) result {
@@ -536,16 +556,39 @@ func (w *emptiedOnWrite) empty() error {
 // emptied, which hardly happens once it is open for writing.
 var truncateFile = (*os.File).Truncate
 
-// checkReplaced refuses an upload replacing the file at path, described by info (from Lstat): a
-// symbolic link, what is not a regular file, or a regular file without overwrite.
-func checkReplaced(path string, info fs.FileInfo, overwrite bool) *result {
+// checkReplaced refuses an upload of session replacing the file at path, described by info (from
+// Lstat): a symbolic link, what is not a regular file, a regular file without overwrite, and one
+// its directory holds under another name, whatever overwrite says (see spellingRefusal). Every
+// refusal names what holds the file where a transfer of this ratd does — the pipe of a portal, and
+// the cancel that frees it, rather than a FIFO and nothing else — or, without such a claim, the
+// name the directory holds for it: an agent told only what it asked for is told of a file no name
+// of its own.
+func (d *daemon) checkReplaced(path string, info fs.FileInfo, overwrite bool, session string) *result {
+	// One look at the file met, which the refusals below name. A claim holding it names its own
+	// path, which is the name the directory holds for the file (a portal makes its pipe under its
+	// own spelling), so the directory is read only where no claim answers.
+	tell, other := "", ""
+	if holder := d.portals.holding(info); holder != nil {
+		tell = heldText(path, holder, session, "uploading")
+	} else if other = spellingOnDisk(path, info); other != "" {
+		tell = spellingText(other)
+	}
+	told := func(r *result) *result {
+		if tell != "" {
+			r.text += " " + tell
+		}
+		return r
+	}
 	switch {
 	case info.Mode()&fs.ModeSymlink != 0:
-		return linkRefusal(path, upload)
+		return told(linkRefusal(path, upload))
 	case !info.Mode().IsRegular():
-		return transferNotRegular(path, info, upload)
+		return told(transferNotRegular(path, info, upload))
 	case !overwrite:
 		r := existsRefusal(path)
+		return told(&r)
+	case other != "":
+		r := spellingRefusal(path, other)
 		return &r
 	}
 	return nil
@@ -554,6 +597,75 @@ func checkReplaced(path string, info fs.FileInfo, overwrite bool) *result {
 // existsRefusal refuses an upload to path, an existing file, without overwrite.
 func existsRefusal(path string) result {
 	return result{outcome: failed, err: fs.ErrExist, text: fmt.Sprintf("%s exists: set overwrite to replace it.", path)}
+}
+
+// errSpelling is the error of a transfer meeting a file its directory holds under another name
+// (see spellingRefusal).
+var errSpelling = errors.New("another name on disk")
+
+// spellingRefusal refuses a transfer to path, where the file it met is named other and no file is
+// named as the call named it: replacing it would answer the agent about a name that holds no file,
+// and leave the file it did not ask for replaced. Told rather than silently taken: a success
+// sentence for a path that names nothing is the one an agent can not check.
+func spellingRefusal(path, other string) result {
+	return result{outcome: failed, err: errSpelling, text: fmt.Sprintf("No file is named %s. %s", path,
+		spellingText(other))}
+}
+
+// spellingText tells, of the file a transfer met, the name its directory holds for it: the name the
+// call gave matched that file by case or by Unicode normalisation (APFS folds both, ext4 neither)
+// and carries no file of its own, so the path to use is the one the directory holds.
+func spellingText(other string) string {
+	return fmt.Sprintf("The file there is %s, which the name given matched by case or by Unicode normalisation: use "+
+		"that path.", other)
+}
+
+// spellingOnDisk returns the path of the file info describes under the name its directory holds,
+// when that name is not the last element of path as the call wrote it, and "" otherwise: where the
+// directory holds the name given, where it can not be read, and where no entry of it names that
+// file any more, the refusal then standing without the name. Lstat can not answer this, returning
+// the name asked for whichever one the file carries.
+//
+// A path through a symbolic link among its directories, and another name of one file (a hard
+// link), are left out by construction: the directory the path leads to holds the name given, which
+// is a true name of the file it reaches. Directory components are not compared either: only the
+// last one is.
+//
+// Only a refusal, or a replacement about to be told, pays for the read: a transfer meeting no file
+// at its path reads no directory.
+func spellingOnDisk(path string, info fs.FileInfo) (other string) {
+	dir, name := filepath.Split(path)
+	parent, err := os.Open(dir)
+	if err != nil {
+		return ""
+	}
+	defer parent.Close()
+	// Read in batches, stopping at the name given: the usual answer is that the directory holds it,
+	// and a directory of many thousand entries is not read to its end for nothing. The names of the
+	// others are kept, the file being told from them by identity afterwards, once the name given is
+	// known to be absent: comparing names would have to fold case and normalisation itself, which
+	// is the file system's answer to give.
+	var others []string
+	for {
+		entries, err := parent.ReadDir(512)
+		for _, entry := range entries {
+			if entry.Name() == name {
+				return ""
+			}
+			others = append(others, entry.Name())
+		}
+		if err != nil {
+			// the end of the directory, or a read failing: what was read is all there is to compare
+			break
+		}
+	}
+	for _, entry := range others {
+		found := filepath.Join(dir, entry)
+		if at, err := os.Lstat(found); err == nil && os.SameFile(at, info) {
+			return found
+		}
+	}
+	return ""
 }
 
 // refusalStatus returns the HTTP status of r, a refusal of checkReplaced: 412 for a file existing
@@ -614,7 +726,8 @@ var renameFile = os.Rename
 // the server made fails all the same when its reply is lost, the request sent again then failing
 // (link(2), BUGS: "Use stat(2) to find out if the link got created"); tmp found at path tells it
 // placed. On success, tmp may remain as a second name of the file, for the caller to remove.
-func placeFile(tmp, path string, overwrite bool) (replaced bool, found fs.FileMode, refused *result, err error) {
+func (d *daemon) placeFile(tmp, path string, overwrite bool, session string) (replaced bool, found fs.FileMode,
+	refused *result, err error) {
 	tmpInfo, err := os.Lstat(tmp)
 	if err != nil {
 		return false, 0, nil, err
@@ -626,7 +739,7 @@ func placeFile(tmp, path string, overwrite bool) (replaced bool, found fs.FileMo
 			// linked, the link failing all the same
 			return false, 0, nil, nil
 		case err == nil:
-			if r := checkReplaced(path, info, overwrite); r != nil {
+			if r := d.checkReplaced(path, info, overwrite, session); r != nil {
 				return false, 0, r, nil
 			}
 			if err = os.Chmod(tmp, info.Mode().Perm()); err != nil {
@@ -698,11 +811,19 @@ func (d *daemon) download(w http.ResponseWriter, req *http.Request) result {
 	attrs := []any{"path", path}
 	// a failure to look at it is left to the open, which tells it
 	if info, err := os.Lstat(path); err == nil {
+		// a download of what it does not copy names, as an upload does, the name the directory
+		// holds for the file met, where it is not the one asked for (see spellingText)
+		told := func(r *result) result {
+			if other := spellingOnDisk(path, info); other != "" {
+				r.text += " " + spellingText(other)
+			}
+			return withAttrs(*r, attrs)
+		}
 		switch {
 		case info.Mode()&fs.ModeSymlink != 0:
-			return refuse(w, http.StatusConflict, withAttrs(*linkRefusal(path, download), attrs))
+			return refuse(w, http.StatusConflict, told(linkRefusal(path, download)))
 		case !info.Mode().IsRegular():
-			return refuse(w, http.StatusConflict, withAttrs(*transferNotRegular(path, info, download), attrs))
+			return refuse(w, http.StatusConflict, told(transferNotRegular(path, info, download)))
 		}
 	}
 	// O_NOFOLLOW refuses a link as the last part of the path only (ELOOP), following those above

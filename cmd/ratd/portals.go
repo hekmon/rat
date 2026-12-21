@@ -57,14 +57,30 @@ import (
 // macOS (see package pipe). A pipe whose other end can not be reached is left to its command, its
 // pump abandoned (pipe.Pipe.Abandon), the request returning meanwhile: a stop is never delayed.
 
-// portals are the portals open, by path: a close finds one by its path and session, and a pipe
-// made where a portal still holds a path (its own pipe deleted by someone else, or a portal held)
-// is refused, the portal being known by its path until closed. One instant aside (Q16): a pipe
-// deleted before its pump reached the open of its end, which then finds none, the portal ending by
-// itself and its path freed.
+// portals are the claims of the transfers under way, by path: every portal open and every upload
+// putting a new file in place holds one, so that a second transfer meeting the same file is
+// refused rather than served beside it (see claim). A close finds a portal by its path and session,
+// and a pipe made where a portal still holds a path (its own pipe deleted by someone else, or a
+// portal held) is refused, the portal being known by its path until closed. One instant aside
+// (Q16): a pipe deleted before its pump reached the open of its end, which then finds none, the
+// portal ending by itself and its path freed.
+//
+// A claim is answered on either of two comparisons, which is why the registry holds a path and a
+// file: the cleaned absolute string of the path, for a name nothing has created yet (an upload
+// creates nothing at its destination until it places its file, a portal nothing between add and
+// its mkfifo), and the identity of the file a claim holds, for the paths that name one file
+// without being one string (another case or Unicode spelling of it where the file system folds
+// them, a path through a symbolic link among its directories, a hard link). Neither can make a
+// pair less refused than the other leaves it: the first reaches a name before anything is there,
+// the second every spelling once something is.
+//
+// What it does not arbitrate: a human at a terminal, a command an agent started, another program,
+// or a second ratd of another tenant writing the same path. The entries are in memory and nothing
+// is taken on the file system, which is what fileLocks already says of the writes in place it
+// serialises.
 type portals struct {
 	mu   sync.Mutex
-	open map[string]*portal
+	open map[string]*claim
 	// releasing is closed by release, once the terminals stopped: the held portals pack up
 	releasing chan struct{}
 	released  bool
@@ -72,39 +88,120 @@ type portals struct {
 	held sync.WaitGroup
 }
 
-// add registers p, unless a portal holds its path already, which it returns.
-func (ps *portals) add(p *portal) (holder *portal) {
+// claim is what one transfer of ratd holds at a remote path while it runs: a portal, whose pipe is
+// the file it holds, or a plain upload, which creates nothing at the path until it puts its file
+// there. A plain download holds none, reading its file as any reader does: two downloads of one
+// file are two transfers and both are served.
+type claim struct {
+	// path is the cleaned absolute path claimed, the key of the registry; session the client
+	// holding it, which a refusal names: a cancel of another session reaches neither a portal of
+	// this one nor its uploads
+	path, session string
+	// portal is the portal of the claim, nil for an upload: a close finds a portal alone (see find)
+	portal *portal
+	// made is the file the claim holds, by which a path naming it under another spelling is told
+	// (os.SameFile): the pipe of a portal as made, nil until mkfifo made it, and nil for an upload
+	// for as long as it has created nothing. Read and written under mu.
+	made fs.FileInfo
+	// inPlace tells an upload writing into the file at path rather than putting a new one there
+	// (see uploadInPlace), which fileLocks serialises
+	inPlace bool
+}
+
+// add registers c, unless a claim holds its path already, which it returns. Two uploads writing in
+// place into one file are not such a pair: fileLocks serialises them by the identity of the file,
+// which leaves it whole and which an upload canceled, its handler still writing the bytes already
+// sent, needs (see fileLocks); the second takes no entry of its own, the first holding the path
+// until it ends.
+func (ps *portals) add(c *claim) (holder *claim) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if ps.open == nil {
-		ps.open = map[string]*portal{}
+		ps.open = map[string]*claim{}
 	}
-	if holder := ps.open[p.path]; holder != nil {
+	if holder := ps.open[c.path]; holder != nil {
+		if c.inPlace && holder.inPlace {
+			return nil
+		}
 		return holder
 	}
-	ps.open[p.path] = p
+	ps.open[c.path] = c
 	return nil
 }
 
-// remove forgets p, once it packed up.
-func (ps *portals) remove(p *portal) {
+// remove forgets c, once its transfer ended: a portal once it packed up, an upload once its answer
+// is decided. A claim add did not register (see add) is left alone.
+func (ps *portals) remove(c *claim) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if ps.open[p.path] == p {
-		delete(ps.open, p.path)
+	if ps.open[c.path] == c {
+		delete(ps.open, c.path)
 	}
+}
+
+// pipeMade records the pipe of the portal of c, made, looked at as info: from then on a path naming
+// that pipe under another spelling meets the claim too (see holding), where until then its string
+// alone answered.
+func (ps *portals) pipeMade(c *claim, info fs.FileInfo) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	c.made = info
+}
+
+// holding returns the claim holding the file info describes, nil without one: the identity half of
+// the registry (os.SameFile against the file a claim holds), which answers where the string does
+// not — the path naming one file under another spelling. It answers for a portal whose pipe is
+// made and for nothing else: an upload has created nothing at its path, so there is no file of its
+// to be asked about, and a path no job has created yet is the string's to answer. One file is held
+// by one claim, a pipe being made where nothing is.
+func (ps *portals) holding(info fs.FileInfo) *claim {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for _, c := range ps.open {
+		if c.made != nil && os.SameFile(c.made, info) {
+			return c
+		}
+	}
+	return nil
 }
 
 // find returns the portal open at path for session, nil without one. The path alone names it,
 // whichever way it goes (P8): one path holds one pipe, and an agent coming back to a portal closes
-// it with either tool. A portal of another session is none, a client reaching its own session alone.
+// it with either tool. A portal of another session is none, a client reaching its own session alone,
+// and so is the claim of an upload: a close closes portals.
 func (ps *portals) find(path, session string) *portal {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if p := ps.open[path]; p != nil && p.session == session {
-		return p
+	if c := ps.open[path]; c != nil && c.portal != nil && c.session == session {
+		return c.portal
 	}
 	return nil
+}
+
+// heldText tells a transfer arriving at path that holder, a transfer of this ratd under way, holds
+// the file it met: what holds it, whose session it is — a cancel of another session reaches
+// neither (see find) — and the path to act on, the holder's own where the two differ, which is
+// then the spelling the directory holds (a portal makes its pipe under its own name). act names
+// what the arriving call was about to do there, for the advice to read as its next step.
+func heldText(path string, holder *claim, session, act string) string {
+	switch {
+	case holder.portal != nil && holder.session != session:
+		// its cancel would find none: a session closes its own portals alone
+		return fmt.Sprintf("%s is held by a portal of another session, which alone can close it: use another path.",
+			path)
+	case holder.portal != nil && holder.path == path:
+		return fmt.Sprintf("A portal is open at %s: close it with cancel before %s there.", path, act)
+	case holder.portal != nil:
+		return fmt.Sprintf("%s is the pipe of the portal open at %s: close it with cancel before %s there.", path,
+			holder.path, act)
+	case holder.session != session:
+		return fmt.Sprintf("%s is held by an upload of another session: wait for it to end, or use another path.", path)
+	default:
+		// a cancel cuts it, which rat's tools take beside the paths; it is told as a wait first,
+		// an upload under way ending by itself
+		return fmt.Sprintf("An upload to %s is under way: wait for it to end, or cancel it, before using that path.",
+			holder.path)
+	}
 }
 
 // hold keeps p, held, until a close is asked or release is called, then packs it up with pack, in
@@ -150,6 +247,9 @@ func (ps *portals) release() {
 type portal struct {
 	way           direction
 	path, session string
+	// claim is the entry of the portal in the registry, its own from the start: the portal holds
+	// its path before its pipe exists, and until it packed up (see portals)
+	claim *claim
 	// pipe is the pipe of the portal at path, made by openPortal; its counters (Opened and Moved)
 	// tell what the command saw, or will see before the end of its input, for the answer to a close
 	pipe *pipe.Pipe
@@ -169,8 +269,10 @@ func newPortal(way direction, path, session string) *portal {
 	if way == upload {
 		pumpWay = pipe.PumpWrites
 	}
-	return &portal{way: way, path: path, session: session, pipe: pipe.New(path, pumpWay),
+	p := &portal{way: way, path: path, session: session, pipe: pipe.New(path, pumpWay),
 		closeAsked: make(chan struct{}), packed: make(chan struct{}), ending: endedOtherwise}
+	p.claim = &claim{path: path, session: session, portal: p}
+	return p
 }
 
 // portalEnding is how a portal ended.
@@ -319,30 +421,47 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 	// Registered before the pipe is made: a portal whose pipe someone else deleted still holds its
 	// path, until closed (see portals for the one instant it does not). A close finding it before its
 	// pipe is made waits for it to pack up.
-	if holder := d.portals.add(p); holder != nil {
-		text := fmt.Sprintf("A portal is open at %s: close it with cancel before opening another there.", path)
-		if holder.session != p.session {
-			// its cancel would find none: a session closes its own portals alone
-			text = fmt.Sprintf("%s is held by a portal of another session, which alone can close it: use another "+
-				"path.", path)
-		}
-		r := refuse(w, http.StatusConflict, result{err: fs.ErrExist, attrs: attrs, text: text})
+	if holder := d.portals.add(p.claim); holder != nil {
+		r := refuse(w, http.StatusConflict, result{err: fs.ErrExist, attrs: attrs,
+			text: heldText(path, holder, p.session, "opening another")})
 		return nil, nil, &r
 	}
 	failed := func(status int, r result) (*portal, []any, *result) {
-		d.portals.remove(p)
+		d.portals.remove(p.claim)
 		p.finish()
 		r = refuse(w, status, r)
 		return nil, nil, &r
 	}
-	// The pipe is made where nothing is, or nothing is made: no look before it.
+	// The pipe is made where nothing is, or nothing is made: no look before it. Which spellings of
+	// one path reach it is the file system's answer: where it folds case or Unicode normalisation,
+	// a second portal spelling its path otherwise is refused here rather than by the registry; a
+	// path through a symbolic link among its directories, or another name of one file, is refused
+	// here on every file system.
 	if err := p.pipe.Make(); err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return failed(http.StatusConflict, result{err: err, attrs: attrs, text: fmt.Sprintf("%s exists: a portal "+
-				"makes its pipe itself, at a path where nothing is. If it is the pipe of a portal still open, close it "+
-				"with cancel.", path)})
+			r := result{err: err, attrs: attrs, text: fmt.Sprintf("%s exists: a portal makes its pipe itself, at a "+
+				"path where nothing is. If it is the pipe of a portal still open, close it with cancel.", path)}
+			// One look at what is there, which only a refusal pays for: the pipe of a portal still
+			// open, which the registry names along with the path to close — a true sentence where
+			// this one only says something exists — or, without a claim of this ratd, the name the
+			// directory holds for it (see spellingText).
+			if info, lookErr := os.Lstat(path); lookErr == nil {
+				if holder := d.portals.holding(info); holder != nil {
+					r.text = heldText(path, holder, p.session, "opening another")
+				} else if other := spellingOnDisk(path, info); other != "" {
+					r.text += " " + spellingText(other)
+				}
+			}
+			return failed(http.StatusConflict, r)
 		}
 		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
+	}
+	// The pipe made is what the claim holds from now on, looked at before the pin: a look that
+	// found another file is caught by the pin, which compares the descriptor it takes with the pipe
+	// as made and refuses the opening (ErrTaken), so no claim is left holding what it did not make.
+	// A look failing leaves the claim its string, as it was between add and here.
+	if info, err := os.Lstat(path); err == nil {
+		d.portals.pipeMade(p.claim, info)
 	}
 	err := p.pipe.Pin()
 	switch {
@@ -380,7 +499,7 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 		return *refused
 	}
 	path := p.path
-	defer d.portals.remove(p)
+	defer d.portals.remove(p.claim)
 	defer p.finish()
 	header := w.Header()
 	header.Set("Content-Type", connect.OctetStream)
@@ -468,7 +587,7 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	held := false
 	defer func() {
 		if !held {
-			d.portals.remove(p)
+			d.portals.remove(p.claim)
 			p.finish()
 		}
 	}()
@@ -605,7 +724,7 @@ func (d *daemon) hold(p *portal, file *os.File) {
 			endsClosing(p.path)
 			_ = file.Close()
 		}
-		d.portals.remove(p)
+		d.portals.remove(p.claim)
 		p.finish()
 		d.logger.Info("held portal packed up", "path", p.path, "session", p.session, "closed", p.ending == endedClosed,
 			"bytes", p.pipe.Moved())

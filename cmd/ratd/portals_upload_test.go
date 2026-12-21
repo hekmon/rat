@@ -197,9 +197,7 @@ func (r *fifoReader) expectEnd() {
 
 // portalAt returns the portal ratd holds at path, nil without one.
 func (pt *portalTest) portalAt(path string) *portal {
-	pt.r.d.portals.mu.Lock()
-	defer pt.r.d.portals.mu.Unlock()
-	return pt.r.d.portals.open[path]
+	return portalHeld(pt.r.d, path)
 }
 
 // pumpAt tells whether the pump of an upload is in at, a call its stack shows: .(*Pipe).writePipe(,

@@ -168,7 +168,10 @@ func post(t *testing.T, client *http.Client, addr, host, path string) (*http.Res
 // connects from. The client opens its optional standalone stream, which a stateless ratd refuses
 // (405): the client carries on.
 func TestServe(t *testing.T) {
-	bundle := newBundle(t, "t")
+	// the tenant named once: the title ratd serves carries it, and a rename of the tenant here must
+	// not read as a failure of what the test guards
+	tenant := "t"
+	bundle := newBundle(t, tenant)
 	addr, logs := startRatd(t, bundle, slog.LevelDebug)
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
 	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
@@ -184,7 +187,8 @@ func TestServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := session.InitializeResult()
-	if result.ServerInfo.Title != "rat t on "+host || !strings.Contains(result.Instructions, "terminals on "+host+":") {
+	if result.ServerInfo.Title != "rat "+tenant+" on "+host ||
+		!strings.Contains(result.Instructions, "terminals on "+host+":") {
 		t.Errorf("expected the tenant and the host in the title, the host in the instructions, got %q and %q",
 			result.ServerInfo.Title, result.Instructions)
 	}

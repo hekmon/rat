@@ -64,7 +64,10 @@ func TestRunNotifiesSystemd(t *testing.T) {
 	next := listenNotify(t)
 	// the first run takes the socket out of the environment
 	socket := os.Getenv("NOTIFY_SOCKET")
-	bundle := newBundle(t, "test-ratd-notify")
+	// the tenant named once: the socket of its tmux server is rat-<tenant>, which the look at the
+	// environment of the terminals below reaches it by
+	tenant := "test-ratd-notify"
+	bundle := newBundle(t, tenant)
 
 	err := run(context.Background(), slog.New(slog.DiscardHandler), mtls.ServerDir(bundle), defaultReadBudget,
 		func() (net.Listener, error) { return nil, errors.New("address in use") })
@@ -80,7 +83,7 @@ func TestRunNotifiesSystemd(t *testing.T) {
 	if state := next(15*time.Second, "READY"); state != "READY=1" {
 		t.Fatalf("expected READY=1, got %q\n%s", state, logs)
 	}
-	environment, err := exec.Command("tmux", "-L", "rat-test-ratd-notify", "show-environment", "-g").Output()
+	environment, err := exec.Command("tmux", "-L", "rat-"+tenant, "show-environment", "-g").Output()
 	if err != nil || strings.Contains(string(environment), "NOTIFY_SOCKET") || os.Getenv("NOTIFY_SOCKET") != "" {
 		t.Errorf("expected NOTIFY_SOCKET out of the terminals' environment, got %v:\n%s", err, environment)
 	}

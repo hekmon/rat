@@ -94,11 +94,7 @@ func TestPortalUploadStopTold(t *testing.T) {
 			w := portalRecorder{ResponseRecorder: httptest.NewRecorder(), body: body}
 			served := make(chan result, 1)
 			go func() { served <- d.uploadPipe(w, req) }()
-			portalAt := func() *portal {
-				d.portals.mu.Lock()
-				defer d.portals.mu.Unlock()
-				return d.portals.open[path]
-			}
+			portalAt := func() *portal { return portalHeld(d, path) }
 			eventually(t, "the pump waiting in the open of its end", func() bool {
 				return pumpAt(".(*Pipe).openEnd(")
 			})
