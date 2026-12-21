@@ -226,7 +226,7 @@ machine to act on, and so do the two file transfers where `--transfers-dir` is g
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `list_servers` | none | Lists the machines rat reaches: their names, whether each answers now, and what the rat of each says of itself. |
+| `list_servers` | none | Lists the machines rat reaches: their names, whether each answers now, and what the ratd of each says of itself. |
 
 Paths are absolute or start with `~/`. What `read_window` and `read_file` return is bounded by
 the read budget of ratd (64 KiB by default, `--read-budget`, 20 KiB at least): a longer output is
@@ -243,9 +243,13 @@ through what runs in the terminals.
   no ssh access (see [Deployment](MANUAL.md#deployment); the alternatives are weighed in
   [`cmd/ratd/README.md`](cmd/ratd/README.md)).
 - **rat**: an adapter for the harnesses that can not present a client certificate (most of them
-  today): a stdio MCP server, started by the harness, relaying to ratd over HTTPS and presenting
-  the client certificate in its place. With `--transfers-dir`, it also adds what needs the machine
-  of the harness, which ratd can not reach: the file transfers.
+  today): a stdio MCP server, started by the harness, reaching ratd over HTTPS and presenting the
+  client certificate in their place. How it is started chooses between its two modes: with
+  `--server` and `--bundle` it relays every message to that one ratd; with `--servers`, a file
+  naming several, it answers the handshake and the tool list itself, every tool of ratd taking one
+  argument more naming the machine to act on, and `list_servers` of its own naming them. With
+  `--transfers-dir`, it also adds what needs the machine of the harness, which ratd can not reach:
+  the file transfers.
 - **rat-tool**: creates and inspects certificate bundles, and checks a running ratd, or every ratd
   a file of servers names.
 

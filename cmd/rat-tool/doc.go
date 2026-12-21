@@ -1,6 +1,6 @@
-// Rat-tool is the utility of rat: it holds every secondary feature, so that ratd and rat keep a
-// single mode each. The design decisions, and the alternatives they rejected, are described in
-// the README of this command.
+// Rat-tool is the utility of rat: it holds every secondary feature, so that ratd keeps a single
+// mode, and rat the two it is started with. The design decisions, and the alternatives they
+// rejected, are described in the README of this command.
 //
 // # Bundles
 //

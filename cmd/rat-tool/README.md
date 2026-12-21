@@ -3,9 +3,9 @@
 This document explains why the utility is built the way it is: its commands, the decisions
 behind them and the alternatives they rejected. What it is is described by its godoc (`doc.go`).
 
-rat-tool holds every secondary feature, so that ratd and rat keep a single mode each: a service
-and a bridge are configured once and started by a supervisor or a harness, where a utility is run
-by a human, command after command.
+rat-tool holds every secondary feature, so that ratd keeps a single mode, and rat the two it is
+started with: a service and a bridge are configured once and started by a supervisor or a harness,
+where a utility is run by a human, command after command.
 
 ```
 rat-tool bundle generate --tenant NAME --client NAME [--client NAME…] --output DIR
@@ -128,7 +128,8 @@ it checks that ratd stays a standard MCP server, where rat talks to ratd through
 own (see the README of `cmd/rat`).
 
 Rejected: a `--check` mode in rat, which would test the configuration actually used by the
-harness, but give the bridge a second mode. Sharing the flags gets the same result.
+harness, but add a third way of starting it, next to the two that choose its mode, and one that
+does not serve its harness at all. Sharing the flags gets the same result.
 
 ### Several servers
 

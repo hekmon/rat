@@ -62,6 +62,12 @@ func TestFlagsRefused(t *testing.T) {
 			t.Errorf("%s: expected an error telling HOST:PORT, got %v", server, err)
 		}
 	}
+	// with --servers as well: the address is checked while the flags are parsed, before the rule
+	// saying which of them go together refuses the combination
+	if _, _, err := parse("-s", "host", "--servers", "servers.toml"); err == nil ||
+		!strings.Contains(err.Error(), "expected HOST:PORT") {
+		t.Errorf("--server with --servers: expected an error telling HOST:PORT, got %v", err)
+	}
 	for _, args := range [][]string{{"-s", "host:7281"}, {"-b", "dir"}} {
 		if _, _, err := parse(args...); err == nil {
 			t.Errorf("%v: expected a missing flag error", args)

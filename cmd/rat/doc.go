@@ -33,7 +33,7 @@
 // than written by hand. The definitions it serves are its own release's, and depend on no server:
 // with several servers one is always down or of another version, and a tool list that changed with
 // them would make an agent's tools come and go. The facts of each machine reach the agent through
-// list_servers instead, which tells which servers answer and gives for each what the rat of that
+// list_servers instead, which tells which servers answer and gives for each what the ratd of that
 // machine says of itself.
 //
 // Every request it sends carries the latest protocol version it knows, and no initialize: every
@@ -46,8 +46,10 @@
 // without starting rat again.
 //
 // A call rat can not send, and a call a server refused, are answered in a tool result marked as an
-// error, naming the servers rat reaches: a tool result reaches the agent, which can then call
-// list_servers or name another server, where a protocol error is the harness's to read.
+// error: a tool result reaches the agent, which can then call list_servers or name another server,
+// where a protocol error is the harness's to read. A call naming no server, and one naming a server
+// the file does not hold, are answered with the names rat reaches; the three others name the server
+// of the call alone — not loaded, not reached, or refusing the call — and point at list_servers.
 //
 // # File transfers
 //

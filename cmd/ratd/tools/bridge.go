@@ -79,7 +79,7 @@ const (
 	// listServersDescription is the description of list_servers, the tool an agent reads the facts of
 	// each machine from: no description of the nine can name them, being served for every server.
 	listServersDescription = "List the servers this bridge reaches: their names, whether each answers now, and " +
-		"what the rat of each machine says of it (where commands run, how to tell whether a command finished, " +
+		"what the ratd of each machine says of it (where commands run, how to tell whether a command finished, " +
 		"and what its terminals do with pasted text). Call it before the other tools: their " + ServerArgument +
 		" argument takes one of these names."
 	// serverArgumentDescription is the description of the server argument of each tool of ratd.

@@ -148,7 +148,7 @@ The cost: rat implements the client headers of the transport, and must follow th
 ## Several servers
 
 With `--servers`, rat is the bridge of every server the file names. One rat per machine repeats
-the same nine tool definitions in the context of a model, machine after machine, about 17.8 kB
+the same nine tool definitions in the context of a model, machine after machine, about 7 kB
 each, where only the machine to act on differs: here the nine are served once, each taking one
 argument more, `server`, naming the machine, and a tenth tool of rat's own, `list_servers`, names
 them. With `--transfers-dir`, two more, the file transfers of rat, which take that argument as
@@ -174,7 +174,7 @@ well: twelve tools, eleven of them naming a server.
   server's, and what holds in its terminals (prompts, exit statuses, bracketed paste, pipelines)
   differs from one to the next: no description of `send_text`, `wait_window`, `list_windows` or
   `create_window` is true on every machine. Those four name what varies and point at
-  `list_servers`, which gives for each server what the rat of that machine says of itself — its
+  `list_servers`, which gives for each server what the ratd of that machine says of itself — its
   instructions, as it wrote them; `read_window` and `read_file` name the read budget as that
   server's, set by its admin, no value of it written anywhere in rat. Those instructions are not
   rat's own: a harness may not pass instructions on, so nothing an agent needs lives there alone.
@@ -237,6 +237,11 @@ well: twelve tools, eleven of them naming a server.
   directory of directories where it names the directory the paths are relative to; and a second rat
   per machine for the transfers alone, which brings back the tool definitions this mode exists to
   serve once.
+- **Stopping works as in the relay** (see Stopping): rat ends what is in flight and exits rather
+  than waiting for it, then cuts the file transfers under way and waits for them to remove their
+  temporary files and delete their pipes. What ends it differs: the end of stdin, SIGTERM or SIGINT
+  as in the relay, and a message the library refuses, which ends its session, rat having nothing
+  left to do either way.
 
 Rejected: a tool list learned from the servers, or merged from them, which would come and go with
 them; naming the facts of each machine in rat's instructions alone, which a harness may not pass
@@ -269,69 +274,110 @@ purpose. Remote paths stay free: the agent has a shell there.
 directory must be one of its own, as a new `.git/hooks/pre-commit` in a project is code execution.
 
 **Jobs, found by their paths and their server.** A transfer can outlast a call, which several
-harnesses cut at 60 seconds: it runs in rat, as a job kept in memory. A call waits for it 50
-seconds at most, as `wait_window` does at most; a longer one goes on, the call telling its progress
-(the bytes of the size, the rate over the last 30 seconds, a rounded time left, or that nothing
-moved), for the agent to wait its own way (a `sleep` in its shell) or to do something else. A job
-is identified by its destination, which one transfer at a time writes, and, for an upload, by the
+harnesses cut at 60 seconds: it runs in rat, as a job kept in memory. A call waits for it 50 seconds
+at most, as `wait_window` does at most; a longer one goes on, the call telling its progress (the
+bytes of the size, the rate over the last 30 seconds, a rounded time left, or that nothing moved),
+for the agent to wait its own way (a `sleep` in its shell) or to do something else. A job is
+identified by its destination, which one transfer at a time writes, and, for an upload, by the
 server it writes to: a remote path is a file on each machine, which two uploads must both reach,
-where a local path is one file for every server, which one download at a time writes. A job is
-found by its paths and its server, as terminals are by name: a call with the same paths on the same
-server waits for the rest, or tells how it ended, once, whatever its overwrite and `in_place`. The
-job keeps what the call starting it asked, and every answer tells what the job did, never what the
-joining call asked: an upload replacing a file tells whether it put a new file in its place or
-wrote into it, and a refusal telling to set overwrite (a file existing) or `in_place` (a new file
-denied its place) may reach a call that set it, the same call again then copying as asked. To copy
-with other options, the agent cancels the job, or lets it end and be told, then calls again, which
-the descriptions tell. Another source to the same destination, or the same source on another
-server, is refused while it runs, telling which server holds it, and once it ended, its outcome not
-told yet, the call tells that outcome, as a cancel naming another source does, and forgets the job:
-the next call starts the transfer asked, the agent knowing what the first one wrote (after a
-context compaction, for one). Paths are cleaned as a call is read, the remote one lexically when
-ratd takes it, absolute or starting with `~/` (`path.Clean`, `~/` kept), a relative one sent as it
-is for ratd to refuse: its spellings with a doubled slash, a dot or a parent make one job, but
-`~/x` and the absolute path it stands for stay two, as do two paths through a link of ratd's
-machine, which rat can not resolve, and one remote path on two servers, two files an upload reaches
-in two jobs. A destination naming a directory by its form (a final slash, or `.` or `..` as its
-last part) is refused before any request, as ratd refuses one, rather than cleaned into the name of
-a file. Canceling a call (the harness giving up on it) ends its wait, not the transfer. `cancel`
-with the same paths, and the same server, stops it, leaving the destination as it was, decided at
-one point: before the last chunk of an upload (past it, ratd may be writing the file, and the call
-tells its answer, or that it was lost, the file possibly written), before a download is put in
-place. An upload with `in_place` writes into the file it replaces (see In place in the README of
-ratd): a cut or a cancel may then leave it partly written, which rat tells, not knowing whether
-ratd found the file to write into, a missing one being created all or nothing. Written in place
-into the very file uploaded, rat and ratd sharing a machine, a file would be emptied as it is read,
-lost but for its first bytes: the description of `in_place` warns against it. Rejected: detecting
-it, which rat could only do by the path, wrongly through a tunnel showing a remote ratd on a
-loopback address, the same paths on both machines. Rejected: comparing the options of a call with
-those of its job, which makes the answer depend on both and on the state of the job (the call
-refused while the job runs, joined once it wrote its file, or the job forgotten for the copy asked
-to start, its outcome never told): a case analysis an agent can not foresee from its call, to save
-it a call or two. Rejected: job identifiers, with tools to wait for, list and cancel jobs, which a
-context compaction loses, more tools for small models to juggle; a parameter for the wait, or a
-size choosing between waiting and a job, the speed of the link being unknown; MCP tasks
-(experimental in protocol 2025-11-25, an extension from 2026-07-28 on, unknown to the SDK), which
-harnesses would have to support, and which could only add to this, never replace it.
+where a local path is one file for every server, which one download at a time writes. A job is found
+by its paths and its server, as terminals are by name: a call with the same paths on the same
+server, asking for the same transfer, waits for the rest, or tells how it ended, once, whatever its
+overwrite and `in_place`. The same paths asking for another transfer is not that job and does not
+join it: a portal is not the plain copy of its paths, and a pipe at one end is not a pipe at the
+other, so a call differing in `local_pipe` or `remote_pipe` is refused, telling which transfer is
+under way and that `cancel` finds it by its paths whatever its ends — where it used to be told the
+progress of that copy, with no pipe made for it anywhere. The job keeps what the call starting it
+asked, and every answer tells what the job did, never what the joining call asked: an upload
+replacing a file tells whether it put a new file in its place or wrote into it, and a refusal
+telling to set overwrite (a file existing) or `in_place` (a new file denied its place) may reach a
+call that set it, the same call again then copying as asked. To copy with other options, the agent
+cancels the job, or lets it end and be told, then calls again, which the descriptions tell. Another
+source to the same destination, or the same source on another server, is refused while it runs,
+telling which server holds it, and once it ended, its outcome not told yet, the call tells that
+outcome, as a cancel naming another source does, and forgets the job: the next call starts the
+transfer asked, the agent knowing what the first one wrote (after a context compaction, for one).
+Paths are cleaned as a call is read, the remote one lexically when ratd takes it, absolute or
+starting with `~/` (`path.Clean`, `~/` kept), a relative one sent as it is for ratd to refuse: its
+spellings with a doubled slash, a dot or a parent make one job, but `~/x` and the absolute path it
+stands for stay two, as do two paths through a link of ratd's machine, which rat can not resolve,
+and one remote path on two servers, two files an upload reaches in two jobs. A destination naming a
+directory by its form (a final slash, or `.` or `..` as its last part) is refused before any
+request, as ratd refuses one, rather than cleaned into the name of a file. Canceling a call (the
+harness giving up on it) ends its wait, not the transfer. `cancel` with the same paths, and the same
+server, stops it, leaving the destination as it was, decided at one point: before the last chunk of
+an upload (past it, ratd may be writing the file, and the call tells its answer, or that it was
+lost, the file possibly written), before a download is put in place. An upload with `in_place`
+writes into the file it replaces (see In place in the README of ratd): a cut or a cancel may then
+leave it partly written, which rat tells, not knowing whether ratd found the file to write into, a
+missing one being created all or nothing. Written in place into the very file uploaded, rat and ratd
+sharing a machine, a file would be emptied as it is read, lost but for its first bytes: the
+description of `in_place` warns against it. Rejected: detecting it, which rat could only do by the
+path, wrongly through a tunnel showing a remote ratd on a loopback address, the same paths on both
+machines. Rejected: comparing the options of a call with those of its job, which makes the answer
+depend on both and on the state of the job (the call refused while the job runs, joined once it
+wrote its file, or the job forgotten for the copy asked to start, its outcome never told): a case
+analysis an agent can not foresee from its call, to save it a call or two. Rejected: job
+identifiers, with tools to wait for, list and cancel jobs, which a context compaction loses, more
+tools for small models to juggle; a parameter for the wait, or a size choosing between waiting and a
+job, the speed of the link being unknown; MCP tasks (experimental in protocol 2025-11-25, an
+extension from 2026-07-28 on, unknown to the SDK), which harnesses would have to support, and which
+could only add to this, never replace it.
+
+**One file, one job.** The jobs are found by their paths, as strings, and two strings are not two
+files: `out.bin` and `Out.bin` are one file on a file system that folds case, `café.bin` written
+two ways one file on one that folds Unicode normalisation, and `real/out.bin` and `link/out.bin`
+one file wherever a directory of the path is a symbolic link, which rat follows on purpose. Two
+calls reaching one file were therefore two jobs: both ran, one copy was lost and both calls were
+told done, and a portal's pipe was called a leftover to be removed by hand while it was the agent's
+own live pipe. Nothing rat can compute tells those pairs apart — folding case in the keys would be
+one line and wrong on Linux, where `out.bin` and `Out.bin` are two files and two honest jobs would
+start refusing each other — so the file system is asked instead: a job takes a claim, which is a
+file the file system answers for, and a job arriving looks its own path up and finds the claim of
+whoever holds that file, under whatever name. A download claims its destination before its first
+byte, a portal its pipe, and a plain upload claims nothing: it reads its source, which its own open
+holds, so one local file goes to two servers in two jobs and both arrive. What is refused is a job
+that would create or replace a file another job holds or reads, told which of the agent's own calls
+to wait for or to cancel. Each claim is held open by a descriptor of its own, so that a file given
+the numbers of a file deleted underneath can not pass for it: the transfers directory is shared with
+the commands of agents by design, and the rename ending a download recognises its own claim by that
+identity, where remembering the numbers alone would rename over a stranger. Rejected: an empty
+regular file for a download's claim, which an upload at that destination would read, told "created"
+after sending nothing; and a Unix socket, which macOS can not open at all.
+
+**A name the directory does not hold.** A transfer meeting a file the directory of its local path
+holds under another name — `out.bin` where the call said `Out.bin` — is refused, told that name and
+asked to call again with it: every sentence rat could tell about the name given, that the file
+exists, that it is not a regular file, that `overwrite` would replace it, would be about a spelling
+nothing there answers to: before this, an agent asking for `Out.bin` with overwrite was told it
+replaced, with `out.bin` on disk and no `Out.bin` at all. `Lstat` can not answer the question,
+returning the name it was asked for, so the directory is read, and only by a refusal. Only the last
+part of the path is compared: a directory spelled otherwise is followed by the system, and nothing
+tells the agent.
 
 **The local side mirrors ratd's.** A download goes to a temporary file next to its destination,
-put in place once complete: linked under its name without overwrite, which fails if a file
-appeared meanwhile, renamed over the file it replaces with overwrite, the file replaced keeping
-its mode; missing directories are created, and named, and the destination looked at again once
-they are there, whoever created them, before any byte is written: under a directory missing, the
-look made before the request could not tell a name too long. A download failing once some were
-created, creating them included, names them too, leaving them; an upload cut or canceled can not
-name those ratd created, its answer never read. A symbolic link at the end of a local path is
-refused, whatever it leads to, telling the path to use when it leads to a file under the
-directory: rat looks at the file (`Lstat`), opens it, then checks the file it opened is the one it
-looked at, a check `O_NOFOLLOW` would not replace (Windows lacks it, and a file renamed over the
-one looked at is no link). An upload is stamped when
-opened and once read (`connect.Upload`): a file changing meanwhile fails the transfer, ratd
-writing nothing, or part of it in place. A replaced file keeping permissions other than those of
-its source is told, as an agent setting overwrite may expect a chmod in the same call, but on
-Windows, whose files have no permission bits (Go shows 0666, or 0444 for a read-only file): almost
-every replace would tell it. A read-only file there is not replaced, `os.Rename` (`MoveFileEx`)
-being denied it, as Windows does: the agent is told so, rather than access denied.
+renamed over the destination once complete, the file replaced keeping its mode; missing directories
+are created, and named, and the destination looked at again once they are there, whoever created
+them, before any byte is written: under a directory missing, the look made before the request could
+not tell a name too long. The destination is claimed before that first byte (see One file, one job),
+and the rename at the end replaces the claim rat took: where the name was free the claim is a
+symbolic link naming itself, and replacing it fills a name that was free, the download told
+"created" with the bits of the remote file and neither the permissions sentence nor the special-bits
+note. On a file system that holds no such link (FAT refuses one, as it refuses a pipe), no claim is
+taken and the placing is the one of before there were claims: the temporary file linked under the
+name of the destination without overwrite, which fails if a file appeared meanwhile, renamed over
+the file it replaces with overwrite. A download failing once some were created, creating them
+included, names them too, leaving them; an upload cut or canceled can not name those ratd created,
+its answer never read. A symbolic link at the end of a local path is refused, whatever it leads to,
+telling the path to use when it leads to a file under the directory: rat looks at the file
+(`Lstat`), opens it, then checks the file it opened is the one it looked at, a check `O_NOFOLLOW`
+would not replace (Windows lacks it, and a file renamed over the one looked at is no link). An
+upload is stamped when opened and once read (`connect.Upload`): a file changing meanwhile fails the
+transfer, ratd writing nothing, or part of it in place. A replaced file keeping permissions other
+than those of its source is told, as an agent setting overwrite may expect a chmod in the same call,
+but on Windows, whose files have no permission bits (Go shows 0666, or 0444 for a read-only file):
+almost every replace would tell it. A read-only file there is not replaced, `os.Rename`
+(`MoveFileEx`) being denied it, as Windows does: the agent is told so, rather than access denied.
 
 **A pipe at the local end.** With `local_pipe`, the local end of a transfer is a named pipe rat
 makes (package `pipe`) at the local path, within the transfers directory as any local path, where
@@ -412,18 +458,23 @@ ratd gives a tool call, so that a connection hanging is cut rather than waited f
 ## Logs
 
 `log/slog`, text handler, on stderr, which harnesses keep: startup (version, server, tenant,
-session, bundle expiry, the address of the CRL or none, the proxy or none, the transfers
-directory or none), each newer CRL, a fetch of the CRL
-failing (a warning, with when the CRL held goes stale), a renewal of its certificate (a warning
-when its key changed) and files refused (see Renewal in `mtls/README.md`), relay failures (the
-method and identifier, the error), expiry warnings, the stop and its reason, and one line per
-file transfer once ended (the direction, the local and remote paths, the outcome, the bytes moved,
-the duration). At debug level, one line per message (method, identifier, HTTP status, duration),
-and each call canceled. Never the content of a message, nor of a file.
+session, bundle expiry, the address of the CRL or none, the proxy or none, the transfers directory
+or none), each newer CRL, a fetch of the CRL failing (a warning, with when the CRL held goes stale),
+a renewal of its certificate (a warning when its key changed) and files refused (see Renewal in
+`mtls/README.md`), relay failures (the method and identifier, the error), expiry warnings, the stop
+and its reason, and one line per file transfer once ended (the direction, the local and remote
+paths, the outcome, the bytes moved, the duration, and its server with `--servers`). At debug level,
+one line per message (method, identifier, HTTP status, duration), and each call canceled. Never the
+content of a message, nor of a file.
 
 With `--servers`, the startup lines are one per server (its name, address, tenant, session, bundle
 expiry, the address of its CRL or none, the proxy or none), a warning naming each server whose
 bundle did not load, and one line for the run (version, the file, how many servers it names, how
 many loaded, and the transfers directory or none). The lines of each bundle while rat runs (a
-renewal, the CRL, an expiry warning) name their server. The lines of the MCP library are kept to
-its warnings and errors unless rat logs at debug level: they are noise next to rat's own.
+renewal, the CRL, an expiry warning) name their server, and so does the line of each file transfer:
+one transfers directory serves every server, so two jobs of two servers may hold the same two paths,
+their lines then differing in nothing else. The warnings a transfer logs on its way name a path and
+an error and no server (a temporary file or a claim not removed, a file a claim could not hold open,
+a pipe not deleted or not reached): attributing one to a server means joining it with the "transfer"
+or "portal broken" line of that job. The lines of the MCP library are kept to its warnings and
+errors unless rat logs at debug level: they are noise next to rat's own.

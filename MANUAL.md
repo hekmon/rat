@@ -498,6 +498,12 @@ leaves the rest to how you deploy it:
   collected. Stopping the service does not revoke the key: after an incident, or any doubt about
   what ran as that user, generate a new bundle and deploy it, to ratd and every client, or, with
   a sub CA of your PKI, revoke the server certificate and issue a new one.
+- **A file of servers is a credential of every machine it names.** With `--servers`, one harness
+  entry reaches them all: whoever can run that harness has a shell on each, and a client key of each
+  sits in the client directory the file names — under the directory of the file itself where it is
+  named relatively, so that file and its bundles travel as one. Own them as you own a client key
+  above: name in the file only the machines that harness is meant to reach, and give each machine
+  its own client directory, whose certificate names the session it gets there.
 - **Choose who can reach the port.** `--listen :7281`, the default, answers on every address of
   the machine, the internet included when the machine is on it, and mutual TLS is made for
   that: whoever holds no client certificate is refused during the handshake. What stays exposed
@@ -536,7 +542,7 @@ leaves the rest to how you deploy it:
 ## Several machines
 
 One entry per machine in a harness repeats the same nine tool definitions in the context of the
-model, machine after machine, about 17.8 kB each, where only the machine to act on differs. rat
+model, machine after machine, about 7 kB each, where only the machine to act on differs. rat
 started with a file naming the machines is one entry for all of them: the nine tools take one
 argument more, `server`, naming the machine to act on, and a tenth tool, `list_servers`, tells
 which machines answer and what each says of itself. With `--transfers-dir`, the two file transfers
@@ -606,12 +612,23 @@ What to know when running it that way:
   `list_servers` first, in rat's instructions and in the description of the `server` argument, and
   the descriptions of `create_window`, `list_windows`, `send_text` and `wait_window` name it again
   for what a machine's terminals may do; `read_window` and `read_file` name the read budget as that
-  machine's instead, its value told nowhere in that mode.
+  machine's instead, its value told nowhere in that mode. What `list_servers` returns of a machine
+  is that machine's own instructions, passed on as it wrote them: where rat offers the file
+  transfers, its own instructions name them, while a machine's still carry the generic sentence of
+  ratd about a tool copying files by path.
 - **The file transfers name their machine too**: `upload_file` and `download_file` take the
   `server` argument as every other tool does, and one transfers directory serves every machine. A
   remote path is a file on each machine, so one file uploaded to the same path on two machines is
   two transfers, both arriving; a local path is one file whatever the machine, so a second download
   into a path a transfer already holds is refused, told which machine holds it.
+- **One client directory per machine.** Two machines of the file may name the same one: rat loads
+  it twice, watches it twice, and presents the same client certificate to both, which the ratd of
+  one accepts and the other refuses unless the two share a CA. Nothing refuses the file for it.
+- **A cancel names one machine and one local path.** `cancel` finds a transfer by its paths; where
+  a transfer of another machine, or from another source, already holds that local path, the cancel
+  is answered about that transfer and the machine its own call named is never asked. A portal of
+  that machine is then closed with another local path, or once the transfer holding the first one
+  ended.
 - **Nothing is shared between machines**: a window of one is not a window of another, each machine
   has its own `main`, and a file written on one is not on the others. Each machine still keeps rat
   to the session its certificate names, as it does with one entry per machine.
@@ -638,7 +655,11 @@ transfer. In the harness, with its client directory:
   beforehand (rat refuses to start without it): never your home, a project (a new
   `.git/hooks/pre-commit` is code execution), nor a directory a program runs or loads files from.
   Replacing a file takes the `overwrite` parameter, which guards against mistakes, not against an
-  agent misled by what it read: the directory is the boundary.
+  agent misled by what it read: the directory is the boundary. One directory per harness entry:
+  two rat processes given the same one see each other only through what is on disk, where one rat
+  keeps its own transfers from meeting on a file. Give the flag a path or leave it out —
+  `--transfers-dir ""` means no transfers at all, silently, where a directory that does not exist
+  refuses the start.
 - **On the machine of ratd**, transfers read and write wherever its user can, as `write_file` and
   `read_file` do: the Unix user is the boundary there (see Deploying safely). ratd serves them to
   every client, with no switch: `--transfers-dir` opens the machine of the harness, the machine of
@@ -649,14 +670,32 @@ transfer. In the harness, with its client directory:
   transfer rather than being copied torn. A symbolic link at the end of a path is refused, never
   followed. Neither side syncs to disk: after a power cut, a file just copied may be lost, as
   any file just written; run `sync` where it matters. A rat or a ratd killed during a transfer
-  (`SIGKILL`, a crash) leaves its temporary file behind, which can be removed. One exception, asked
-  for: `upload_file` with `in_place` and `overwrite` writes into the file it replaces, keeping its
+  (`SIGKILL`, a crash) leaves its temporary file behind, which can be removed; a rat killed leaves
+  as well, at the destination of every download that was under way, the name it holds there: a
+  symbolic link naming itself, which can be removed too, and which only a kill leaves — a transfer
+  cut, refused or canceled releases it. While a download runs, its destination carries that link
+  rather than being free, which anything on the machine of the harness sees (a program, a human, a
+  command the agent started), and where the other end of the download is a pipe nothing bounds how
+  long that lasts. One exception, asked for: `upload_file` with `in_place` and `overwrite` writes
+  into the file it replaces, keeping its
   hard links, owner and extended attributes, where its directory may refuse a new file (a file of
   the user of ratd in a directory of root), and needing no room for a second copy (a large file on
   a disk short of room); a transfer cut or canceled then leaves it partly written, which the agent
   is told, unless rat itself stops (see Long transfers). Written in place into the very file
   uploaded, rat and ratd sharing a machine, a file would be emptied as it is read, lost but for
   its first bytes: the description of `in_place` warns agents against it.
+- **One transfer per file.** A transfer reaching a file another transfer already holds is refused,
+  told which call holds it and what frees it, rather than run beside it: on the machine of ratd, and
+  in the transfers directory, where two paths naming one file meet the same claim (the same name in
+  another case or Unicode spelling, where the file system folds them; a path through a symbolic link
+  among its directories; a second name of the file). A transfer meeting a file its directory holds
+  under another name than the one asked for is refused too, told the name on disk, rather than told
+  that a file nothing there answers to was replaced. What this does not cover, each held in memory
+  by one process: one transfers directory shared by two rat processes, which see each other only
+  through what is on disk; a second ratd, of another tenant, writing the same path; and anything
+  that is not a transfer — a human at a terminal, a command an agent started, another program.
+  A file removed or replaced under a transfer holding it is one that transfer no longer answers for:
+  what a download then reports is what it finds at the name.
 - **Permissions, as `scp` copies them.** A new file gets the permission bits of its source, minus
   the umask; a replaced file keeps its own, the agent told when they differ from those of the
   source. On Windows, whose files have no permission bits, rat sees 0666, or 0444 for a read-only
@@ -665,11 +704,13 @@ transfer. In the harness, with its client directory:
   its hard links and extended attributes are lost.
 - **Long transfers.** A call waits 50 seconds at most; a longer copy goes on in rat, the agent told
   its progress, and finds it again by calling with the same paths, and the same `server` where rat
-  reaches several machines. Stopping rat (the harness quitting) or ratd cuts the transfers under
-  way, removing their temporary files: only a file already received whole may still be written, an
-  upload by ratd, a download by rat. A file written in place may be left partly written, which
-  nobody tells the agent when rat itself stopped. A transfers directory on a file system that
-  stops answering (a stale NFS mount) holds the exit of rat until it answers.
+  reaches several machines. Nothing bounds how long a transfer may take: the call is bounded, the
+  copy is not, and a portal lasts until its stream ends or the agent closes it. Stopping rat (the
+  harness quitting) or ratd cuts the transfers under way, removing their temporary files: only a
+  file already received whole may still be written, an upload by ratd, a download by rat. A file
+  written in place may be left partly written, which nobody tells the agent when rat itself stopped.
+  A transfers directory on a file system that stops answering (a stale NFS mount) holds the exit of
+  rat until it answers.
 - **Pipes, for a stream.** With `remote_pipe`, `local_pipe` or both, an end of a transfer is a
   named pipe instead of a file, which makes it a portal: what a command of the agent writes into a
   pipe is copied as it comes, into a file or into the pipe of the other machine, where another
@@ -688,8 +729,10 @@ transfer. In the harness, with its client directory:
   stops, is listed in `cmd/ratd/README.md` (What a portal promises).
 - **Through the same door.** Transfers reach the port of ratd with the same client certificate,
   through the proxy of the environment if any: nothing else to open. Both sides log one line per
-  transfer (the paths and the size, never the content), and `systemctl status` counts the
-  transfers in flight.
+  transfer (the paths and the size, never the content), naming the machine where rat reaches
+  several, and `systemctl status` counts the transfers in flight. The warnings a transfer logs on
+  its way (a temporary file left, a pipe not deleted) name a path and an error and no machine:
+  reading one as a machine's means joining it with the line that transfer logs when it ends.
 
 ## Your shell configuration
 

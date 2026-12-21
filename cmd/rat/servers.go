@@ -92,7 +92,7 @@ const (
 const bridgeInstructions = "rat gives you persistent terminals on several machines: commands run there, not " +
 	"where you run. Each machine is a server, named in the configuration of this bridge, and every tool but " +
 	tools.ListServers + " takes a server argument naming the one it acts on. Call " + tools.ListServers + " " +
-	"first: it names the servers, tells which answer, and gives for each what the rat of that machine says of " +
+	"first: it names the servers, tells which answer, and gives for each what the ratd of that machine says of " +
 	"it: where commands run, how to tell whether a command finished, and what its terminals do with pasted " +
 	"text. Terminals persist across your restarts and across restarts of this bridge: list_windows on a server " +
 	"finds the windows you left there, and a window named main exists on each. Nothing is shared between " +
@@ -115,8 +115,9 @@ type server struct {
 // version, only the client of each bundle and what package mtls holds of it.
 type bridge struct {
 	logger *slog.Logger
-	// servers are the servers of the file by name, names them in the order of the file: the order of
-	// the names of the enum of the server argument, and of the blocks of list_servers.
+	// servers are the servers of the file by name, names them in name order, bytewise, as the reader
+	// of the file returns them (see internal/servers): the order of the names of the enum of the
+	// server argument, and of the blocks of list_servers.
 	servers map[string]*server
 	names   []string
 	// schemas are the input schemas of the tools as the bridge serves them, for the headers of

@@ -39,12 +39,18 @@ Rejected alternatives, and why:
 
 Clients authenticate with a certificate (see Authentication), which most harnesses can not
 present when they configure an HTTP MCP server, while all of them can start a stdio one. `rat` is
-that stdio server: started by the harness, it relays every message to ratd, presenting the
-client certificate. It holds no terminal: persistence stays in ratd. A harness able to present
-the certificate, and to accept the server without checking its host name (see package `mtls`),
-can target ratd directly: the bridge adds nothing to MCP but what needs the machine of the
-harness, the file transfers (`upload_file` and `download_file`, with `--transfers-dir`), which a
-harness without rat goes without. How it relays is described in the README of `cmd/rat`.
+that stdio server, started by the harness, presenting the client certificate. It holds no
+terminal: persistence stays in ratd. How it is started chooses between its two modes: with
+`--server` and `--bundle` it relays every message to that one ratd, as they are; with `--servers`,
+a file naming several, it answers the handshake and the tool list itself, from its own release,
+each tool of ratd taking one argument more naming the server to act on, and `list_servers` of its
+own naming them. A harness able to present the certificate, and to accept the server without
+checking its host name (see package `mtls`), can target ratd directly: what the bridge adds is
+what no ratd can do — what needs the machine of the harness, which ratd can not reach (the file
+transfers `upload_file` and `download_file`, with `--transfers-dir`), and reaching several ratd at
+once, which none of them knows of the others. Everything ratd can do stays in ratd, and a harness
+without rat goes without the rest. How it relays, and how it bridges, are described in the README
+of `cmd/rat`.
 
 Hosted clients (web and cloud agents) are left out on purpose: they only reach MCP servers by
 URL, and can present no certificate. Admitting them would take a credential stored by a third
@@ -826,6 +832,24 @@ mark with the change making it true.
   its outcome kept until told.
 - **G9. No byte to the model.** A transfer tells paths, sizes, modes and the errors of the system,
   never content.
+- **G10. One transfer per file.** A transfer is refused, before any byte of it is read or written,
+  where the file it would create or replace is held by another transfer under way: on ratd by the
+  claim every portal open and every upload under way holds, from before its first byte until it is
+  answered, on rat by the claim of every download and every portal, which also refuses a transfer
+  that would replace the file a copy of rat is reading. A path is compared as the string it was
+  cleaned to and, once the holder has a file to answer for, by that file, so another spelling of one
+  path, a path through a symbolic link among its directories and a second name of the file reach the
+  claim too (L13 for what they reach before it has one). The refusal names what holds the path, the
+  paths of that transfer and the machine where rat reaches several, so that the agent knows which of
+  its own calls to wait for or to cancel, and whose session it is where that is another one, a
+  portal being closed by the session that opened it alone. Two writes in place into one file are the
+  one pair not refused: they are serialised instead (G7).
+- **G11. The name a call gives names a file.** A transfer meeting a file its directory holds under
+  another name — the name given matching it by case or by Unicode normalisation, where the file
+  system folds them — is refused, naming the name on disk, rather than told that the file it asked
+  for exists or was replaced: that answer names a path no file of that directory has, and an agent
+  can not check it. A path through a symbolic link among its directories, and a second name of one
+  file (a hard link), are names of their own and are served (G5).
 
 **Outcomes.** Every answer about a transfer that ended conveys one of three states, decided from
 three facts: what ratd answered (done, a refusal, its go-ahead and nothing after, or nothing at
@@ -860,7 +884,11 @@ as it was.
   for network file systems, a look after it for a chmod dropping setgid without an error, and a
   lock for two writes clearing and putting back in turn. Rejected as well: refusing such a file,
   which an agent then replaces in a terminal, with the same result.
-- **L3. Power and kills.** No fsync. A ratd or a rat killed leaves `.NAME.rat-RANDOM` behind.
+- **L3. Power and kills.** No fsync. A ratd or a rat killed leaves `.NAME.rat-RANDOM` behind, and
+  a rat killed leaves as well the claim of every download that was under way: a symbolic link at
+  the destination, naming itself, which no transfer follows and which a transfer of its own takes
+  for a file of no kind it copies. Only a killed rat leaves one, every other ending releasing it,
+  and nothing on disk tells it from a link of the user's own: removing it is theirs to do.
 - **L4. No hard links.** On a file system without them (FAT, sshfs), G4 does not cover a file
   appearing during the copy: it is replaced.
 - **L5. Network file systems.** A transfer tells what the system tells it. What the cache of a
@@ -870,12 +898,16 @@ as it was.
 - **L7. Files without a true size** (`/proc`, `/sys`) are refused by ratd, as the source of a
   download. rat does not look for them in its transfers directory, not meant to hold any.
 - **L8. Other writers.** For a file another program writes or swaps during a transfer, G5 holds,
-  and nothing else. G7 covers the writes of one ratd only. On rat's side, which looks at a file,
+  and nothing else. G7 covers the writes of one ratd only, and G10 the transfers of one ratd and
+  of one rat: the claims are held in memory, nothing of them is taken on the file system, so a
+  human at a terminal, a command an agent started, another program, or a ratd of another tenant
+  writing the same path is outside them. On rat's side, which looks at a file,
   opens it, then checks it opened the file it looked at, a link put at the path between the look
   and the open is followed when it leads to the very file looked at.
-- **L9. Early refusals.** An existing file without `overwrite`, a link, what is not a regular file
-  and a path ratd can not read are refused before any byte is sent. Any other refusal comes when
-  the system gives it.
+- **L9. Early refusals.** An existing file without `overwrite`, a link, what is not a regular file,
+  a path another transfer of ratd holds (G10), a file the directory holds under another name than
+  the one asked for (G11) and a path ratd can not read are refused before any byte is sent. Any
+  other refusal comes when the system gives it.
 - **L10. Wording.** The sentences are not the contract, the state they convey is. Progress, rate,
   time left and "ended N ago" are estimates.
 - **L11. Windows** (rat only): built and vetted, not tested.
@@ -884,10 +916,19 @@ as it was.
 - **L13. One file, two transfers.** rat knows a transfer by its destination as written, cleaned,
   and an upload by the machine it writes to as well: `~/x` and the absolute path it stands for, or
   two paths through a link of ratd's machine, are two transfers of rat to one file, as are those of
-  two rats, where one remote path on two machines is two transfers to two files. G3 and G7 hold for
-  each: without `in_place` the last one placed stays, whole, and writes in place go one at a time.
-  A write in place told done (an upload with `in_place`, `write_file`) may have written a file
-  another transfer replaced by a new one meanwhile: its bytes are then in no file at the path.
+  two rats, where one remote path on two machines is two transfers to two files. Where they reach
+  one ratd, its claim answers for the file and the second is refused (G10): the two spellings of
+  `~/x` clean to one string there, and every other spelling meets the holder once it has a file to
+  answer for — the pipe of a portal, a new file put in place. What is left is two paths reaching
+  one file while neither transfer has created anything yet, a symbolic link among the directories
+  being the spelling that reaches it on every file system: both then run, and the second is
+  answered only once its body came, refused by the file the first placed, or replacing it with
+  `overwrite`, both calls told done with one file left; met by the pipe of a portal opened
+  meanwhile, it is refused there too, told which portal holds the path and that `cancel` frees it.
+  G3 and G7 hold for each: without `in_place` the last one placed stays, whole, and writes in place
+  go one at a time. A write in place told done (an upload with `in_place`, `write_file`) may have
+  written a file another transfer replaced by a new one meanwhile: its bytes are then in no file at
+  the path.
 - **L14. Directories.** The missing directories of an upload are created before the go-ahead and
   left by whatever ends it; an upload cut, canceled, told unreachable or whose answer was lost does
   not name them.
@@ -897,6 +938,11 @@ as it was.
   never before. A harness canceling its call at that instant, its cancellation crossing the answer,
   may drop that answer: the outcome is then told to nobody (G8), the file being what the transfer
   left.
+- **L17. The name on disk.** G11 compares the last part of a path only. A directory of the path
+  spelled otherwise than the directory on disk is followed by the system, and the transfer is
+  served: the agent is answered about a path that exists under no such spelling, and nothing
+  tells it. Where the directory can not be read, or no entry of it names that file any more, a
+  refusal stands without the name rather than being withheld.
 
 ### How a transfer keeps them
 
@@ -913,18 +959,21 @@ minutes, half replaced, would be worse than none. Without overwrite, the tempora
 under the name of the target, which fails if a file appeared meanwhile (412), where a rename would
 replace it; with overwrite, it takes the permission bits of the file it replaces, then is renamed
 over it. Permissions follow `scp`: a new file gets those of its source minus the umask, a replaced
-file keeps its own nine bits, and setuid, setgid and sticky never travel nor are put back (see
-L2). The price of the rename: hard links to a replaced file are broken, its extended attributes
-lost, and its owner becomes ratd's user (rat runs as a user of its own on each side, as the manual
+file keeps its own nine bits, and setuid, setgid and sticky never travel nor are put back (see L2).
+The price of the rename: hard links to a replaced file are broken, its extended attributes lost, and
+its owner becomes ratd's user (rat runs as a user of its own on each side, as the manual
 recommends). On a file system without hard links (FAT, some network ones, FUSE without link as
 sshfs, whatever error its link gives: EPERM, EMLINK, ENOSYS, ENOTSUP), the file is renamed even
-without overwrite, a file appearing in between then being replaced; rat does so too, on Windows
-with the errors of Windows (FAT, exFAT: ERROR_INVALID_FUNCTION). No fsync: all or nothing covers a
-transfer cut, not a power cut, after which a file may be lost as any other just written; an agent
-wanting it on disk runs `sync`. A ratd killed during an upload leaves its temporary file behind. A
-link or a rename failing is no proof: on NFS, one the server made fails all the same when its reply
-is lost (link(2), BUGS), the temporary file then found in place, which ratd and rat both tell
-written.
+without overwrite, a file appearing in between then being replaced; rat does so too, on Windows with
+the errors of Windows (FAT, exFAT: ERROR_INVALID_FUNCTION). A download of rat renames whatever the
+file system, wherever it claimed its destination before its first byte, the name being then its own
+to replace (see One file, one job in the README of `cmd/rat`); it links as ratd does where no claim
+could be taken. No fsync: all or nothing covers a transfer cut, not a power cut, after which a file
+may be lost as any other just written; an agent wanting it on disk runs `sync`. A ratd killed during
+an upload leaves its temporary file behind. A link or a rename failing is no proof: on NFS, one the
+server made fails all the same when its reply is lost (link(2), BUGS), the temporary file then found
+in place, which ratd and rat both tell written.
+
 
 **In place.** With `Rat-In-Place`, an upload replacing a file writes into it instead, as `cp` does:
 the file keeps the hard links, extended attributes and owner the rename loses, and its directory
@@ -944,15 +993,19 @@ go-ahead, it would be left empty by a connection lost before the go-ahead reache
 can not tell ratd was reached at all.
 
 Writes in place into a file go one at a time, `write_file`'s and those of uploads, by its device and
-inode (`fileLocks`): a write can outlive the call that made it, the handler of an upload canceled
-reading and writing the bytes already sent before it sees the cut, while the agent, told the file
-may be partly written, writes it again at once. The second write waits for the first to end, an
-upload before its go-ahead, `write_file` before emptying the file. Without the wait, the two would
-interleave: the file torn, the late bytes of the first left after the content of the second. The
-wait gives way to a stop of ratd, the file left as it was, and `write_file`'s ends with its call
-too, nothing written: a write coming once the other ends, long after its call was answered, would
-replace what that one left. Rejected: refusing the second write while
-the first ends, which would make the agent call again for a wait of moments.
+inode (`fileLocks`), and that is the one pair of transfers the lock arbitrates: every other pair
+meeting one remote path is refused by the claim one of them holds (see One transfer per file), which
+answers before any byte is read, where this lock waits. The two divide the work by what the
+transfers do to the file — written into, or replaced by a new one — and not by their kind. A write
+can outlive the call that made it, the handler of an upload canceled reading and writing the bytes
+already sent before it sees the cut, while the agent, told the file may be partly written, writes it
+again at once. The second write waits for the first to end, an upload before its go-ahead,
+`write_file` before emptying the file. Without the wait, the two would interleave: the file torn,
+the late bytes of the first left after the content of the second. The wait gives way to a stop of
+ratd, the file left as it was, and `write_file`'s ends with its call too, nothing written: a write
+coming once the other ends, long after its call was answered, would replace what that one left.
+Rejected: refusing the second write while the first ends, which would make the agent call again for
+a wait of moments.
 
 Without `Rat-In-Place`, an upload denied a new file in place of one ratd's user can write
 (`access(2)`) is refused telling the agent to set `in_place`, the parameter of `upload_file`
@@ -962,19 +1015,54 @@ refused too. A directory refusing a new file is met before the go-ahead, the sti
 rename, once the body came: ratd does not predict it, which would copy rules of the kernel that
 vary (`CAP_FOWNER`, the ACLs of macOS).
 
-What the headers alone refuse is refused before any byte is sent: rat waits for the go-ahead of
-ratd (`Expect: 100-continue`), which Go's server gives when the handler first reads the body,
-however long the checks take: `connect.HTTPClient` waits with no limit, rather than the second of
-Go's default, past which the body would leave unasked, a check slower than that (a file system slow
-to answer) then refusing once bytes had left, and a file written in place emptied by bytes whose
+What the headers alone refuse is refused before any byte is sent: rat waits for the go-ahead of ratd
+(`Expect: 100-continue`), which Go's server gives when the handler first reads the body, however
+long the checks take: `connect.HTTPClient` waits with no limit, rather than the second of Go's
+default, past which the body would leave unasked, a check slower than that (a file system slow to
+answer) then refusing once bytes had left, and a file written in place emptied by bytes whose
 go-ahead never reached rat, which would tell ratd unreachable. Waiting costs nothing: ratd reads no
 body before its go-ahead. The headers alone refuse an existing file without overwrite (412), a
-symbolic link or what is not a regular file (409), a relative path, a path holding a NUL byte or
-a header ratd can not read (400), a path naming a directory by its form (a final slash, or a last
-part `.` or `..`, which cleaning would turn into the name of a file: 400), a body declared other
-than bytes (415: `curl -d @file`, for one, strips the new lines of the file), and a path the system
-fails to look at or refuses, told as it tells it (a name too long, or not UTF-8 on APFS: 400).
-Measured: without the go-ahead, a refusal came once 384 KiB of the file had left.
+symbolic link or what is not a regular file (409), a path another transfer of ratd holds and a file
+the directory holds under another name than the one asked for (409, see One transfer per file), a
+relative path, a path holding a NUL byte or a header ratd can not read (400), a path naming a
+directory by its form (a final slash, or a last part `.` or `..`, which cleaning would turn into the
+name of a file: 400), a body declared other than bytes (415: `curl -d @file`, for one, strips the
+new lines of the file), and a path the system fails to look at or refuses, told as it tells it (a
+name too long, or not UTF-8 on APFS: 400). Measured: without the go-ahead, a refusal came once 384
+KiB of the file had left.
+
+**One transfer per file.** Every portal open and every upload under way holds a claim at its remote
+path, in one registry (`portals`), from before its first byte until it is answered, and a transfer
+meeting the claim of another is refused before any byte of its body is read. Without one a transfer
+had nothing to meet at the path it writes: two uploads to one remote path both ran, and the second
+learned only once ratd had placed the first file, a whole body sent and read for a refusal the look
+before any byte gives for nothing; and a portal opened where an upload was about to put its file,
+which that upload then met at its own placing. The claim is answered on either of two comparisons,
+which is why an entry holds a path and a file: the cleaned absolute string of the path, for a name
+nothing has created yet (an upload creates nothing at its destination until it places its file, a
+portal nothing between its entry and its `mkfifo`), and the identity of the file the claim holds
+(`os.SameFile`), for the paths that name one file without being one string. Neither can make a pair
+less refused than the other leaves it: the first reaches a name before anything is there, the second
+every spelling once something is. The refusal names what holds the path, whose session it is — a
+portal is closed by the session that opened it and by no other, so a holder of another session is
+told as one to wait for rather than one to cancel — and the path to act on, where an upload meeting
+the pipe of a portal was told only that something there is not a regular file. Nothing is created at
+a remote path to stand for a claim: the entries are in memory, which is what keeps a ratd killed
+from leaving one behind, and what leaves everything but ratd's own transfers outside them (L8). Two
+writes in place into one file are the pair the lock of the file arbitrates instead (see In place), a
+wait rather than a refusal.
+
+**The name on disk.** A transfer meeting a file whose name its directory holds otherwise than the
+call wrote it — `x.bin` where the call said `X.bin`, on a file system folding case or Unicode
+normalisation — is refused, naming the name on disk. It used to be told that `X.bin` exists or,
+with `overwrite`, that `X.bin` was replaced, while the directory held `x.bin` and no `X.bin` at
+all: a success sentence for a name nothing there answers to, which an agent can not check. `Lstat`
+can not answer the question, returning the name it was asked for whichever one the file carries, so
+the directory is read, and only by a refusal or by a replacement about to be told: the read stops at
+the name given, which is the usual answer, and a directory of many thousand entries is not read to
+its end for nothing. A path through a symbolic link among its directories, and a second name of one
+file, are left served: the directory the path leads to holds the name given, which is a true name of
+the file it reaches (Q14).
 
 **Symbolic links.** A link at the end of the path is refused, naming its target, every link
 resolved (for a link leading nowhere, its target as written): a rename would replace the link
@@ -1072,8 +1160,11 @@ Q23 are of that kind), and no code.
 
 - **P1. The pipes are the portal's.** A portal makes its pipes, at the paths named: rat the local
   one, within its transfers directory, ratd the remote one. Where anything is, it refuses, and
-  touches nothing. The directory of a pipe must exist, none being made for one, and the options of
-  a file (`overwrite`, `in_place`) are refused where they would apply to a pipe.
+  touches nothing: what a transfer of that side holds there — a portal still open, an upload about
+  to put its file, a download holding its destination — is named as such, with the `cancel` that
+  frees it, and anything else is told as what it is, neither side claiming that removing it is safe
+  (Q9). The directory of a pipe must exist, none being made for one, and the options of a file
+  (`overwrite`, `in_place`) are refused where they would apply to a pipe.
 - **P2. Ready is told from the fact.** "Ready" is answered once every pipe exists, every file end
   was checked as a transfer checks it before its first byte (L9), and ratd answered that its side
   is ready. Nothing has flowed, and the call returns then, without waiting for a command. An
@@ -1099,7 +1190,7 @@ Q23 are of that kind), and no code.
   Q21). A portal whose only pipe is local is its rat's alone, ratd holding a transfer of a file and
   no portal: no other rat closes it, and a rat started again finds none (the pipe a killed rat
   leaves: Q9). A portal broken is known by its paths until closed, and opening another there is
-  refused meanwhile.
+  refused meanwhile, named as the portal it is and not as a pipe someone left.
 - **P9. The names go first.** At a close, and at a cut as it sees it (Q15, Q22), each side deletes
   its pipe at once (a download its client does not take: Q24), whatever becomes of a command
   still at it: a command arriving later is told there is no such file, rather than left waiting
@@ -1155,9 +1246,10 @@ aside, which tells that ratd's side is not known.
   them on Linux), the end of the portal being one of them.
 - **Q8. No size, no check.** A source pipe has no size: progress tells bytes, no total and no time
   left, and the change check of a source file (G1) has no meaning for it.
-- **Q9. Killed.** A rat or a ratd killed leaves its pipes behind (L3). One left at a path is
-  refused there as anything else is (P1), and removed by hand: neither deletes a pipe it did not
-  make.
+- **Q9. Killed.** A rat or a ratd killed leaves its pipes behind, and rat the claim of every
+  download that was under way as well (L3). One left at a path is refused there as anything else is
+  (P1), and removed by hand: neither deletes a pipe nor a link it did not make, and nothing on disk
+  tells one it left from one of the user's own.
 - **Q10. Windows** (rat only): no local pipe. `local_pipe` is refused there, `remote_pipe` works.
 - **Q11. File systems without pipes** (FAT, some network ones) refuse a portal, as the system
   tells it.
@@ -1173,7 +1265,8 @@ aside, which tells that ratd's side is not known.
   when a command opened its pipe, and the system tells it nothing of a client gone behind data it
   has not read. Until then the pipe stays, and a command arriving is given what ratd received: all
   of a file received whole, with its end; otherwise its beginning, then nothing, the portal
-  broken. `cancel` closes it, and opening another there is refused meanwhile.
+  broken. `cancel` closes it, and opening another there is refused meanwhile, told which portal
+  holds the path and that `cancel` frees it.
 - **Q16. A pipe someone else removed.** A portal waits in the open of its pipe, which only the
   name of the pipe lets it leave. That name removed by someone else (`rm` in a terminal), `cancel`
   frees the path and answers all the same, and ratd is left one thread waiting in that open until
