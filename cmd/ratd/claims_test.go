@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -15,11 +16,20 @@ import (
 )
 
 // claimAt returns the claim ratd holds at path, nil without one: what a transfer under way holds,
-// a portal's or an upload's (see portals).
+// a portal's or an upload's (see portals). The first of them where two uploads writing in place
+// share the path, which claimsAt counts.
 func claimAt(d *daemon, path string) *claim {
+	if held := claimsAt(d, path); len(held) > 0 {
+		return held[0]
+	}
+	return nil
+}
+
+// claimsAt returns every claim ratd holds at path, in the order they were taken.
+func claimsAt(d *daemon, path string) []*claim {
 	d.portals.mu.Lock()
 	defer d.portals.mu.Unlock()
-	return d.portals.open[path]
+	return append([]*claim(nil), d.portals.open[path]...)
 }
 
 // oneFile tells whether path and other name one file on the file system under them, by asking it
@@ -466,5 +476,81 @@ func TestUploadThroughLinkedDirectory(t *testing.T) {
 	expectFile(t, filepath.Join(real, "app.bin"), "two", 0o644&^umask())
 	if resp.Header.Get(connect.HeaderMode) == "" {
 		t.Errorf("expected the mode of the file replaced, got %v", resp.Header)
+	}
+}
+
+// TestThirdTransferRefusedAtTwoUploadsInPlace guards the one pair of transfers ratd lets share a
+// remote path — two uploads writing in place, which fileLocks serialises — against everything else
+// arriving there: both hold an entry of their own, so a third transfer meets one of them whichever
+// of the two is still running, and is refused before its body.
+//
+// With an entry for the first alone, the path is free the moment that one is answered, while the
+// second is still writing into the file: a third upload then replaces the file under it and both
+// are answered as done, the copy of one of them lost — which is what the exemption of the pair must
+// not cost.
+func TestThirdTransferRefusedAtTwoUploadsInPlace(t *testing.T) {
+	waiting := waitingLocks(t)
+	r, client, home := transferRatd(t)
+	path := filepath.Join(home, "app.bin")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// the first upload in place, its body fed by the test: it holds the lock of the file while the
+	// rest of the test runs
+	body, feed := io.Pipe()
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := sendTransfer(client, newUploadInPlace(t, r.addr, path, body, true))
+		first <- err
+	}()
+	chunk := bytes.Repeat([]byte("a"), 64<<10)
+	if _, err := feed.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the first upload writing", func() bool {
+		info, err := os.Stat(path)
+		return err == nil && info.Size() >= int64(len(chunk))
+	})
+	// the second upload in place, which waits for that lock before its go-ahead
+	secondBody, feedSecond := io.Pipe()
+	second := make(chan error, 1)
+	go func() {
+		resp, text, err := sendTransfer(client, newUploadInPlace(t, r.addr, path, secondBody, true))
+		if err == nil && resp.StatusCode != http.StatusNoContent {
+			t.Errorf("expected the second upload written in place, got %s: %s", resp.Status, text)
+		}
+		second <- err
+	}()
+	expectWaiting(t, waiting, path)
+	if held := claimsAt(r.d, path); len(held) != 2 {
+		t.Errorf("expected both uploads writing in place to hold their path, %d claims held", len(held))
+	}
+	// the first ends: the second takes the lock and writes, holding the path by its own entry
+	if err := feed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("the first upload: %v", err)
+	}
+	eventually(t, "the second upload holding its path alone", func() bool { return len(claimsAt(r.d, path)) == 1 })
+	third := &fileBody{content: []byte("third")}
+	resp, text, err := sendTransfer(client, newUpload(t, r.addr, path, third, "0644", true))
+	expectRefused(t, "a third upload", resp, text, err, http.StatusConflict,
+		"An upload to "+path+" is under way: wait for it to end, or cancel it, before using that path.")
+	if taken := third.taken.Load(); taken != 0 {
+		t.Errorf("expected the third upload refused before its body, got %d bytes taken", taken)
+	}
+	if _, err := feedSecond.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := feedSecond.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("the second upload: %v", err)
+	}
+	expectFile(t, path, "new", 0o644)
+	if c := claimAt(r.d, path); c != nil {
+		t.Errorf("expected nothing holding %s once both uploads ended, got %v", path, c)
 	}
 }

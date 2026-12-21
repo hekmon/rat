@@ -228,7 +228,10 @@ func TestDownloadWithoutAPlaceholder(t *testing.T) {
 		})
 	}
 	// a failure that is not the file system refusing the kind is a failure of the download, told as
-	// the system tells it: the copy is not quietly left without the claim that answers for its name
+	// the system tells it: the copy is not quietly left without the claim that answers for its name.
+	// It is told as the claim that failed, with the reason the create gave, as every other refusal
+	// of the claim is: nothing was created at the destination and no byte was written there, which
+	// is what a write that failed would say of it.
 	symlinkLocal = func(oldname, newname string) error {
 		return &os.LinkError{Op: "symlink", Old: oldname, New: newname, Err: syscall.EIO}
 	}
@@ -236,7 +239,7 @@ func TestDownloadWithoutAPlaceholder(t *testing.T) {
 	remote := filepath.Join(tt.remote, "app.bin")
 	randomFile(t, remote, 1<<10, 0o644)
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "failed.bin"}, true,
-		"Writing failed.bin failed: input/output error.")
+		"Claiming failed.bin failed: input/output error.")
 	expectGone(t, filepath.Join(tt.local, "failed.bin"))
 	expectNoTemporary(t, tt.local)
 }
@@ -305,4 +308,196 @@ func TestDownloadClaimLookFailures(t *testing.T) {
 			expectNoTemporary(t, tt.local)
 		})
 	}
+}
+
+// routeToOneFile makes, in the transfers directory dir, a directory and a symbolic link to it, so
+// that two local paths given to rat — through the directory and through the link — name one file
+// whatever the file system: a route is the one spelling every file system measured folds, where
+// case and Unicode normalisation are one file on some and two on others. It returns the two paths
+// of name, relative to the transfers directory, and fails the test rather than answering where
+// neither can be made.
+func routeToOneFile(t *testing.T, dir, name string) (string, string) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(dir, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join("real", name), filepath.Join("link", name)
+}
+
+// heldByADownloadAtAnotherName runs a download to held, a second spelling of the file the download
+// of the test is about to claim, and leaves it holding that file: the hook called once its body is
+// whole, before it is put in place, keeps it there until the test releases it. It is run from
+// inside the request of the first download, where that one holds nothing of its own yet — the claim
+// is taken once the answer of its own server came — so the two arrive in the order the collision
+// needs, with no sleep and no retry anywhere.
+//
+// It returns the function releasing the holder, which the test calls once it has its refusal: it
+// returns once that download is answered, so that what the test asserts of the destination
+// afterwards is of a copy that ended.
+func heldByADownloadAtAnotherName(t *testing.T, tt *transferTest, held, remote string) func() {
+	t.Helper()
+	holding, goOn, answered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() {
+		close(goOn)
+		<-answered
+	})
+	hook := downloaded
+	downloaded = func(j *job) {
+		if j.request.local != held {
+			return
+		}
+		close(holding)
+		<-goOn
+	}
+	t.Cleanup(func() {
+		release()
+		downloaded = hook
+	})
+	tt.fake.set(func(f *fakeTransfers) {
+		f.meanwhile = func() {
+			// the holder's own request must not come back here: this one waits for it, and a second
+			// call of the hook would wait for the first to return
+			tt.fake.set(func(f *fakeTransfers) { f.meanwhile = nil })
+			go func() {
+				defer close(answered)
+				tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": held,
+					"overwrite": true}, false, "Downloaded "+remote+" to "+held)
+			}()
+			<-holding
+		}
+	})
+	return release
+}
+
+// TestDownloadOverwritingIsRefusedAtAFileHeldByAnotherName guards the claim of a download with
+// overwrite over a file already there, which is the one claim no atomic create guards: it is
+// refused where a download under way holds that same file under another name, with the sentence
+// naming the transfer that holds it, even though that download arrived after it — inside the
+// request to ratd and its answer, where the first holds nothing yet. The copy of the holder is left
+// whole, and the refused download writes nothing there.
+//
+// Without the registry asked as this claim is recorded, the two names are two keys the jobs map can
+// not tell apart and nothing else arbitrates them: both downloads replace that one file and both
+// calls are told they did, one of the two copies lost — measured, the directory holding the second
+// copy alone while both agents were told "replaced".
+func TestDownloadOverwritingIsRefusedAtAFileHeldByAnotherName(t *testing.T) {
+	shortWait(t, 10*time.Second)
+	tt := startTransfers(t)
+	first, second := routeToOneFile(t, tt.local, "out.bin")
+	randomFile(t, filepath.Join(tt.local, first), 10, 0o644)
+	held := filepath.Join(tt.remote, "held.bin")
+	content := randomFile(t, held, 2<<10, 0o644)
+	refreshed := filepath.Join(tt.remote, "refreshed.bin")
+	randomFile(t, refreshed, 1<<10, 0o644)
+	release := heldByADownloadAtAnotherName(t, tt, second, held)
+	refusal := "A transfer to " + second + " from " + held + " is under way, and " + first + " is that file: wait " +
+		"for it with its paths, or stop it with cancel."
+	text, isError := tt.call(t, downloadTool, map[string]any{"remote_path": refreshed, "local_path": first,
+		"overwrite": true})
+	if !isError || text != refusal {
+		t.Errorf("expected the refusal %q, got %v: %q", refusal, isError, text)
+	}
+	release()
+	// the copy of the download that held the file, whole, and nothing of the refused one: its claim
+	// was never taken, so it wrote neither that file nor a temporary beside it
+	expectContent(t, filepath.Join(tt.local, first), content, 0o644)
+	expectNoTemporary(t, filepath.Join(tt.local, "real"))
+}
+
+// TestDownloadClaimMeetsAClaimAtAnotherName guards the other form of the same collision: a download
+// to a name that was free, whose placeholder the file system refuses because a download under way
+// holds that file under another name. The refusal names that transfer, where what is on disk — a
+// placeholder of rat's own — would otherwise be described to the agent as the symbolic link it is.
+func TestDownloadClaimMeetsAClaimAtAnotherName(t *testing.T) {
+	shortWait(t, 10*time.Second)
+	tt := startTransfers(t)
+	first, second := routeToOneFile(t, tt.local, "fresh.bin")
+	held := filepath.Join(tt.remote, "held.bin")
+	randomFile(t, held, 2<<10, 0o644)
+	other := filepath.Join(tt.remote, "other.bin")
+	randomFile(t, other, 1<<10, 0o644)
+	release := heldByADownloadAtAnotherName(t, tt, second, held)
+	refusal := "A transfer to " + second + " from " + held + " is under way, and " + first + " is that file: wait " +
+		"for it with its paths, or stop it with cancel."
+	text, isError := tt.call(t, downloadTool, map[string]any{"remote_path": other, "local_path": first})
+	if !isError || text != refusal {
+		t.Errorf("expected the refusal %q, got %v: %q", refusal, isError, text)
+	}
+	release()
+}
+
+// TestDownloadClaimMeetsWhatAppeared guards what a download is told of each kind of file that may
+// appear at its destination between the look of its local side and the claim it takes there: the
+// kind is named, and nothing is said of removing it — nothing on disk tells a file rat left behind
+// from a file of the user's own, and under one transfers directory shared by two rats what is there
+// may be the live claim of the other. The file is left exactly as it appeared.
+//
+// TestDownloadFileAppearedAtTheClaim guards the regular file, which is the kind an agent meets when
+// another program writes the file it was downloading; these are the kinds whose sentence no other
+// test reaches.
+func TestDownloadClaimMeetsWhatAppeared(t *testing.T) {
+	for _, appeared := range []struct {
+		name string
+		told string
+		make func(t *testing.T, path string)
+	}{
+		{name: "a symbolic link", told: "a symbolic link is there", make: func(t *testing.T, path string) {
+			if err := os.Symlink("elsewhere.bin", path); err != nil {
+				t.Error(err)
+			}
+		}},
+		{name: "a directory", told: "a directory is there", make: func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(appeared.name, func(t *testing.T) {
+			tt := startTransfers(t)
+			remote := filepath.Join(tt.remote, "app.bin")
+			randomFile(t, remote, 1<<10, 0o644)
+			local := filepath.Join(tt.local, "x.bin")
+			// as the download is asked for, before it is answered: after the look of prepare, before
+			// the claim
+			tt.fake.set(func(f *fakeTransfers) { f.meanwhile = func() { appeared.make(t, local) } })
+			tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "x.bin"}, true,
+				"x.bin appeared while "+remote+" was being asked for: "+appeared.told+". Nothing was copied and "+
+					"nothing there was touched: call download_file again.")
+			if _, err := os.Lstat(local); err != nil {
+				t.Errorf("expected what appeared left as it was, got %v", err)
+			}
+			expectNoTemporary(t, tt.local)
+		})
+	}
+}
+
+// TestDownloadClaimsAFileNoDescriptorCanHold guards a download with overwrite over a file its own
+// open refuses — a file of mode 0, which its owner cannot open on a system whose pin is an ordinary
+// open, while a rename over it succeeds all the same: the copy is served, its claim taken on the
+// look of that file rather than refused for want of a descriptor, which would withdraw a
+// replacement that works.
+//
+// Which half of it runs is the system's: on Linux the pin needs no permission on the file (O_PATH)
+// and the claim is pinned as any other, where on macOS the open fails and the claim keeps the look
+// alone. The copy landing is what both must answer.
+func TestDownloadClaimsAFileNoDescriptorCanHold(t *testing.T) {
+	tt := startTransfers(t)
+	remote := filepath.Join(tt.remote, "app.bin")
+	content := randomFile(t, remote, 1<<10, 0o644)
+	local := filepath.Join(tt.local, "locked.bin")
+	randomFile(t, local, 10, 0o644)
+	if err := os.Chmod(local, 0); err != nil {
+		t.Fatal(err)
+	}
+	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "locked.bin",
+		"overwrite": true}, false, "Downloaded "+remote+" to locked.bin (1 KiB): replaced.")
+	// the bits of the file replaced are kept, which is what place reports of any file it finds
+	if err := os.Chmod(local, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	expectContent(t, local, content, 0o644)
+	expectNoTemporary(t, tt.local)
 }

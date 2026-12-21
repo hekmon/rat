@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,11 +67,33 @@ func TestPortalReleasesItsClaimWhenItCloses(t *testing.T) {
 // copy is done. Its source is the agent's own file, which the upload leaves exactly where it was,
 // so the entry would answer for a file that is still there — refusing nothing only because the
 // descriptor it is asked of is closed, which is the job's own doing and not the registry's.
+//
+// The claim is read while the copy is under way as well as once it ended: an upload that never took
+// one leaves nothing behind either, so a test asserting the end alone is green with the claim
+// removed altogether. The hook of the fake runs as the request arrives, where the upload has opened
+// its source and recorded it (see prepare) and no byte has been read yet.
 func TestUploadReleasesItsClaimWhenItEnds(t *testing.T) {
 	tt := startTransfers(t)
 	tr := inProcess(t, tt, tt.local)
-	randomFile(t, filepath.Join(tt.local, "src.bin"), 1<<10, 0o644)
+	source := filepath.Join(tt.local, "src.bin")
+	randomFile(t, source, 1<<10, 0o644)
 	remote := filepath.Join(tt.remote, "dst.bin")
+	tt.fake.set(func(f *fakeTransfers) {
+		f.meanwhile = func() {
+			tr.claimsMu.Lock()
+			defer tr.claimsMu.Unlock()
+			if len(tr.claims) != 1 {
+				t.Errorf("expected the upload under way to hold the file it reads, %d claims held", len(tr.claims))
+				return
+			}
+			for _, c := range tr.claims {
+				if !c.reads || c.path != source {
+					t.Errorf("expected the claim of the upload on the file it reads, got reads %v at %s", c.reads,
+						c.path)
+				}
+			}
+		}
+	})
 	text, isError := callTold(t, tr, context.Background(), uploadTool, map[string]any{"local_path": "src.bin",
 		"remote_path": remote})
 	if isError || !strings.HasPrefix(text, "Uploaded src.bin to "+remote) {
@@ -96,25 +120,62 @@ func TestDownloadClaimDescriptorGoesWithIt(t *testing.T) {
 	tr := inProcess(t, tt, tt.local)
 	remote := filepath.Join(tt.remote, "app.bin")
 	randomFile(t, remote, 1<<10, 0o644)
-	// the claim as the body came whole, before the copy is put in place: the hook runs on the job's
-	// goroutine, so what it reads travels to the test on a channel of its own
-	taken := make(chan *claim, 1)
+	// the claim as the body came whole, before the copy is put in place, and the look of the
+	// placeholder it holds, taken by the test itself: the hook runs on the job's goroutine, so what
+	// it reads travels to the test on a channel of its own
+	type taken struct {
+		held        *claim
+		placeholder fs.FileInfo
+	}
+	held := make(chan taken, 1)
 	hook := downloaded
-	downloaded = func(j *job) { taken <- claimOf(tr, j) }
+	downloaded = func(j *job) {
+		info, err := os.Lstat(filepath.Join(tt.local, j.request.local))
+		if err != nil {
+			t.Error(err)
+		}
+		c := claimOf(tr, j)
+		// while the claim is held, the descriptor answers for the file at its path: without this
+		// the assertion made once the copy ended would hold of a descriptor that never answered
+		if c != nil && c.pin != nil && info != nil && !c.pin.sameFile(info) {
+			t.Error("expected the descriptor of the claim to answer for the placeholder at its path")
+		}
+		held <- taken{held: c, placeholder: info}
+	}
 	t.Cleanup(func() { downloaded = hook })
 	text, isError := callTold(t, tr, context.Background(), downloadTool, map[string]any{"remote_path": remote,
 		"local_path": "fresh.bin"})
 	if isError || !strings.HasPrefix(text, "Downloaded "+remote+" to fresh.bin") {
 		t.Fatalf("expected the copy done, got %v: %q", isError, text)
 	}
-	held := <-taken
+	was := <-held
 	switch {
-	case held == nil:
+	case was.held == nil:
 		t.Fatal("expected the download to hold a claim while its body came")
-	case held.pin == nil:
+	case was.held.pin == nil:
 		t.Fatal("expected the placeholder of the download held open by a descriptor of its own")
+	case was.placeholder == nil:
+		t.Fatal("expected the placeholder of the download at its destination while its body came")
 	}
-	if held.pin.sameFile(held.info) {
+	if was.held.pin.sameFile(was.placeholder) {
 		t.Error("expected the descriptor of the claim closed with it, it still answers for its file")
 	}
+}
+
+// TestDownloadClaimMeetsAPipeThatAppeared guards the fourth kind of file a download's claim may
+// meet at its destination, the one it names by what it is: a named pipe, which an agent's own
+// command may make there, or a rat that was killed may have left. It runs on Unix alone because a
+// named pipe is a file only Unix makes, not because the sentence differs: the three other kinds are
+// guarded wherever the tests run (see TestDownloadClaimMeetsWhatAppeared).
+func TestDownloadClaimMeetsAPipeThatAppeared(t *testing.T) {
+	tt := startTransfers(t)
+	remote := filepath.Join(tt.remote, "app.bin")
+	randomFile(t, remote, 1<<10, 0o644)
+	local := filepath.Join(tt.local, "x.bin")
+	tt.fake.set(func(f *fakeTransfers) { f.meanwhile = func() { makeFIFO(t, local) } })
+	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "x.bin"}, true,
+		"x.bin appeared while "+remote+" was being asked for: what is there is not a regular file (a FIFO). "+
+			"Nothing was copied and nothing there was touched: call download_file again.")
+	expectFIFO(t, local)
+	expectNoTemporary(t, tt.local)
 }

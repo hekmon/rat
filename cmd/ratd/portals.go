@@ -79,8 +79,11 @@ import (
 // is taken on the file system, which is what fileLocks already says of the writes in place it
 // serialises.
 type portals struct {
-	mu   sync.Mutex
-	open map[string]*claim
+	mu sync.Mutex
+	// open holds the claims of each path: one, but for the two uploads writing in place that add
+	// lets share a path, both holding an entry of their own so that the path stays held for as
+	// long as either of them runs
+	open map[string][]*claim
 	// releasing is closed by release, once the terminals stopped: the held portals pack up
 	releasing chan struct{}
 	released  bool
@@ -111,21 +114,23 @@ type claim struct {
 // add registers c, unless a claim holds its path already, which it returns. Two uploads writing in
 // place into one file are not such a pair: fileLocks serialises them by the identity of the file,
 // which leaves it whole and which an upload canceled, its handler still writing the bytes already
-// sent, needs (see fileLocks); the second takes no entry of its own, the first holding the path
-// until it ends.
+// sent, needs (see fileLocks). They are exempt from the answer and not from the claim: both are
+// registered, so a third transfer of any kind arriving at that path meets one of them and is
+// refused, where an entry for the first alone leaves the path free the moment that one ends —
+// measured, a third upload then replacing the file the second was still writing into, both of them
+// answered as done.
 func (ps *portals) add(c *claim) (holder *claim) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if ps.open == nil {
-		ps.open = map[string]*claim{}
+		ps.open = map[string][]*claim{}
 	}
-	if holder := ps.open[c.path]; holder != nil {
-		if c.inPlace && holder.inPlace {
-			return nil
+	for _, holder := range ps.open[c.path] {
+		if !c.inPlace || !holder.inPlace {
+			return holder
 		}
-		return holder
 	}
-	ps.open[c.path] = c
+	ps.open[c.path] = append(ps.open[c.path], c)
 	return nil
 }
 
@@ -134,9 +139,20 @@ func (ps *portals) add(c *claim) (holder *claim) {
 func (ps *portals) remove(c *claim) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if ps.open[c.path] == c {
-		delete(ps.open, c.path)
+	held := ps.open[c.path]
+	for i, other := range held {
+		if other == c {
+			held = append(held[:i], held[i+1:]...)
+			break
+		}
 	}
+	// the path is held until the last of its claims goes: the pair of uploads writing in place
+	// leaves two, and whichever ends first leaves the other holding it
+	if len(held) == 0 {
+		delete(ps.open, c.path)
+		return
+	}
+	ps.open[c.path] = held
 }
 
 // pipeMade records the pipe of the portal of c, made, looked at as info: from then on a path naming
@@ -157,9 +173,11 @@ func (ps *portals) pipeMade(c *claim, info fs.FileInfo) {
 func (ps *portals) holding(info fs.FileInfo) *claim {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	for _, c := range ps.open {
-		if c.made != nil && os.SameFile(c.made, info) {
-			return c
+	for _, held := range ps.open {
+		for _, c := range held {
+			if c.made != nil && os.SameFile(c.made, info) {
+				return c
+			}
 		}
 	}
 	return nil
@@ -172,8 +190,10 @@ func (ps *portals) holding(info fs.FileInfo) *claim {
 func (ps *portals) find(path, session string) *portal {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if c := ps.open[path]; c != nil && c.portal != nil && c.session == session {
-		return c.portal
+	for _, c := range ps.open[path] {
+		if c.portal != nil && c.session == session {
+			return c.portal
+		}
 	}
 	return nil
 }

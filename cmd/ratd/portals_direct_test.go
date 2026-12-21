@@ -94,9 +94,9 @@ func TestPortalReadyNotSent(t *testing.T) {
 				t.Errorf("expected no pipe left at %s, got %v", path, err)
 			}
 			d.portals.mu.Lock()
-			holder := d.portals.open[path]
+			holder := len(d.portals.open[path])
 			d.portals.mu.Unlock()
-			if holder != nil {
+			if holder != 0 {
 				t.Errorf("expected no portal holding %s", path)
 			}
 		})

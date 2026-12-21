@@ -111,8 +111,10 @@ func (pt *portalTest) closePortal(t *testing.T, client *http.Client, path string
 func portalHeld(d *daemon, path string) *portal {
 	d.portals.mu.Lock()
 	defer d.portals.mu.Unlock()
-	if c := d.portals.open[path]; c != nil {
-		return c.portal
+	for _, c := range d.portals.open[path] {
+		if c.portal != nil {
+			return c.portal
+		}
 	}
 	return nil
 }

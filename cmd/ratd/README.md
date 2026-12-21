@@ -1249,10 +1249,13 @@ aside, which tells that ratd's side is not known.
   them on Linux), the end of the portal being one of them.
 - **Q8. No size, no check.** A source pipe has no size: progress tells bytes, no total and no time
   left, and the change check of a source file (G1) has no meaning for it.
-- **Q9. Killed.** A rat or a ratd killed leaves its pipes behind, and rat the claim of every
-  download that was under way as well (L3). One left at a path is refused there as anything else is
-  (P1), and removed by hand: neither deletes a pipe nor a link it did not make, and nothing on disk
-  tells one it left from one of the user's own.
+- **Q9. Killed.** A rat or a ratd killed leaves its pipes behind, and rat what each download that
+  was under way claimed at its destination as well, in the three forms L3 names: a symbolic link
+  naming itself where the name was free, the file `overwrite` was replacing left exactly as it was,
+  and nothing at all on a file system that holds no such link. A pipe and a link left that way are
+  refused at their path as anything else is (P1), and removed by hand: neither rat nor ratd deletes
+  a pipe or a link it did not make, and nothing on disk tells one it left from one of the user's
+  own.
 - **Q10. Windows** (rat only): no local pipe. `local_pipe` is refused there, `remote_pipe` works.
 - **Q11. File systems without pipes** (FAT, some network ones) refuse a portal, as the system
   tells it.

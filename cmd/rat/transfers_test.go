@@ -41,7 +41,9 @@ const fakeChunk = 32 << 10
 // answering an upload written without the mode of the file (noMode), putting a new file in place
 // of the one an upload in place replaces, as ratd does of a file appearing at a path it found empty
 // (newFile), or calling meanwhile as a
-// download comes, before answering it, as another transfer acting in between. It is for what a test must provoke: what ratd does by itself, successes and refusals,
+// transfer comes, before reading or answering it, as another transfer acting in between: a download
+// then holds no claim on its destination yet, its own being taken once this answer came, and an
+// upload holds its source already, taken before its request. It is for what a test must provoke: what ratd does by itself, successes and refusals,
 // is tested against ratd (see ratd_unix_test.go), and the answers the tests of the fake go through
 // are those of ratd, which TestRealRatdAnswersAsFake checks, TestRealRatdEmptiesInPlaceAsFake
 // when a file written in place is emptied.
@@ -117,6 +119,12 @@ func (f *fakeTransfers) upload(w http.ResponseWriter, r *http.Request) {
 	if old {
 		http.NotFound(w, r)
 		return
+	}
+	f.mu.Lock()
+	meanwhile := f.meanwhile
+	f.mu.Unlock()
+	if meanwhile != nil {
+		meanwhile()
 	}
 	w.Header().Set(connect.HeaderVersion, "test")
 	path, _ := connect.DecodePath(r.Header.Get(connect.HeaderPath))

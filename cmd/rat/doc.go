@@ -49,7 +49,10 @@
 // error: a tool result reaches the agent, which can then call list_servers or name another server,
 // where a protocol error is the harness's to read. A call naming no server, and one naming a server
 // the file does not hold, are answered with the names rat reaches; the three others name the server
-// of the call alone — not loaded, not reached, or refusing the call — and point at list_servers.
+// of the call alone — not loaded, not reached, or refusing the call — and each says what to do
+// about that one state: a server not loaded runs nothing until whoever runs the bridge fixes it and
+// starts it again, a server not reached is told with the reason it could not be, and a server
+// refusing the call points at list_servers, which tells the version it runs.
 //
 // # File transfers
 //

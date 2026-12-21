@@ -747,7 +747,7 @@ func (t *transfers) prepare(j *job) (*os.File, fs.FileInfo, string) {
 		// the file is read, not held: what this records is that a job which would create or replace
 		// it is refused, and nothing more (see claims.go). The descriptor is the job's own, open
 		// until it ends, which is the pin its identity is asked of
-		t.hold(&claim{job: j, reads: true, path: t.fullPath(q.local), pin: openPin{file: file}})
+		t.hold(&claim{job: j, reads: true, path: t.fullPath(q.local), pin: openPin{file: file}}, nil)
 		return file, nil, ""
 	}
 	switch {
@@ -1686,12 +1686,9 @@ func (t *transfers) runDownload(ctx context.Context, j *job, found fs.FileInfo) 
 	// The destination is claimed before the first byte of the body is written, and not before the
 	// temporary file: both precede the body, and a directory a transfer can not write in refuses the
 	// temporary file first, under the same name a failure of the claim would be told.
-	held, refused, err := t.takeClaim(j, found)
-	switch {
-	case refused != "":
+	held, refused := t.takeClaim(j, found)
+	if refused != "" {
 		return failed(refused, true, false)
-	case err != nil:
-		return failed(t.localFailure(err, "Writing", local), true, false)
 	}
 	// how the portal was closed, a cancel asked: nothing for a file
 	closed := func() closeAnswer { return closeAnswer{} }

@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // What a job of rat holds on the machine of the harness, so that two calls reaching one file are
@@ -67,7 +66,9 @@ type claim struct {
 	// refuses the kind or the permissions of the file (see pinFile). Identity then rests on info,
 	// and a file system that hands a removed file's numbers on could make it answer for a stranger
 	pin pinnedFile
-	// info is what the look of the file claimed said of it, which answers where pin is nil
+	// info is what a look of the file claimed said of it, which answers where pin is nil, and is
+	// nil where a descriptor holds the file: the descriptor is then the only thing identity is
+	// asked of, a look of the path answering about whatever is at it now
 	info fs.FileInfo
 }
 
@@ -108,10 +109,27 @@ func (p openPin) sameFile(info fs.FileInfo) bool {
 func (p openPin) release() {}
 
 // hold records c as the claim of its job, until released.
-func (t *transfers) hold(c *claim) {
+//
+// against, when given, is a look of the file c holds: a live claim of another job naming that file
+// is returned instead and nothing is recorded, the lookup and the record being one step under one
+// lock. It is given by the one claim no atomic create guards — a download replacing a file already
+// there (see takeClaim) — where two of them reaching that file by two names would otherwise both
+// find no holder and both record a claim on it. Everywhere else the create that took the name is
+// what refused every other job, and nothing is looked up here.
+func (t *transfers) hold(c *claim, against fs.FileInfo) *claim {
 	t.claimsMu.Lock()
 	defer t.claimsMu.Unlock()
+	if against != nil {
+		for _, other := range t.claims {
+			// a reader counts as much as a holder: what the job of c does with that file is create
+			// or replace it, which no job reading it may meet (see claimOn)
+			if other.job != c.job && other.names(against) {
+				return other
+			}
+		}
+	}
 	t.claims[c.job] = c
+	return nil
 }
 
 // release lets go of the claim of j: a placeholder is removed first, if its path still names it, so
@@ -132,10 +150,17 @@ func (t *transfers) release(j *job) {
 	if c.placeholder {
 		// as pipe.Remove does of a pipe: what is at the path now may be the file this download put
 		// there, or someone else's, and neither is rat's to delete
-		if info, err := os.Lstat(c.path); err == nil && c.names(info) {
+		switch info, err := os.Lstat(c.path); {
+		case err == nil && c.names(info):
 			if err := os.Remove(c.path); err != nil {
 				t.logger.Warn("failed to remove the placeholder of a download", "path", c.path, "error", err)
 			}
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			// the one state a live rat leaves a placeholder in: the path can not be looked at, so
+			// nothing tells whether what is there is this download's to remove, and the name is
+			// left taken by a file an agent meets like any other of its kind
+			t.logger.Warn("the placeholder of a download could not be looked at: it is left at its path", "path",
+				c.path, "error", err)
 		}
 	}
 	if c.pin != nil {
@@ -295,8 +320,7 @@ func claimTarget(full string) string {
 // takeClaim takes the claim of the download of j on its destination, before any byte of its body is
 // written: the placeholder, created atomically at the final name, where prepare found nothing
 // there; that file, opened and held, where prepare found one and overwrite was given. It returns
-// the claim, recorded by the transfers, or why the download is refused, or a failure of the file
-// system, which the caller tells as it tells any other.
+// the claim, recorded by the transfers, or why the download is refused.
 //
 // found is what prepare saw at the destination, nil where it saw nothing. Which of the two forms
 // the claim takes is decided here and not there: between the two lie the request to ratd and its
@@ -305,29 +329,60 @@ func claimTarget(full string) string {
 // of the two behaviours the claim allows, this is the one that refuses rather than replacing a file
 // no look of that call ever saw, and the agent calling again finds that file at prepare and is
 // answered about it as about any file already there.
-func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string, error) {
+//
+// The claim is assembled in one order, which is what keeps a window from opening between its steps:
+// the file is held open first, the claim is recorded as soon as it holds anything that answers for
+// it, and only then is it checked. So a refusal told after the name was taken leaves the claim
+// recorded, which the release ending every download lets go of, removing the placeholder with it:
+// nothing of this download is left at the name by a refusal, and nothing is left outside the
+// registry for a refusal of its own to have to undo.
+//
+// Every refusal of the claim itself is told as the claim and with the reason the system gave,
+// nothing having been written, created or touched — which is what "Writing %s failed" would say of
+// none of those states.
+func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string) {
 	local, full := j.request.local, t.fullPath(j.request.local)
 	if found != nil {
-		// No window to close here: the file is opened first and its identity read from what was
-		// opened, so the claim holds whatever it opened rather than what a look said was there.
-		made, err := os.Lstat(full)
+		// The file prepare found, opened before a claim on it exists and identified by the
+		// descriptor: the claim is on whatever was opened, so no look taken before the open can
+		// hand it a file it never saw, and nothing here refuses one for being other than a look
+		// said. There is no create to collide at this name, the file being there already, so what
+		// answers for a second job reaching it is the registry, asked as the claim is recorded.
+		pin, err := pinFile(full)
+		if err != nil {
+			// No descriptor for the kind or the permissions of this file (a file of mode 0, a
+			// socket): its identity rests on the look below, as the pipe of a portal's does outside
+			// Linux, rather than the download being withdrawn for want of a descriptor.
+			t.logger.Warn("the file a transfer claims could not be held open: its identity rests on what is on disk",
+				"path", full, "error", err)
+		}
+		// no claim after all: the descriptor goes back, a refusal leaving nothing of this download
+		refuse := func(text string) (*claim, string) {
+			if pin != nil {
+				pin.release()
+			}
+			return nil, text
+		}
+		info, err := os.Lstat(full)
 		if err != nil {
 			// What failed is the claim, and what the agent is told is that and the reason the
 			// system gave: "Writing" says a write failed at the destination, which is false of the
 			// state this look fails in most — the file prepare saw is gone, the name is free, and
 			// the very same call made again lands there.
-			return nil, t.localFailure(err, "Claiming", local), nil
+			return refuse(t.localFailure(err, "Claiming", local))
 		}
-		pin, refused := t.holdOpen(local, full, made)
-		if refused != "" {
-			return nil, refused, nil
+		c := &claim{job: j, path: full, pin: pin}
+		if pin == nil {
+			c.info = info
 		}
-		c := &claim{job: j, path: full, pin: pin, info: made}
-		t.hold(c)
-		return c, "", nil
+		if holder := t.hold(c, info); holder != nil {
+			return refuse(heldText(j.request, holder))
+		}
+		return c, ""
 	}
 	if err := symlinkLocal(claimTarget(full), full); err != nil {
-		if claimUnsupported(err) {
+		switch {
+		case claimUnsupported(err):
 			// This file system holds no placeholder: the download takes no claim and copies as it
 			// did before there were claims, rather than being withdrawn where it works. Nothing it
 			// could collide with can exist at that name either — a file system that refuses a
@@ -335,85 +390,67 @@ func (t *transfers) takeClaim(j *job, found fs.FileInfo) (*claim, string, error)
 			// which gives EPERM to both).
 			t.logger.Warn("the destination of a download could not be claimed: this file system holds no placeholder",
 				"path", full, "error", err)
-			return nil, "", nil
+			return nil, ""
+		case errors.Is(err, fs.ErrExist):
+			// something is at the name that prepare did not see: a job of this rat, which is named,
+			// or a file of its own, which the next call meets at prepare
+			info, lookErr := os.Lstat(full)
+			if lookErr != nil {
+				// The claim again, and the reason this look gave, not the one the create gave: the
+				// create said a file is there and this look does not find it, so "file exists"
+				// would be told of a name that holds nothing at all.
+				return nil, t.localFailure(lookErr, "Claiming", local)
+			}
+			if holder := t.claimOn(info, j, true); holder != nil {
+				return nil, heldText(j.request, holder)
+			}
+			return nil, fmt.Sprintf("%s appeared while %s was being asked for: %s. Nothing was copied and nothing "+
+				"there was touched: call %s again.", local, j.request.remote, appearedText(info), j.request.tool)
 		}
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, "", err
-		}
-		// something is at the name that prepare did not see: a job of this rat, which is named, or a
-		// file of its own, which the next call meets at prepare
-		info, lookErr := os.Lstat(full)
-		if lookErr != nil {
-			// The claim again, and the reason this look gave, not the one the create gave: the
-			// create said a file is there and this look does not find it, so "file exists" would
-			// be told of a name that holds nothing at all.
-			return nil, t.localFailure(lookErr, "Claiming", local), nil
-		}
-		if holder := t.claimOn(info, j, true); holder != nil {
-			return nil, heldText(j.request, holder), nil
-		}
-		return nil, fmt.Sprintf("%s appeared while %s was being asked for: %s. Nothing was copied and nothing there "+
-			"was touched: call %s again.", local, j.request.remote, appearedText(info), j.request.tool), nil
+		// The create itself failing, for a reason that is neither a name taken nor a file system
+		// holding no placeholder: nothing was created and no byte was written, so what the agent is
+		// told is the claim that failed, as it is told of the three looks below and beside it.
+		return nil, t.localFailure(err, "Claiming", local)
 	}
-	made, err := os.Lstat(full)
+	pin, err := pinFile(full)
 	if err != nil {
+		// The placeholder is a kind an open can hold on every system rat is released for (see
+		// claimTarget), so this is a system whose open refuses it all the same — Windows resolves
+		// the link and finds nothing — and the claim is taken on the look alone rather than the
+		// download being refused for want of a descriptor.
+		t.logger.Warn("the placeholder of a download could not be held open: its identity rests on what is on disk",
+			"path", full, "error", err)
+	}
+	// Recorded before it is checked, and before the look that checks it: from here on every ending
+	// of this download releases the claim and removes the placeholder with it, where a claim
+	// recorded only once checked leaves the placeholder at the final name in no registry, with
+	// nothing that will ever remove it. It is also the shortest this window can be: until the claim
+	// is recorded, a job arriving at this name finds nothing of this rat holding it, and only the
+	// open stands between the name being taken and the registry answering for it.
+	c := &claim{job: j, placeholder: true, path: full, pin: pin}
+	t.hold(c, nil)
+	made, err := os.Lstat(full)
+	switch {
+	case err != nil:
 		// Made and not found: the claim could not be taken, and the look is what failed, told as
 		// internal/pipe tells the look that follows its own mkfifo (Make hands that error back as
 		// it came). Not takenText, which says another file holds the name and is false of the state
 		// this look fails in most, the placeholder removed and the name free.
-		return nil, t.localFailure(err, "Claiming", local), nil
-	}
-	pin, refused := t.holdOpen(local, full, made)
-	if refused != "" {
-		return nil, refused, nil
-	}
-	c := &claim{job: j, placeholder: true, path: full, pin: pin, info: made}
-	t.hold(c)
-	return c, "", nil
-}
-
-// claimUnsupported tells whether err, of the create of a placeholder, is a file system that can
-// hold none: FAT refuses a symbolic link with EPERM (measured, as it refuses a pipe), and others
-// with ENOTSUP, EOPNOTSUPP or ENOSYS, which errors.ErrUnsupported tells. Windows gives none of
-// those values, syscall.EPERM being a value of its own there, as link_windows.go says of os.Link.
-//
-// EPERM is read here as "the file system can not" and not as "this process may not", and what makes
-// that reading safe is where the claim is taken: the temporary file of this download was created in
-// the same directory a moment earlier, so a directory the process may not write in has already
-// failed, under the same name and with the same sentence. What is left for EPERM to mean by the
-// time the placeholder is attempted is the kind of file being refused.
-//
-// Not os.Link's linkUnsupported (link_other.go, link_windows.go): that one is about a hard link,
-// carries EMLINK, which says nothing of a symbolic link, and is reached where no temporary file has
-// vouched for the directory.
-func claimUnsupported(err error) bool {
-	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EPERM)
-}
-
-// holdOpen takes the descriptor holding what is at full, looked at as made, and tells why no claim
-// is taken on it. Where no descriptor can be had at all — a system whose open refuses the kind of
-// the file or needs a permission on it — the look alone answers, as it does for the pipe of a
-// portal outside Linux: a download is not refused for want of a descriptor, which would withdraw a
-// copy that works today, and its identity then rests on numbers a file system that reuses them
-// could hand on.
-//
-// The gap it does refuse is the other one, which nothing closes: no system call creates a file and
-// hands back a descriptor of what it created, so between the create and this open the name may be
-// taken by someone else, and the download holds nothing rather than holding what it did not make.
-// internal/pipe names that state ErrTaken for the pipe of a portal, and it is told in the same
-// words here.
-func (t *transfers) holdOpen(local, full string, made fs.FileInfo) (pinnedFile, string) {
-	pin, err := pinFile(full)
-	if err != nil {
-		t.logger.Warn("the file a transfer claims could not be held open: its identity rests on what is on disk",
-			"path", full, "error", err)
-		return nil, ""
-	}
-	if !pin.sameFile(made) {
-		pin.release()
+		return nil, t.localFailure(err, "Claiming", local)
+	case pin != nil && !pin.sameFile(made):
+		// The gap nothing closes: no system call creates a file and hands back a descriptor of what
+		// it created, so between the create and the open the name may have been taken by someone
+		// else, and the download lets go rather than holding what it did not make. What is at the
+		// name is left there, this claim holding another file than the one that answers to it, and
+		// internal/pipe names that state ErrTaken for the pipe of a portal.
 		return nil, takenText(local)
+	case pin == nil:
+		// the identity of a claim no descriptor holds is the look of what was created, recorded now
+		// that it is known, in place of the entry taken before the look
+		c = &claim{job: j, placeholder: true, path: full, info: made}
+		t.hold(c, nil)
 	}
-	return pin, ""
+	return c, ""
 }
 
 // takenText refuses a claim whose path was taken between the file being created and the descriptor

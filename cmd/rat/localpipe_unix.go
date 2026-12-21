@@ -768,7 +768,7 @@ func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
 	// than a pin of its own, and why outside Linux, where that pin does nothing, the identity of a
 	// pipe rests on what is on disk — the same ground pipe.Remove and openEnd already stand on.
 	if info, err := os.Lstat(p.Path()); err == nil {
-		t.hold(&claim{job: j, path: p.Path(), info: info})
+		t.hold(&claim{job: j, path: p.Path(), info: info}, nil)
 	} else {
 		t.logger.Warn("the pipe of a portal could not be looked at: another name of it is not refused", "path",
 			p.Path(), "error", err)
