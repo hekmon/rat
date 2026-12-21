@@ -756,18 +756,13 @@ func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
 		t.removePipe(p)
 		return t.localFailure(err, "Making the pipe", local)
 	}
-	// The pipe holds its own identity, taken from the descriptor of what its mkfifo made, so a file
-	// that took the name is never the pipe. That descriptor is internal/pipe's own and not
-	// reachable here, which is why the claim carries a look of the path instead: it is of that pipe
-	// unless something replaced it since the mkfifo, a file put there then being what the
-	// claim holds while the portal itself opens nothing of it, its pump finding another file than
-	// the pipe made (pipe.End.NotMade).
-	if info, err := os.Lstat(p.Path()); err == nil {
-		t.hold(&claim{job: j, path: p.Path(), info: info}, nil)
-	} else {
-		t.logger.Warn("the pipe of a portal could not be looked at: another name of it is not refused", "path",
-			p.Path(), "error", err)
-	}
+	// The claim holds what the pipe holds (pipe.Made), taken from the descriptor of what its mkfifo
+	// made where one can be had, so a file that took the name since is never what this claim
+	// answers about. A look of the path here would be that second identity: it answers about
+	// whatever the name holds now, which a file put there would make this claim refuse another name
+	// of, while the portal opens nothing of it (its pump finds another file than the pipe made,
+	// pipe.End.NotMade).
+	t.hold(&claim{job: j, path: p.Path(), info: p.Made()}, nil)
 	return ""
 }
 

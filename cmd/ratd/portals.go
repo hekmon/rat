@@ -155,9 +155,10 @@ func (ps *portals) remove(c *claim) {
 	ps.open[c.path] = held
 }
 
-// pipeMade records the pipe of the portal of c, made, looked at as info: from then on a path naming
-// that pipe under another spelling meets the claim too (see holding), where until then its string
-// alone answered.
+// pipeMade records info, the pipe of the portal of c as its own Make took it: from then on a path
+// naming that pipe under another spelling meets the claim too (see holding), where until then its
+// string alone answered. A pipe holding nothing records nothing, and the claim keeps its string
+// alone, as it was between add and here (see holding).
 func (ps *portals) pipeMade(c *claim, info fs.FileInfo) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -480,16 +481,13 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 		d.removePipe(p)
 		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
 	}
-	// The pipe made is what the claim holds from now on, by the identity the pipe itself holds:
-	// taken from the descriptor of what the mkfifo made, so that a file which took the name is
-	// never the pipe. That descriptor stays internal/pipe's, which is why the look here is of the
-	// path: it is of that pipe unless something replaced it since the mkfifo, a file put
-	// there then being what the claim holds, while the portal itself opens nothing of it, the open
-	// of its end finding another file than the pipe made (End.NotMade). A look failing leaves the
-	// claim its string, as it was between add and here.
-	if info, err := os.Lstat(path); err == nil {
-		d.portals.pipeMade(p.claim, info)
-	}
+	// The claim holds what the pipe holds (pipe.Made) from now on, taken from the descriptor of what
+	// the mkfifo made where one can be had, so that a file which took the name since is never what
+	// this claim answers about. A look of the path here would be that second identity: it answers
+	// about whatever the name holds now, which a file put there would make this claim refuse
+	// another name of, while the portal itself opens nothing of it, the open of its end finding
+	// another file than the pipe made (End.NotMade).
+	d.portals.pipeMade(p.claim, p.pipe.Made())
 	return p, attrs, nil
 }
 

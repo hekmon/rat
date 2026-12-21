@@ -89,6 +89,15 @@ func (p *Pipe) Moved() int64 {
 	return p.moved.Load()
 }
 
+// Made returns the pipe Make took as made, nil where it took nothing: what tells p apart from
+// whatever its path may name later, and what a caller holding p by its file (os.SameFile) holds it
+// by. Taken from the descriptor of what the mkfifo made where one can be had, from a look of the
+// path elsewhere (see pin), so a caller must not look the path up again for it: a look of its own
+// answers about whatever the name holds by then, which may be a file p does not hold at all.
+func (p *Pipe) Made() fs.FileInfo {
+	return p.made
+}
+
 // Make makes p, a named pipe readable and writable by its user alone, where nothing may be, and
 // takes what it made as the pipe: from the descriptor it opens of it where one can be had, from a
 // look of its path elsewhere (see pin). It fails where anything is (fs.ErrExist), atomically,

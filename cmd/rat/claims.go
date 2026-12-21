@@ -66,9 +66,11 @@ type claim struct {
 	// refuses the kind or the permissions of the file (see pinFile). Identity then rests on info,
 	// and a file system that hands a removed file's numbers on could make it answer for a stranger
 	pin pinnedFile
-	// info is what a look of the file claimed said of it, which answers where pin is nil, and is
-	// nil where a descriptor holds the file: the descriptor is then the only thing identity is
-	// asked of, a look of the path answering about whatever is at it now
+	// info is what the file claimed was taken as, which answers where pin is nil, and is nil where
+	// a descriptor of this claim holds the file: the descriptor is then the only thing identity is
+	// asked of, a look of the path answering about whatever is at it now. A download without one
+	// takes it from a look of the placeholder it created; a portal takes it from the pipe itself
+	// (pipe.Made), whose descriptor is internal/pipe's own and not reachable here
 	info fs.FileInfo
 }
 

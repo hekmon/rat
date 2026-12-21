@@ -383,8 +383,9 @@ func TestUploadMeetsPortalWhilePlacing(t *testing.T) {
 // no file carries — an upload with overwrite told a file replaced where the directory holds another
 // name and none of its own, which is a success sentence for a file that does not exist. Without
 // overwrite the refusal of a file existing carries the name too, and a download of what it does not
-// copy likewise. Where the two names are two files, the upload creates its own and both are there,
-// which is correct there.
+// copy likewise. Where the two names are two files, both uploads are served at the name they were
+// given — the first creating that file, the second replacing it — and the file at the other name is
+// left as it was, which is correct there.
 func TestTransferSpelledOtherwise(t *testing.T) {
 	pt := startPortals(t)
 	for _, tc := range spellings(t, pt.home, "app.bin") {
@@ -406,6 +407,10 @@ func TestTransferSpelledOtherwise(t *testing.T) {
 			if one {
 				expectRefused(t, "an upload without overwrite", resp, text, err, http.StatusPreconditionFailed,
 					tc.other+" exists: set overwrite to replace it."+spelled)
+			} else if err != nil || resp.StatusCode != http.StatusCreated {
+				// two names, two files: nothing is at the name this call gave, so it creates the
+				// file there, and the upload below meets what it left
+				t.Fatalf("expected the upload created, the two names being two files, got %v, %v: %q", resp, err, text)
 			}
 			resp, text, err = sendTransfer(pt.alice, newUpload(t, pt.r.addr, tc.other,
 				&fileBody{content: []byte("new")}, "0644", true))
@@ -421,9 +426,10 @@ func TestTransferSpelledOtherwise(t *testing.T) {
 				}
 				expectFile(t, tc.path, "new", 0o644)
 			default:
-				// two names, two files: the upload creates its own, the other file left as it was
-				if err != nil || resp.StatusCode != http.StatusCreated {
-					t.Fatalf("expected the upload created, the two names being two files, got %v, %v: %q", resp, err,
+				// two names, two files: the upload above created the file at the name it gave, so
+				// this one replaces it, the file at the other name left as it was
+				if err != nil || resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("expected the upload replaced, the two names being two files, got %v, %v: %q", resp, err,
 						text)
 				}
 				expectFile(t, tc.other, "new", 0o644&^umask())
