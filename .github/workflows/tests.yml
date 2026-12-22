@@ -125,3 +125,37 @@ jobs:
       - name: Processes left
         if: always()
         run: ps -Ao pid,ppid,etime,command | awk '/tmux|ratd|\.test|go test|bash/ && !/awk/' | head -40
+
+  # A pipe its maker could not hold, nor look at, nor remove is left on disk, and the tests of what
+  # is then told rest on a directory whose mode denies those calls. cap_dac_override walks through
+  # any mode: as uid 0 holding it, as a container runs by default, the hold succeeds, the pipe is
+  # removed and those tests assert the ordinary opening instead. This run keeps uid 0 and drops that
+  # capability and DAC_READ_SEARCH with it, so that what a mode denies is denied there too (measured:
+  # with them, a chmod 0 of the parent stops none of the three calls; without, each answers EACCES).
+  modes:
+    name: Linux, the modes enforced on uid 0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_LINE }}
+          check-latest: true
+      - name: Build the tests of the pipes
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/tests/pipe.test" ./internal/pipe
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/tests/ratd.test" ./cmd/ratd
+      # The pipes of internal/pipe need nothing of the image, and the one test of ratd taken here
+      # neither: it serves a portal and never starts a terminal, so no tmux is installed. The rest
+      # of ratd's tests are not run as uid 0: the containers above run them as a user of their own.
+      - name: Test
+        run: |
+          docker run --rm --cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH \
+            -v "$RUNNER_TEMP/tests:/tests:ro" debian:bookworm sh -c '
+              status=0
+              /tests/pipe.test -test.count=1 || status=1
+              /tests/ratd.test -test.count=1 -test.run TestPortalPipeLeftIsTold || status=1
+              exit "$status"'
