@@ -111,10 +111,15 @@ func TestDownloadClaimsItsDestinationBeforeItsBody(t *testing.T) {
 }
 
 // TestDownloadReleasesItsClaimOnEveryEnding guards that a download that does not finish leaves its
-// destination exactly as it found it, whichever way it ended: cut, failed by ratd, canceled, or
-// refused once the claim was taken. Nothing is left at the final name, so the sentence each of
-// those endings tells — that the destination is as it was — is true, and the next call finds a free
-// name rather than a leftover of rat's that nothing on disk explains.
+// destination exactly as it found it, whichever way its body ended: cut, failed by ratd, or
+// canceled. Nothing is left at the final name, so the sentence each of those endings tells — that
+// the destination is as it was — is true, and the next call finds a free name rather than a
+// leftover of rat's that nothing on disk explains.
+//
+// A download refused once its claim was recorded ends the same way, the release of every ending
+// being what lets that claim go (see takeClaim), and is guarded where the refusals themselves are:
+// nothing at the name after a look of the claim that failed (TestDownloadClaimLookFailures), and
+// the file that took the name left as it was (TestDownloadClaimRefusesAFileThatTookItsName).
 func TestDownloadReleasesItsClaimOnEveryEnding(t *testing.T) {
 	shortWait(t, 300*time.Millisecond)
 	tt := startTransfers(t)

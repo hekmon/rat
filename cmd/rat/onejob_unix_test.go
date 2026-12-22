@@ -168,19 +168,21 @@ func TestPortalPathHeldSentenceNamesTheHolder(t *testing.T) {
 		map[string]any{"local_pipe": true}), true, "A copy of "+source+" to "+remote+" on one is reading "+source+
 		": wait for it with its paths and that server, or stop it with cancel."))
 	// the pipe of a live portal of this rat, reached under another spelling: the keys of the jobs
-	// are strings and miss it, and the mkfifo is what finds it
-	if !namesOneFile(t, bt.local, "open.pipe", "Open.pipe") {
-		return
-	}
-	bt.expect(t, downloadTool, transferArgs("two", "open.pipe", other, map[string]any{"local_pipe": true}), false,
+	// are strings and miss it, and the mkfifo is what finds it. The spelling is a route through a
+	// symbolic link among the directories (see routeToOneFile), which reaches one file wherever
+	// these tests run: under a case or a normalisation spelling, two names of one file on some file
+	// systems and two files on others, this state would go undriven on the file systems that keep
+	// them apart, the very sentence it is here for never reached.
+	held, reached := routeToOneFile(t, bt.local, "open.pipe")
+	bt.expect(t, downloadTool, transferArgs("two", held, other, map[string]any{"local_pipe": true}), false,
 		"The portal is open: ")
 	// its remote path is its own: the copy up still under way on one holds the key of that server
 	// and that remote path, which would answer before anything on disk is looked at
-	expectNoAdvice(t, bt.expect(t, uploadTool, transferArgs("one", "Open.pipe",
+	expectNoAdvice(t, bt.expect(t, uploadTool, transferArgs("one", reached,
 		filepath.Join(bt.servers["one"].remote, "into.bin"), map[string]any{"local_pipe": true}), true,
-		"open.pipe is already the pipe of the portal from "+other+" to open.pipe on two, and Open.pipe is that pipe: "+
+		held+" is already the pipe of the portal from "+other+" to "+held+" on two, and "+reached+" is that pipe: "+
 			"close that portal with cancel, or give another local_path."))
-	expectFIFO(t, filepath.Join(bt.local, "open.pipe"))
+	expectFIFO(t, filepath.Join(bt.local, held))
 }
 
 // expectNoAdvice fails the test if text tells the agent to remove something by hand: the advice is
