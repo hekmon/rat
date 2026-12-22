@@ -4,6 +4,7 @@ package pipe
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -25,6 +26,11 @@ type Pipe struct {
 	// made is the pipe as made, taken from the descriptor holding it where one can be had (see
 	// pin), told apart from what may take its path later
 	made fs.FileInfo
+	// atPath tells the mkfifo made the pipe at path: the name is then the process's own to remove
+	// (Remove), whether what was made is named by anything or by nothing at all. Where the mkfifo
+	// is what failed nothing was made, and nothing is removed: the name is left as it is, with
+	// whatever may be at it.
+	atPath bool
 	// unpin lets go of what keeps made the pipe at its path alone (see pin)
 	unpin func()
 	// pastOpen tells the pump opened its end while closing was not set: a command opened the pipe,
@@ -98,19 +104,55 @@ func (p *Pipe) Made() fs.FileInfo {
 	return p.made
 }
 
+// Making is called with the path of a pipe just made, before Make takes hold of it (see pin): the
+// one instant where the pipe is at its path and nothing holds it. A hook for the tests of this
+// package and of the two commands, which take the path from under it there, or the right to reach
+// it; it does nothing in the programs, where nothing comes between the two calls.
+var Making = func(string) {}
+
+// NotHeld is the error of a Make whose mkfifo made the pipe and whose hold of it failed: the pipe
+// is at its path, and Hold tells what taking hold of it failed with. It is the hold that errors.Is
+// and errors.As of a NotHeld answer about, Look being kept out of them on purpose: a look failing
+// because nothing is at the path any more would otherwise answer a caller asking whether the
+// directory of the pipe is missing, which is another failure, with another answer and another
+// remedy.
+type NotHeld struct {
+	// Hold is what taking hold of the pipe failed with, as the system told it, never nil
+	Hold error
+	// Look is what the look Make then takes of the path failed with, nil where it named what was
+	// made (Made): where it failed, nothing names the pipe but its name
+	Look error
+}
+
+// Error tells the hold failing, with the look of the path where that failed too: what a caller
+// tells of it is the reason of the hold (the Err of its fs.PathError), the look's being for a log
+// line.
+func (e *NotHeld) Error() string {
+	if e.Look == nil {
+		return e.Hold.Error()
+	}
+	return e.Hold.Error() + ", and the look of its path: " + e.Look.Error()
+}
+
+// Unwrap returns the error of the hold, and never the look's: see NotHeld.
+func (e *NotHeld) Unwrap() error { return e.Hold }
+
 // Make makes p, a named pipe readable and writable by its user alone, where nothing may be, and
 // takes what it made as the pipe: from the descriptor it opens of it where one can be had, from a
 // look of its path elsewhere (see pin). It fails where anything is (fs.ErrExist), atomically,
 // mkfifo creating the pipe or failing: no look before it. Failing otherwise, either the mkfifo
-// failed and nothing was made, or taking hold of what it made failed, the pipe then at its path and
-// taken as made by a look of it; the two are not told apart, and a caller that removes the pipe on
-// every failure (Remove) leaves nothing either way, nothing being made for Remove to delete where
-// the mkfifo is what failed. Only a look failing too leaves the pipe at its path with nothing
-// naming it as made.
+// failed and nothing was made, or the pipe was made and taking hold of it failed, which the error
+// tells apart: a NotHeld is the second, the pipe then at its path, taken as made by a look of it,
+// or named by nothing at all where that look failed too, its error carried in NotHeld.Look. A
+// caller that removes the pipe on every failure (Remove) reaches what was made either way, by what
+// the look named or by its name alone, and removes nothing where the mkfifo is what failed. What a
+// removal that fails leaves is the caller's to tell: nothing removes it later.
 func (p *Pipe) Make() error {
 	if err := unix.Mkfifo(p.path, 0o600); err != nil {
 		return &fs.PathError{Op: "mkfifo", Path: p.path, Err: err}
 	}
+	p.atPath = true
+	Making(p.path)
 	// Nothing between the mkfifo and the pin: what takes the name in the one call it leaves is
 	// taken for the pipe, and a look here, or a caller left to pin between two calls of its own,
 	// would widen that window rather than close it, no call making a pipe and returning a
@@ -118,12 +160,15 @@ func (p *Pipe) Make() error {
 	if err := p.pin(); err != nil {
 		// Nothing to take the pipe from but its name, and the pipe made at that name: the look
 		// answers for it, as it does where no descriptor of a FIFO can be had at all, so that what
-		// was made is still removed and an opening that fails leaves nothing. What the look may
-		// name instead is what took the name since the mkfifo, the window a pin taken narrows.
-		if made, lookErr := os.Lstat(p.path); lookErr == nil {
+		// was made is removed by what it named. What the look may name instead is what took the
+		// name since the mkfifo, the window a pin taken narrows. A look that fails leaves nothing
+		// naming the pipe, and its error travels with the hold's, for the caller to tell: the
+		// removal then reaches the name alone (Remove).
+		made, lookErr := os.Lstat(p.path)
+		if lookErr == nil {
 			p.made = made
 		}
-		return err
+		return &NotHeld{Hold: err, Look: lookErr}
 	}
 	return nil
 }
@@ -519,13 +564,29 @@ func (o *Other) Close() {
 }
 
 // Remove deletes p, if its path still names the pipe Make took as made: another file put there is
-// not p's to delete, and neither is anything where Make took nothing as made, a pipe nothing names
-// not being deleted by its name (see Make). What took the name inside the one call Make leaves open
-// is what it took as made, and is deleted here as the pipe itself. It returns the error of the
-// removal, none if the pipe was already gone.
+// not p's to delete. Where Make took nothing as made, its look of the path having failed too
+// (NotHeld.Look), the pipe is deleted by its name, nothing else reaching it and nothing removing it
+// later: one unlink of that name, whatever it holds by then — the pipe made, or what took its name
+// since. It deletes nothing where the mkfifo is what failed: nothing was made, and the name is left
+// with whatever is at it. What took the name inside the one call Make leaves open is what it took
+// as made, and is deleted here as the pipe itself. It returns the error of the removal, none if the
+// pipe was already gone: where it returns one, what is at that path is nobody's to know and the
+// caller tells it (LeftText).
 func (p *Pipe) Remove() error {
+	if !p.atPath {
+		return nil
+	}
+	if p.made == nil {
+		// Nothing but the name reaches the pipe: one unlink of it, never os.Remove, whose rmdir
+		// after a failed unlink deletes an empty directory someone put at the name without an
+		// error at all, where the unlink refuses it (measured on macOS: EPERM from the unlink,
+		// and ENOTEMPTY from os.Remove of a directory holding a file, which is rmdir's own errno).
+		if err := unix.Unlink(p.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return &fs.PathError{Op: "unlink", Path: p.path, Err: err}
+		}
+		return nil
+	}
 	info, err := os.Lstat(p.path)
-	// nothing taken as made answers to no file: os.SameFile is false of it, whatever is at the path
 	if err != nil || !os.SameFile(info, p.made) {
 		return nil
 	}
@@ -533,4 +594,19 @@ func (p *Pipe) Remove() error {
 		return err
 	}
 	return nil
+}
+
+// LeftText tells a removal that did not clear the path of the pipe made at path, failing with err,
+// for the agent that asked for it: the path, the reason the system gave, and that a hand is what
+// deals with whatever is there. It claims nothing of what is at that path, not even the pipe: the
+// look that would name it is the one that failed wherever a removal by name was needed at all (see
+// Remove), and a privileged hand may have removed it meanwhile.
+func LeftText(path string, err error) string {
+	reason := err
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		reason = pathErr.Err
+	}
+	return fmt.Sprintf("Removing the pipe made at %s failed: %s. Nothing removes it later: whatever is at that "+
+		"path is removed by hand.", path, reason)
 }

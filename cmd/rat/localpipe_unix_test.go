@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hekmon/rat/connect"
+	"github.com/hekmon/rat/internal/pipe"
 	"golang.org/x/sys/unix"
 )
 
@@ -910,4 +911,100 @@ func TestLocalPipeCancelWaitingForRatd(t *testing.T) {
 	}
 	waitUntil(t, "the end of the input of the command", func() bool { return c.state() == "end" })
 	expectNothingLeft(t, tr.dir)
+}
+
+// goesThroughADeniedDirectory tells whether this run walks a directory whose mode denies everyone:
+// the capability CAP_DAC_OVERRIDE on Linux, where the effective user says nothing (a container runs
+// as uid 0 and holds it, and a run may drop it), the effective user elsewhere, no such capability
+// existing there. A chmod denies nothing where it answers true, which is what a test of a pipe rat
+// could not hold has to tell apart.
+func goesThroughADeniedDirectory(t *testing.T) bool {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return os.Geteuid() == 0
+	}
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(status), "\n") {
+		set, found := strings.CutPrefix(line, "CapEff:")
+		if !found {
+			continue
+		}
+		caps, err := strconv.ParseUint(strings.TrimSpace(set), 16, 64)
+		if err != nil {
+			t.Fatalf("the effective capabilities of this run (%q): %v", line, err)
+		}
+		// CAP_DAC_OVERRIDE is bit 1, the one bit Docker's default set has over a set with it
+		// dropped (00000000a80425fb against 00000000a80425f9)
+		return caps&(1<<1) != 0
+	}
+	t.Fatalf("no CapEff in /proc/self/status: %q", status)
+	return false
+}
+
+// TestLocalPipeLeftIsTold guards the one pipe a running rat leaves on disk: the directory of the
+// pipe loses every bit at the instant between the mkfifo and the hold, so rat can neither hold the
+// pipe it made, nor look at it to name it, nor remove it by its name — and what it could not remove
+// is told, in the refusal the agent reads, with the path and the reason, and once in the log, with
+// what each step failed with. Where the run goes through that directory all the same the chmod
+// denies nothing: the hold succeeds and the opening goes on to ratd, which is asserted instead.
+func TestLocalPipeLeftIsTold(t *testing.T) {
+	tt := startTransfers(t)
+	held := filepath.Join(tt.local, "held")
+	if err := os.Mkdir(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	allow := func() {
+		if err := os.Chmod(held, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(allow)
+	pipe.Making = func(string) {
+		if err := os.Chmod(held, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { pipe.Making = func(string) {} })
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 1<<10, 0o644)
+	text, isError := tt.call(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "held/out.pipe",
+		"local_pipe": true})
+	// the mode back before anything else: a look of the path needs it, the cleanup of the directory
+	// needs it, and a second opening at that path would answer EACCES rather than "exists" without it
+	allow()
+	if goesThroughADeniedDirectory(t) {
+		if strings.Contains(text, "Making the pipe") {
+			t.Fatalf("expected the pipe made and held, every mode being open to this run, got %q", text)
+		}
+		return
+	}
+	left := "Removing the pipe made at held/out.pipe failed: permission denied. Nothing removes it later: whatever " +
+		"is at that path is removed by hand."
+	if !isError || !strings.Contains(text, left) {
+		t.Errorf("expected the opening refused telling %q, got %v: %q", left, isError, text)
+	}
+	path := filepath.Join(held, "out.pipe")
+	warnings := 0
+	for line := range strings.SplitSeq(tt.rat.logs.String(), "\n") {
+		if !strings.Contains(line, "failed to delete the pipe of a portal") {
+			continue
+		}
+		warnings++
+		if !strings.Contains(line, "path="+path) || !strings.Contains(line, "hold=") ||
+			!strings.Contains(line, "look=") || !strings.Contains(line, "error=") {
+			t.Errorf("expected the path, the hold, the look and the removal in the warning, got %q", line)
+		}
+	}
+	if warnings != 1 {
+		t.Errorf("expected one warning for the opening, got %d:\n%s", warnings, tt.rat.logs)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("expected the pipe still at %s, nothing of rat having removed it, got %v, %v", path, info, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Error(err)
+	}
 }

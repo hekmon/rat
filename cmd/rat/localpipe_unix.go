@@ -71,7 +71,7 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 	download, err := connect.StartDownload(ctx, at.peer.client, at.peer.address, q.remote,
 		connect.DownloadOptions{Pipe: q.remotePipe})
 	if err != nil {
-		t.removePipe(p)
+		t.removePipe(p, nil)
 		if q.remotePipe {
 			return t.pipeFromPipeOpeningText(j, err)
 		}
@@ -116,7 +116,7 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 		end, reached = t.leavePipe(p, ended)
 	}
 	// P9: the name first, whatever the end (left by leavePipe already, or not the pipe made)
-	t.removePipe(p)
+	t.removePipe(p, nil)
 	j.moving()
 	closeEnd := func() {
 		if reached && end.File != nil {
@@ -385,7 +385,7 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 		}
 	}
 	if answered {
-		t.removePipe(p)
+		t.removePipe(p, nil)
 		return t.uploadOpeningText(ctx, j, result)
 	}
 	close(j.ready)
@@ -403,7 +403,7 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 		end, reached = t.leaveSourcePipe(p, ended)
 	}
 	// P9: the name first, whatever the end (left by leaveSourcePipe already, or not the pipe made)
-	t.removePipe(p)
+	t.removePipe(p, nil)
 	if reached && end.File != nil {
 		// P6: a command still writing gets a broken pipe
 		_ = end.File.Close()
@@ -584,7 +584,7 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 	body, stream := io.Pipe()
 	up, err := connect.StartPipeUploadStream(ctx, at.peer.client, at.peer.address, body, q.remote)
 	if err != nil {
-		t.removePipe(p)
+		t.removePipe(p, nil)
 		text, isError, canceled := t.failureText(j, err)
 		text += fmt.Sprintf(" The pipe made at %s is deleted", q.local)
 		var refused *connect.Refusal
@@ -621,7 +621,7 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 		end, reached = t.leaveSourcePipe(p, ended)
 	}
 	// P9: the name first, whatever the end (left by leaveSourcePipe already, or not the pipe made)
-	t.removePipe(p)
+	t.removePipe(p, nil)
 	if reached && end.File != nil {
 		// P6: a command still writing gets a broken pipe
 		_ = end.File.Close()
@@ -711,7 +711,7 @@ func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, 
 func (t *transfers) leaveSourcePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool) {
 	p.SetClosing()
 	other := p.OtherEnd()
-	t.removePipe(p)
+	t.removePipe(p, nil)
 	if other == nil {
 		t.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 			p.Path())
@@ -736,8 +736,10 @@ func (b movingBody) Read(p []byte) (int, error) {
 
 // makePipe makes p, the pipe of the portal of j, where nothing may be, telling why it could not:
 // something there, refused, nothing touched (Q9: a pipe left by a rat killed too, rat deleting no
-// pipe it did not make); anything else as the system tells it, the pipe made then removed, taking
-// hold of it being what failed then. No directory is made for a pipe (P1).
+// pipe it did not make, but for the one name a pipe nothing names is removed by); anything else as
+// the system tells it, the pipe made then removed, taking hold of it being what failed then — and
+// where that removal did not clear the path, what it left is told with the reason, nothing removing
+// it later (Q9 again, a live rat leaving a pipe too). No directory is made for a pipe (P1).
 //
 // The pipe made is the claim of the portal on its local path, recorded so that another job reaching
 // that file under another name finds it (see claims.go).
@@ -751,10 +753,15 @@ func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
 			return t.localFailure(err, "Making the pipe", local) + " Its directory must exist: none is made for a pipe."
 		}
 		// Anything else: the pipe was made and taking hold of it is what failed, so what was made
-		// is removed, a portal that could not open leaving nothing. Removing is nothing where
-		// nothing was made.
-		t.removePipe(p)
-		return t.localFailure(err, "Making the pipe", local)
+		// is removed — by what the look of it named, or by its name alone where that look failed
+		// too — a portal that could not open leaving nothing where the path is clear again.
+		// Removing is nothing where nothing was made. A removal that failed leaves what no rat
+		// removes later: the agent holding the path is told to have it removed by hand.
+		text := t.localFailure(err, "Making the pipe", local)
+		if left := t.removePipe(p, err); left != nil {
+			text += " " + pipe.LeftText(local, left)
+		}
+		return text
 	}
 	// The claim holds what the pipe holds (pipe.Made), taken from the descriptor of what its mkfifo
 	// made where one can be had, so a file that took the name since is never what this claim
@@ -787,11 +794,26 @@ func (t *transfers) pipeExistsText(j *job) string {
 		"touched nothing there. A pipe left there by a rat that was killed is removed by hand.", local)
 }
 
-// removePipe deletes p, if its path still names it: another file put there is not rat's to delete.
-func (t *transfers) removePipe(p *pipe.Pipe) {
-	if err := p.Remove(); err != nil {
-		t.logger.Warn("failed to delete the pipe of a portal", "path", p.Path(), "error", err)
+// removePipe deletes p, if its path still names it, or by its name alone where nothing names what
+// was made (see pipe.Pipe.Remove): another file put there is not rat's to delete. made is what
+// making the pipe failed with, nil where it was made and held, and names in the warning of a
+// removal that failed what each step before it failed with, the whole reason the path may not be
+// clear. It returns the error of the removal, for the caller to tell (pipe.LeftText).
+func (t *transfers) removePipe(p *pipe.Pipe, made error) error {
+	err := p.Remove()
+	if err == nil {
+		return nil
 	}
+	attrs := []any{"path", p.Path()}
+	var notHeld *pipe.NotHeld
+	if errors.As(made, &notHeld) {
+		attrs = append(attrs, "hold", notHeld.Hold)
+		if notHeld.Look != nil {
+			attrs = append(attrs, "look", notHeld.Look)
+		}
+	}
+	t.logger.Warn("failed to delete the pipe of a portal", append(attrs, "error", err)...)
+	return err
 }
 
 // leavePipe leaves the pump of p, the context of its request ended, a read of the body then
@@ -807,13 +829,13 @@ func (t *transfers) leavePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool
 	var other *pipe.Other
 	if !p.PastOpen() {
 		if other = p.OtherEnd(); other == nil {
-			t.removePipe(p)
+			t.removePipe(p, nil)
 			t.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 				p.Path())
 			return p.Abandon(ended)
 		}
 	}
-	t.removePipe(p)
+	t.removePipe(p, nil)
 	// past its open, the pump leaves within pipe.RoomWait (see pipe.Pipe.PumpInto)
 	end := <-ended
 	if other != nil {

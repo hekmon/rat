@@ -5,8 +5,13 @@ package pipe
 import (
 	"errors"
 	"io"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -230,5 +235,239 @@ func TestMakeHoldsThePipeItMade(t *testing.T) {
 	}
 	if end == nil || !end.NotMade {
 		t.Errorf("expected the open of an end to find another file than the pipe made, got %v, %+v", file, end)
+	}
+}
+
+// goesThroughADeniedDirectory tells whether this run walks a directory whose mode denies everyone:
+// the capability CAP_DAC_OVERRIDE on Linux, where the effective user says nothing (a container runs
+// as uid 0 and holds it, and a run may drop it), the effective user elsewhere, no such capability
+// existing there. A chmod denies nothing where it answers true, which is what the tests of a pipe
+// nothing could hold have to tell apart (measured in a container, golang:1.27.4-bookworm on ext4 and
+// overlayfs: the hold, the look and the removal all answered EACCES for uid 1000 and for uid 0 with
+// the capability dropped, and all succeeded for uid 0 with Docker's default set).
+func goesThroughADeniedDirectory(t *testing.T) bool {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return os.Geteuid() == 0
+	}
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(status), "\n") {
+		set, found := strings.CutPrefix(line, "CapEff:")
+		if !found {
+			continue
+		}
+		caps, err := strconv.ParseUint(strings.TrimSpace(set), 16, 64)
+		if err != nil {
+			t.Fatalf("the effective capabilities of this run (%q): %v", line, err)
+		}
+		// CAP_DAC_OVERRIDE is bit 1, the one bit Docker's default set has over a set with it
+		// dropped (00000000a80425fb against 00000000a80425f9)
+		return caps&(1<<1) != 0
+	}
+	t.Fatalf("no CapEff in /proc/self/status: %q", status)
+	return false
+}
+
+// denyAt makes a directory in dir and hands the path of a pipe to make in it, with the function
+// taking every bit from that directory and the one giving them back, which the end of the test
+// calls in any case: a directory of mode 0 denies the look of what it holds, and the removal of it,
+// to everyone but a run going through it all the same (goesThroughADeniedDirectory).
+func denyAt(t *testing.T, dir, name string) (path string, deny, allow func()) {
+	t.Helper()
+	held := filepath.Join(dir, "held")
+	if err := os.Mkdir(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	allow = func() {
+		if err := os.Chmod(held, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(allow)
+	return filepath.Join(held, name), func() {
+		if err := os.Chmod(held, 0); err != nil {
+			t.Error(err)
+		}
+	}, allow
+}
+
+// TestMakeTellsThePipeItCouldNotName guards what Make leaves and tells where the pipe it made can
+// be named by nothing: the directory holding it loses every bit at the instant between the mkfifo
+// and the hold, so the hold fails, the look of the path fails too, and Make carries what each of
+// them failed with — the hold's for a caller to classify, the look's for it to tell, where no
+// errors.Is of a caller sees it. The removal then reaches the name alone, and loses to the same
+// directory: the FIFO is still at its path, and the sentence the caller appends says so without
+// claiming it is there. Where the run goes through that directory all the same the chmod denies
+// nothing and the hold succeeds, which is asserted instead and reaches none of the above.
+func TestMakeTellsThePipeItCouldNotName(t *testing.T) {
+	dir := t.TempDir()
+	path, deny, allow := denyAt(t, dir, "out.pipe")
+	p := New(path, PumpReads)
+	Making = func(string) { deny() }
+	t.Cleanup(func() { Making = func(string) {} })
+	err := p.Make()
+	if goesThroughADeniedDirectory(t) {
+		allow()
+		if err != nil || p.Made() == nil {
+			t.Fatalf("expected the pipe made and held, every mode being open to this run, got %v, %v", err, p.Made())
+		}
+		p.Unpin()
+		if err := p.Remove(); err != nil {
+			t.Errorf("expected the pipe removed, got %v", err)
+		}
+		return
+	}
+	// the removal is attempted where the caller attempts it, the directory still denying it
+	removed := p.Remove()
+	// the mode first: a look of the path, a second mkfifo at it and the cleanup of the directory
+	// all need it back (a mkfifo at that path answers EACCES rather than EEXIST until then)
+	allow()
+	var notHeld *NotHeld
+	switch {
+	case !errors.As(err, &notHeld):
+		t.Fatalf("expected the pipe made and not held, got %v", err)
+	case notHeld.Look == nil:
+		t.Error("expected the error of the look of the path, which could not name what was made")
+	case p.Made() != nil:
+		t.Errorf("expected nothing taken as made, got %v", p.Made())
+	case !errors.Is(err, fs.ErrPermission):
+		t.Errorf("expected the hold's own error to answer a caller, got %v", err)
+	}
+	if removed == nil {
+		t.Fatal("expected the removal by name to fail with the directory denying it")
+	}
+	if text := LeftText(path, removed); text != "Removing the pipe made at "+path+" failed: permission denied. "+
+		"Nothing removes it later: whatever is at that path is removed by hand." {
+		t.Errorf("the sentence of a removal that did not clear the path: %q", text)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("expected the pipe still at %s, nothing having removed it, got %v, %v", path, info, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Error(err)
+	}
+	// The look's error travels where no caller's errors.Is reaches it: one failing because nothing
+	// is at the path any more would otherwise answer a caller asking whether the directory of the
+	// pipe is missing (cmd/rat), whose refusal names a cause this is not and which returns before
+	// removing anything.
+	both := &NotHeld{Hold: &fs.PathError{Op: "open", Path: path, Err: syscall.EACCES},
+		Look: &fs.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT}}
+	if errors.Is(both, fs.ErrNotExist) || !errors.Is(both, fs.ErrPermission) {
+		t.Errorf("expected the hold alone to answer errors.Is, got %v", both)
+	}
+}
+
+// TestRemoveByNameReachesWhatHoldsTheName guards the removal of a pipe nothing names: it unlinks
+// that one name, whatever it holds by then — the pipe made, or what took its name since, which no
+// look of this process can tell apart any more — and it unlinks it rather than removing it, a
+// directory someone put there being refused instead of deleted (os.Remove falls back to rmdir,
+// which deletes an empty one without an error at all). Nothing of what is at the name is opened,
+// read or written: the one act is the unlink. And where the mkfifo is what failed, nothing was made
+// and the name is left with whatever is at it.
+func TestRemoveByNameReachesWhatHoldsTheName(t *testing.T) {
+	// the look of the path finds nothing, so nothing names the pipe: the state the removal by name
+	// answers for, reached here by taking the pipe away at the instant nothing holds it yet
+	Making = func(path string) {
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { Making = func(string) {} })
+	for _, tc := range []struct {
+		what string
+		// put leaves at path what the removal then meets, and tells what must be left of it
+		put  func(t *testing.T, path string)
+		gone bool
+	}{
+		{"nothing at all, the pipe gone before it", func(*testing.T, string) {}, true},
+		{"the pipe made again", func(t *testing.T, path string) {
+			if err := unix.Mkfifo(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"a file of someone else's at the name", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("theirs\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"a symbolic link at the name", func(t *testing.T, path string) {
+			if err := os.WriteFile(path+".target", []byte("theirs\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path+".target", path); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"a socket at the name", func(t *testing.T, path string) {
+			listener, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+		}, true},
+		{"an empty directory at the name", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"a directory holding a file at the name", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "theirs"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			// a directory of the system's own, not the test's: the name of a socket is bound to a
+			// path of 104 bytes at most here, which the name of a test blows through
+			dir, err := os.MkdirTemp("", "rat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			p := New(filepath.Join(dir, "out.pipe"), PumpReads)
+			if err := p.Make(); err == nil || p.Made() != nil {
+				t.Fatalf("expected the pipe made and named by nothing, got %v, %v", err, p.Made())
+			}
+			tc.put(t, p.Path())
+			err = p.Remove()
+			_, lookErr := os.Lstat(p.Path())
+			switch {
+			case tc.gone && (err != nil || !errors.Is(lookErr, fs.ErrNotExist)):
+				t.Errorf("expected the name cleared, got %v, and %v at it", err, lookErr)
+			case !tc.gone && (err == nil || lookErr != nil):
+				t.Errorf("expected the removal refused and the directory kept, got %v, and %v at it", err, lookErr)
+			}
+			if tc.what == "a symbolic link at the name" {
+				if got, err := os.ReadFile(p.Path() + ".target"); err != nil || string(got) != "theirs\n" {
+					t.Errorf("expected the target of the link untouched, got %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+// TestRemoveLeavesTheNameAMkfifoNeverTook guards the name of a pipe that was never made: a mkfifo
+// failing leaves nothing to remove, and what is at that name is someone else's (P1), whatever the
+// caller then does with the failure.
+func TestRemoveLeavesTheNameAMkfifoNeverTook(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "theirs")
+	if err := os.WriteFile(path, []byte("theirs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := New(path, PumpReads)
+	if err := p.Make(); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("expected the mkfifo refused where something is, got %v", err)
+	}
+	if err := p.Remove(); err != nil {
+		t.Errorf("expected nothing removed and nothing told, got %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "theirs\n" {
+		t.Errorf("expected the file at the name untouched, got %q, %v", got, err)
 	}
 }

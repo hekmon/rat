@@ -30,7 +30,8 @@ import (
 // the instant before. Once unpinned, a pump left behind (see Abandon) touches nothing more.
 //
 // Failing, it leaves no descriptor and takes nothing as made: the pipe is still the one made, at
-// its path, which Make then names by a look of it for the caller to remove (Remove).
+// its path, which Make then names by a look of it for the caller to remove (Remove), or, where
+// that look fails too, by its name alone, nothing else naming it any more.
 func (p *Pipe) pin() error {
 	fd, err := unix.Open(p.path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {

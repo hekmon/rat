@@ -374,7 +374,7 @@ func (d *daemon) leave(p *portal, controller *http.ResponseController, ended cha
 		_ = controller.SetWriteDeadline(time.Time{})
 	}
 	other := p.pipe.OtherEnd()
-	d.removePipe(p)
+	d.removePipe(p, nil)
 	if other == nil {
 		d.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 			p.path)
@@ -404,12 +404,27 @@ func (d *daemon) stopBodyRead(p *portal, controller *http.ResponseController) {
 	_ = controller.SetReadDeadline(time.Time{})
 }
 
-// removePipe deletes the pipe of p, if its path still names it: another file put there is not
-// ratd's to delete.
-func (d *daemon) removePipe(p *portal) {
-	if err := p.pipe.Remove(); err != nil {
-		d.logger.Warn("failed to delete the pipe of a portal", "path", p.path, "error", err)
+// removePipe deletes the pipe of p, if its path still names it, or by its name alone where nothing
+// names what was made (see pipe.Pipe.Remove): another file put there is not ratd's to delete. made
+// is what making the pipe failed with, nil where it was made and held, and names in the warning of
+// a removal that failed what each step before it failed with: an operator reading the journal then
+// has every reason the path may not be clear, as the agent has the last of them (pipe.LeftText). It
+// returns the error of the removal, for the caller to tell.
+func (d *daemon) removePipe(p *portal, made error) error {
+	err := p.pipe.Remove()
+	if err == nil {
+		return nil
 	}
+	attrs := []any{"path", p.path}
+	var notHeld *pipe.NotHeld
+	if errors.As(made, &notHeld) {
+		attrs = append(attrs, "hold", notHeld.Hold)
+		if notHeld.Look != nil {
+			attrs = append(attrs, "look", notHeld.Look)
+		}
+	}
+	d.logger.Warn("failed to delete the pipe of a portal", append(attrs, "error", err)...)
+	return err
 }
 
 // stoppingText tells the portal at path ended by ratd stopping, in the trailer of its answer. It
@@ -427,10 +442,12 @@ var errLinkLost = errors.New("cut: the client left")
 
 // openPortal opens the portal of way req asks, its pipe made at the path it names, where nothing
 // may be, and returns it, registered: the caller removes it once packed. Every answer echoes
-// Rat-Pipe, for rat to tell a ratd older than the portals. No directory is created for a pipe:
-// an opening that fails leaves nothing, its refusal answered and returned. A path naming a
-// directory by its form is refused whichever way the portal goes, the pipe being made there: a
-// download would otherwise make it at the path cleaned, where an upload refuses.
+// Rat-Pipe, for rat to tell a ratd older than the portals. No directory is created for a pipe: an
+// opening that fails removes the pipe it made, and leaves nothing where that removal cleared its
+// path, its refusal saying what it could not remove otherwise, nothing removing it later; the
+// refusal is answered and returned. A path naming a directory by its form is refused whichever way
+// the portal goes, the pipe being made there: a download would otherwise make it at the path
+// cleaned, where an upload refuses.
 func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direction) (*portal, []any, *result) {
 	path, refused := transferPath(req, true)
 	if refused != nil {
@@ -476,10 +493,16 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 			return failed(http.StatusConflict, r)
 		}
 		// Anything else: the pipe was made and taking hold of it is what failed (no descriptor
-		// left), so the pipe made is removed, an opening that fails leaving nothing (P2), and the
-		// reason of the system told. Removing is nothing where nothing was made.
-		d.removePipe(p)
-		return failed(transferStatus(err), withAttrs(d.fileFailure(err, "Making the pipe "+path, written, false), attrs))
+		// left), so the pipe made is removed — by what the look of it named, or by its name alone
+		// where that look failed too — and the reason of the system told. Removing is nothing where
+		// nothing was made. A removal that did not clear the path is told with it: nothing of ratd
+		// removes what is left there later, so the agent holding the path is told to have it
+		// removed (P2).
+		r := d.fileFailure(err, "Making the pipe "+path, written, false)
+		if left := d.removePipe(p, err); left != nil {
+			r.text += " " + pipe.LeftText(path, left)
+		}
+		return failed(transferStatus(err), withAttrs(r, attrs))
 	}
 	// The claim holds what the pipe holds (pipe.Made) from now on, taken from the descriptor of what
 	// the mkfifo made where one can be had, so that a file which took the name since is never what
@@ -522,7 +545,7 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 	controller := http.NewResponseController(w)
 	// ready: the pipe exists, nothing flowed
 	if err := controller.Flush(); err != nil {
-		d.removePipe(p)
+		d.removePipe(p, nil)
 		return result{outcome: failed, err: d.cutError(err), attrs: append(attrs, "bytes", 0, "opened", false)}
 	}
 	ended := make(chan pipe.End, 1)
@@ -542,7 +565,7 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 	if cause != nil {
 		end, reached = d.leave(p, controller, ended, cause == errLinkLost)
 	} else {
-		d.removePipe(p)
+		d.removePipe(p, nil)
 	}
 	if reached && end.File != nil {
 		endsClosing(p.path)
@@ -617,7 +640,7 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	// upload and a download two ways to say ready. The limit (Q13): a proxy between rat and ratd
 	// may hold this answer until the body ended; a portal is promised on a direct connection.
 	if err := controller.EnableFullDuplex(); err != nil {
-		d.removePipe(p)
+		d.removePipe(p, nil)
 		return refuse(w, http.StatusInternalServerError, result{err: err, attrs: attrs,
 			text: "The portal can not be opened: this connection can not answer before its body is read."})
 	}
@@ -626,7 +649,7 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	attrs = append(attrs, "status", http.StatusOK)
 	// ready: the pipe exists, nothing flowed, no byte of the body read
 	if err := controller.Flush(); err != nil {
-		d.removePipe(p)
+		d.removePipe(p, nil)
 		return result{outcome: failed, err: d.cutError(err), attrs: append(attrs, "bytes", 0, "opened", false)}
 	}
 	ended := make(chan pipe.End, 1)
@@ -652,7 +675,7 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 			other = p.pipe.OtherEnd()
 			reached = other != nil
 		}
-		d.removePipe(p)
+		d.removePipe(p, nil)
 		if reached {
 			// past the open, the pump leaves within pipe.RoomWait (see pipe.Pipe.PumpInto)
 			end = <-ended
@@ -680,13 +703,13 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	} else if end.LinkErr != nil {
 		// The body cut: the client gone, or failing its body on purpose. It is read only once a
 		// command opened the pipe, whose input the end of the pump keeps open (P5).
-		d.removePipe(p)
+		d.removePipe(p, nil)
 		held = true
 		d.hold(p, end.File)
 		return result{outcome: failed, err: d.cutError(end.LinkErr), attrs: append(attrs, "bytes", p.pipe.Moved(),
 			"opened", p.pipe.Opened(), "held", true)}
 	} else {
-		d.removePipe(p)
+		d.removePipe(p, nil)
 	}
 	if reached && end.File != nil {
 		endsClosing(p.path)
