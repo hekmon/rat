@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -913,43 +914,12 @@ func TestLocalPipeCancelWaitingForRatd(t *testing.T) {
 	expectNothingLeft(t, tr.dir)
 }
 
-// goesThroughADeniedDirectory tells whether this run walks a directory whose mode denies everyone:
-// the capability CAP_DAC_OVERRIDE on Linux, where the effective user says nothing (a container runs
-// as uid 0 and holds it, and a run may drop it), the effective user elsewhere, no such capability
-// existing there. A chmod denies nothing where it answers true, which is what a test of a pipe rat
-// could not hold has to tell apart.
-func goesThroughADeniedDirectory(t *testing.T) bool {
-	t.Helper()
-	if runtime.GOOS != "linux" {
-		return os.Geteuid() == 0
-	}
-	status, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for line := range strings.SplitSeq(string(status), "\n") {
-		set, found := strings.CutPrefix(line, "CapEff:")
-		if !found {
-			continue
-		}
-		caps, err := strconv.ParseUint(strings.TrimSpace(set), 16, 64)
-		if err != nil {
-			t.Fatalf("the effective capabilities of this run (%q): %v", line, err)
-		}
-		// CAP_DAC_OVERRIDE is bit 1, the one bit Docker's default set has over a set with it
-		// dropped (00000000a80425fb against 00000000a80425f9)
-		return caps&(1<<1) != 0
-	}
-	t.Fatalf("no CapEff in /proc/self/status: %q", status)
-	return false
-}
-
 // TestLocalPipeLeftIsTold guards the one pipe a running rat leaves on disk: the directory of the
 // pipe loses every bit at the instant between the mkfifo and the hold, so rat can neither hold the
 // pipe it made, nor look at it to name it, nor remove it by its name — and what it could not remove
 // is told, in the refusal the agent reads, with the path and the reason, and once in the log, with
-// what each step failed with. Where the run goes through that directory all the same the chmod
-// denies nothing: the hold succeeds and the opening goes on to ratd, which is asserted instead.
+// what each step failed with. Where the look taken in the seam reaches the pipe all the same the
+// chmod denies nothing: the hold succeeds and the opening goes on to ratd, which is asserted instead.
 func TestLocalPipeLeftIsTold(t *testing.T) {
 	tt := startTransfers(t)
 	held := filepath.Join(tt.local, "held")
@@ -962,10 +932,17 @@ func TestLocalPipeLeftIsTold(t *testing.T) {
 		}
 	}
 	t.Cleanup(allow)
-	pipe.Making = func(string) {
+	// reaches is what this run can still do in that directory once the chmod has run, asked of the
+	// kernel rather than read from a uid or a capability: a look of the pipe's path, the very call
+	// the hold is about to make, in the same directory at the same instant (see denyAt in
+	// internal/pipe). Written on the goroutine running the job, read once its answer is in.
+	var reaches atomic.Bool
+	pipe.Making = func(made string) {
 		if err := os.Chmod(held, 0); err != nil {
 			t.Error(err)
 		}
+		_, err := os.Lstat(made)
+		reaches.Store(err == nil)
 	}
 	t.Cleanup(func() { pipe.Making = func(string) {} })
 	remote := filepath.Join(tt.remote, "src.bin")
@@ -975,7 +952,7 @@ func TestLocalPipeLeftIsTold(t *testing.T) {
 	// the mode back before anything else: a look of the path needs it, the cleanup of the directory
 	// needs it, and a second opening at that path would answer EACCES rather than "exists" without it
 	allow()
-	if goesThroughADeniedDirectory(t) {
+	if reaches.Load() {
 		if strings.Contains(text, "Making the pipe") {
 			t.Fatalf("expected the pipe made and held, every mode being open to this run, got %q", text)
 		}

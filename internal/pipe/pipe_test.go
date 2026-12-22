@@ -9,9 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -238,44 +235,15 @@ func TestMakeHoldsThePipeItMade(t *testing.T) {
 	}
 }
 
-// goesThroughADeniedDirectory tells whether this run walks a directory whose mode denies everyone:
-// the capability CAP_DAC_OVERRIDE on Linux, where the effective user says nothing (a container runs
-// as uid 0 and holds it, and a run may drop it), the effective user elsewhere, no such capability
-// existing there. A chmod denies nothing where it answers true, which is what the tests of a pipe
-// nothing could hold have to tell apart (measured in a container, golang:1.27.4-bookworm on ext4 and
-// overlayfs: the hold, the look and the removal all answered EACCES for uid 1000 and for uid 0 with
-// the capability dropped, and all succeeded for uid 0 with Docker's default set).
-func goesThroughADeniedDirectory(t *testing.T) bool {
-	t.Helper()
-	if runtime.GOOS != "linux" {
-		return os.Geteuid() == 0
-	}
-	status, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for line := range strings.SplitSeq(string(status), "\n") {
-		set, found := strings.CutPrefix(line, "CapEff:")
-		if !found {
-			continue
-		}
-		caps, err := strconv.ParseUint(strings.TrimSpace(set), 16, 64)
-		if err != nil {
-			t.Fatalf("the effective capabilities of this run (%q): %v", line, err)
-		}
-		// CAP_DAC_OVERRIDE is bit 1, the one bit Docker's default set has over a set with it
-		// dropped (00000000a80425fb against 00000000a80425f9)
-		return caps&(1<<1) != 0
-	}
-	t.Fatalf("no CapEff in /proc/self/status: %q", status)
-	return false
-}
-
 // denyAt makes a directory in dir and hands the path of a pipe to make in it, with the function
 // taking every bit from that directory and the one giving them back, which the end of the test
-// calls in any case: a directory of mode 0 denies the look of what it holds, and the removal of it,
-// to everyone but a run going through it all the same (goesThroughADeniedDirectory).
-func denyAt(t *testing.T, dir, name string) (path string, deny, allow func()) {
+// calls in any case: a directory of mode 0 denies the look of what it holds, and the removal of it.
+// Taking the bits answers whether this run still reaches the pipe through that directory all the
+// same, by a look of the path right after the chmod: the very question the hold is about to ask the
+// kernel, in the same directory at the same instant. A test decides by that answer and never by a
+// uid or a capability, which no model of them gets right: a run holding CAP_DAC_READ_SEARCH without
+// CAP_DAC_OVERRIDE reaches the pipe where a reading of CAP_DAC_OVERRIDE says it does not.
+func denyAt(t *testing.T, dir, name string) (path string, deny func() (reaches bool), allow func()) {
 	t.Helper()
 	held := filepath.Join(dir, "held")
 	if err := os.Mkdir(held, 0o700); err != nil {
@@ -287,10 +255,13 @@ func denyAt(t *testing.T, dir, name string) (path string, deny, allow func()) {
 		}
 	}
 	t.Cleanup(allow)
-	return filepath.Join(held, name), func() {
+	path = filepath.Join(held, name)
+	return path, func() bool {
 		if err := os.Chmod(held, 0); err != nil {
 			t.Error(err)
 		}
+		_, err := os.Lstat(path)
+		return err == nil
 	}, allow
 }
 
@@ -300,16 +271,17 @@ func denyAt(t *testing.T, dir, name string) (path string, deny, allow func()) {
 // them failed with — the hold's for a caller to classify, the look's for it to tell, where no
 // errors.Is of a caller sees it. The removal then reaches the name alone, and loses to the same
 // directory: the FIFO is still at its path, and the sentence the caller appends says so without
-// claiming it is there. Where the run goes through that directory all the same the chmod denies
-// nothing and the hold succeeds, which is asserted instead and reaches none of the above.
+// claiming it is there. Where the look taken in the seam reaches the pipe all the same the chmod
+// denies nothing and the hold succeeds, which is asserted instead and reaches none of the above.
 func TestMakeTellsThePipeItCouldNotName(t *testing.T) {
 	dir := t.TempDir()
 	path, deny, allow := denyAt(t, dir, "out.pipe")
 	p := New(path, PumpReads)
-	Making = func(string) { deny() }
+	var reaches bool
+	Making = func(string) { reaches = deny() }
 	t.Cleanup(func() { Making = func(string) {} })
 	err := p.Make()
-	if goesThroughADeniedDirectory(t) {
+	if reaches {
 		allow()
 		if err != nil || p.Made() == nil {
 			t.Fatalf("expected the pipe made and held, every mode being open to this run, got %v, %v", err, p.Made())
