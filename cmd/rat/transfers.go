@@ -759,7 +759,10 @@ func (t *transfers) prepare(j *job) (*os.File, fs.FileInfo, string) {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, nil, ""
 	default:
-		return nil, nil, t.localFailure(err, "Writing", q.local)
+		// What failed is the look, and what the agent is told is that and the reason the system
+		// gave: no request has been made yet and nothing was written at that name, where "Writing"
+		// would say a destination touched or half written, one the very same call may still land on.
+		return nil, nil, t.localFailure(err, "Looking at", q.local)
 	}
 }
 
@@ -1667,7 +1670,10 @@ func (t *transfers) runDownload(ctx context.Context, j *job, found fs.FileInfo) 
 	// it would meet once all the bytes came. The download is cut, only the bytes already on their
 	// way lost.
 	if _, err := os.Lstat(t.fullPath(local)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return failed(t.localFailure(err, "Writing", local), true, false)
+		// The look again, and the reason it gave: the directories above it are there, the name
+		// itself holds nothing and no byte has been written towards it, so the sentence is about
+		// the look and not about a destination a write left half made.
+		return failed(t.localFailure(err, "Looking at", local), true, false)
 	}
 	tmp, tmpName, err := t.createTemporary(local, download.Mode)
 	if err != nil {
@@ -1724,12 +1730,13 @@ func (t *transfers) runDownload(ctx context.Context, j *job, found fs.FileInfo) 
 		}
 		return failed(canceledText(j), false, true)
 	}
-	replaced, placed, refused, err := t.place(tmpName, local, j.request.overwrite, held)
+	replaced, placed, refused, what, err := t.place(tmpName, local, j.request.overwrite, held)
 	switch {
 	case refused != "":
 		return failed(refused, true, false)
 	case err != nil:
-		return failed(t.localFailure(err, "Writing", local), true, false)
+		// what place was doing when it failed: the look of the destination is not a write of it
+		return failed(t.localFailure(err, what, local), true, false)
 	}
 	how := "created"
 	if replaced {
@@ -1829,52 +1836,62 @@ var renameLocal = os.Rename
 //
 // Where the claimed file has left the path by now, what is told is what place finds there, which is
 // what the file at that name deserves and no longer what the claim holds.
+//
+// what names the act err failed at, the word the caller gives the agent with local, read only when
+// err is not nil: every act of place is a write of the destination but the look of it, which fails
+// with that name untouched and is told as the look. place names it rather than leaving the caller
+// to read the error, which would decide from a number what only place knows.
 func (t *transfers) place(tmp, local string, overwrite bool, held *claim) (replaced bool, found fs.FileMode,
-	refused string, err error) {
+	refused, what string, err error) {
 	q := transferRequest{tool: downloadTool, local: local, overwrite: overwrite}
 	target := t.fullPath(local)
+	// the temporary file is rat's own, no call having named it: its look failing is the copy
+	// towards the destination failing, which is what the caller tells
 	tmpInfo, err := os.Lstat(tmp)
 	if err != nil {
-		return false, 0, "", err
+		return false, 0, "", "Writing", err
 	}
 	for range 2 {
 		info, err := os.Lstat(target)
 		switch {
 		case err == nil && os.SameFile(info, tmpInfo):
 			// linked, the link failing all the same
-			return false, 0, "", nil
+			return false, 0, "", "", nil
 		case err == nil && held != nil && held.placeholder && held.names(info):
 			// the name this download took before its first byte, filled with the copy it took it for
-			return false, 0, "", renameInPlace(tmp, target, tmpInfo)
+			return false, 0, "", "Writing", renameInPlace(tmp, target, tmpInfo)
 		case err == nil:
 			if refused := t.checkLocal(local, info, q); refused != "" {
-				return false, 0, refused, nil
+				return false, 0, refused, "", nil
 			}
 			if err = os.Chmod(tmp, info.Mode().Perm()); err != nil {
-				return false, 0, "", err
+				return false, 0, "", "Writing", err
 			}
 			err = renameInPlace(tmp, target, tmpInfo)
 			if err != nil && readOnlyKept && errors.Is(err, fs.ErrPermission) && info.Mode()&0o200 == 0 {
 				return false, 0, fmt.Sprintf("%s is read-only, which Windows keeps from being replaced: clear its "+
-					"read-only attribute, or download to another name.", local), nil
+					"read-only attribute, or download to another name.", local), "", nil
 			}
-			return true, info.Mode(), "", err
+			return true, info.Mode(), "", "Writing", err
 		case !errors.Is(err, fs.ErrNotExist):
-			return false, 0, "", err
+			// The look is what failed, and the agent is told that and the reason the system gave:
+			// the copy is whole in the temporary file next to it and the name it was asked for
+			// holds nothing, where "Writing" would say a destination half made.
+			return false, 0, "", "Looking at", err
 		}
 		err = linkLocal(tmp, target)
 		switch {
 		case err == nil:
-			return false, 0, "", nil
+			return false, 0, "", "", nil
 		case errors.Is(err, fs.ErrExist):
 			continue
 		case linkUnsupported(err):
-			return false, 0, "", renameInPlace(tmp, target, tmpInfo)
+			return false, 0, "", "Writing", renameInPlace(tmp, target, tmpInfo)
 		default:
-			return false, 0, "", err
+			return false, 0, "", "Writing", err
 		}
 	}
-	return false, 0, fmt.Sprintf("%s exists: set overwrite to replace it.", local), nil
+	return false, 0, fmt.Sprintf("%s exists: set overwrite to replace it.", local), "", nil
 }
 
 // renameInPlace renames tmp, looked at as tmpInfo, over target, both full paths, a rename failing

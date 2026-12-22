@@ -1259,7 +1259,7 @@ func TestDownloadFile(t *testing.T) {
 	}
 	// under a file: refused before any request too, rather than once ratd answered
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "new/dir/app.bin/x.bin"}, true,
-		"Writing new/dir/app.bin/x.bin failed: not a directory.")
+		"Looking at new/dir/app.bin/x.bin failed: not a directory.")
 	if tt.fake.count() != requests {
 		t.Error("expected a path under a file refused before any request")
 	}
@@ -1481,6 +1481,46 @@ func TestDownloadFileReadOnlyDenied(t *testing.T) {
 	expectNoTemporary(t, tt.local)
 }
 
+// TestDownloadFileLookFailedAtPlacing guards a download whose destination can not be looked at as
+// its copy, complete, is put in place: it is told the look that failed and the reason the system
+// gave, never a write of that name. Nothing was written there — the bytes are in a temporary file
+// of their own, the name holds nothing, and the very same call may still land there — and the file
+// found where the directory was is left as it is.
+//
+// The two the look sits between are driven here: this file system holds no placeholder, as FAT
+// does, so the name is free when the copy is placed, and the link under it says the name is taken,
+// which is what has the destination looked at to tell what took it. That look is the one failing,
+// its directory having become a file in between.
+func TestDownloadFileLookFailedAtPlacing(t *testing.T) {
+	// set before rat starts, and restored once it stopped (cleanups run in reverse order)
+	symlink, link := symlinkLocal, linkLocal
+	t.Cleanup(func() { symlinkLocal, linkLocal = symlink, link })
+	symlinkLocal = func(oldname, newname string) error {
+		return &os.LinkError{Op: "symlink", Old: oldname, New: newname, Err: errors.ErrUnsupported}
+	}
+	tt := startTransfers(t)
+	box := filepath.Join(tt.local, "box")
+	if err := os.Mkdir(box, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkLocal = func(oldname, newname string) error {
+		// the temporary file goes with the directory, which place looked at before the link: what
+		// the next look meets is a file where it expects a directory
+		if err := os.RemoveAll(box); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(box, []byte("in the way"), 0o644); err != nil {
+			t.Error(err)
+		}
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: fs.ErrExist}
+	}
+	remote := filepath.Join(tt.remote, "app.bin")
+	randomFile(t, remote, 1<<10, 0o644)
+	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": "box/x.bin"}, true,
+		"Looking at box/x.bin failed: not a directory.")
+	expectContent(t, box, []byte("in the way"), 0o644&^umask())
+}
+
 // TestDownloadFileNameTooLong guards a download to a name longer than any file system takes,
 // though its temporary file, named to fit, could take the bytes: refused before any byte is
 // written, in the transfers directory before any request, and under a directory to create once
@@ -1499,14 +1539,14 @@ func TestDownloadFileNameTooLong(t *testing.T) {
 	tt.fake.set(func(f *fakeTransfers) { f.stall = stall })
 	name := strings.Repeat("a", 300)
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": name}, true,
-		"Writing "+name+" failed: file name too long.")
+		"Looking at "+name+" failed: file name too long.")
 	if n := tt.fake.count(); n != 0 {
 		t.Errorf("a name too long in the transfers directory: expected no request, %d were made", n)
 	}
 	under := filepath.Join("new", name)
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": under}, true,
-		"Writing "+under+" failed: file name too long. Missing directories created in "+tt.local+": new. Check the "+
-			"path if you did not mean them.")
+		"Looking at "+under+" failed: file name too long. Missing directories created in "+tt.local+": new. Check "+
+			"the path if you did not mean them.")
 	// a directory to create too long, under one created before it
 	dir := filepath.Join("made", name, "f.bin")
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": dir}, true,
@@ -1518,7 +1558,7 @@ func TestDownloadFileNameTooLong(t *testing.T) {
 	})
 	other := filepath.Join("meanwhile", name)
 	tt.expect(t, downloadTool, map[string]any{"remote_path": remote, "local_path": other}, true,
-		"Writing "+other+" failed: file name too long.")
+		"Looking at "+other+" failed: file name too long.")
 	expectNoTemporary(t, tt.local)
 }
 
