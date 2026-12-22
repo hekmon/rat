@@ -672,13 +672,18 @@ transfer. In the harness, with its client directory:
   any file just written; run `sync` where it matters. A rat or a ratd killed during a transfer
   (`SIGKILL`, a crash) leaves its temporary file behind, which can be removed; a rat killed leaves
   as well, at the destination of every download that was under way, what it held there: a symbolic
-  link naming itself where the destination was a free name, which can be removed too, and which only
-  a kill leaves — a transfer cut, refused or canceled releases it; where the download was replacing
-  a file, that file, as it was. While a download to a free name runs, its destination carries that
-  link rather than being free, which anything on the machine of the harness sees (a program, a human,
-  a command the agent started), and where the other end of the download is a pipe nothing bounds how
-  long that lasts. One exception, asked for: `upload_file` with `in_place` and `overwrite` writes
-  into the file it replaces, keeping its
+  link naming itself where the destination was a free name, which can be removed too — a transfer
+  cut, refused or canceled releases it, unless rat could not see what is at that name, a live rat
+  then leaving the link there as a kill does; where the download was replacing a file, that file, as
+  it was. While a download to a free name runs, its destination carries that link rather than being
+  free, which anything on the machine of the harness sees (a program, a human, a command the agent
+  started), and where the other end of the download is a pipe nothing bounds how long that lasts. A
+  file put at that name in the instant rat takes it is held as the link rat made: the download
+  renames its copy over that file and tells the agent it created one, and a download ending any
+  other way deletes it. Linux tells rat's own link from such a file, unless rat could not hold the
+  link open; macOS and Windows do not, and where that file is the link of a second rat sharing the
+  directory both downloads write one name and one copy is lost. One exception, asked for:
+  `upload_file` with `in_place` and `overwrite` writes into the file it replaces, keeping its
   hard links, owner and extended attributes, where its directory may refuse a new file (a file of
   the user of ratd in a directory of root), and needing no room for a second copy (a large file on
   a disk short of room); a transfer cut or canceled then leaves it partly written, which the agent
@@ -718,8 +723,10 @@ transfer. In the harness, with its client directory:
   command reads it (a `tar` on one side into a `tar` on the other, a dump into a restore). Nothing
   is stored in between, and nothing enters the context of the model. rat and ratd make their pipe
   where nothing exists, with mode 0600, refusing a path where anything is and touching nothing
-  there; rat makes its own within the transfers directory, as any local path. They never start a
-  command, nor stop one. A portal stays open until its stream ended or the agent closes it
+  there; rat makes its own within the transfers directory, as any local path. A file put at that
+  path in the instant the pipe is made is taken for the pipe all the same, on every machine: the
+  portal opens it, writes into it or reads from it, and deletes it when it closes. They never start
+  a command, nor stop one. A portal stays open until its stream ended or the agent closes it
   (`cancel`): rat and ratd, stopping, close their side and delete their pipe, but a portal left
   open on ratd by a rat that stopped may stay there until closed, or until ratd stops. A command
   reading the pipe of a rat that stops (the harness quitting) gets the end of its input, and takes a
