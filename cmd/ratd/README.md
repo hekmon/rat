@@ -1171,9 +1171,9 @@ Q23 are of that kind), and no code.
 - **P2. Ready is told from the fact.** "Ready" is answered once every pipe exists, every file end
   was checked as a transfer checks it before its first byte (L9), and ratd answered that its side
   is ready. Nothing has flowed, and the call returns then, without waiting for a command. An
-  opening that fails leaves nothing on either side, or says what it could not remove: the side
-  whose pipe was made and whose removal of it failed names that path in its refusal, with the
-  reason the system gave, and nothing removes what is there later (Q9).
+  opening that fails leaves nothing on either side, or, where it could not take hold of the pipe it
+  made, says what it could not remove: the side whose removal of it failed names that path in its
+  refusal, with the reason the system gave, and nothing removes what is there later (Q9).
 - **P3. One stream, as given.** A portal carries one stream. What reaches its destination is what
   its source gave, in order, nothing added: all of it when told done, its beginning otherwise.
 - **P4. It closes by itself when its source ended.** A source file sent whole, or a source pipe
@@ -1257,11 +1257,10 @@ aside, which tells that ratd's side is not known.
   left exactly as it was, and nothing at all on a file system that holds no such link. A live one
   leaves a pipe too, where an opening made it, could not take hold of it, and could not remove it
   either: that one is told, in the answer of the opening and in the log of the side that made it
-  (P2), and it is the only pipe either of them leaves while running. A pipe and a link left either
-  way are refused at their path as anything else is (P1), and removed by hand: neither rat nor ratd
-  deletes a pipe or a link it did not make, but for the one name a pipe nothing names is removed by,
-  the look that would have named it having failed — and nothing on disk tells one it left from one
-  of the user's own.
+  (P2). A pipe and a link left either way are refused at their path as anything else is (P1), and
+  removed by hand: neither rat nor ratd deletes a pipe or a link it did not make, but for the one
+  name a pipe nothing names is removed by, the look that would have named it having failed — and
+  nothing on disk tells one it left from one of the user's own.
 - **Q10. Windows** (rat only): no local pipe. `local_pipe` is refused there, `remote_pipe` works.
 - **Q11. File systems without pipes** (FAT, some network ones) refuse a portal, as the system
   tells it.
