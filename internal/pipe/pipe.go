@@ -566,32 +566,30 @@ func (o *Other) Close() {
 // Remove deletes p, if its path still names the pipe Make took as made: another file put there is
 // not p's to delete. Where Make took nothing as made, its look of the path having failed too
 // (NotHeld.Look), the pipe is deleted by its name, nothing else reaching it and nothing removing it
-// later: one unlink of that name, whatever it holds by then — the pipe made, or what took its name
-// since. It deletes nothing where the mkfifo is what failed: nothing was made, and the name is left
-// with whatever is at it. What took the name inside the one call Make leaves open is what it took
-// as made, and is deleted here as the pipe itself. It returns the error of the removal, none if the
-// pipe was already gone: where it returns one, what is at that path is nobody's to know and the
-// caller tells it (LeftText).
+// later: that one name, whatever it holds by then — the pipe made, or what took its name since. It
+// deletes nothing where the mkfifo is what failed: nothing was made, and the name is left with
+// whatever is at it. What took the name inside the one call Make leaves open is what it took as
+// made, and is met here as the pipe itself. It returns the error of the removal, none if the pipe
+// was already gone: where it returns one, what is at that path is nobody's to know and the caller
+// tells it (LeftText).
 func (p *Pipe) Remove() error {
 	if !p.atPath {
 		return nil
 	}
-	if p.made == nil {
-		// Nothing but the name reaches the pipe: one unlink of it, never os.Remove, whose rmdir
-		// after a failed unlink deletes an empty directory someone put at the name without an
-		// error at all, where the unlink refuses it (measured on macOS: EPERM from the unlink,
-		// and ENOTEMPTY from os.Remove of a directory holding a file, which is rmdir's own errno).
-		if err := unix.Unlink(p.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return &fs.PathError{Op: "unlink", Path: p.path, Err: err}
+	if p.made != nil {
+		info, err := os.Lstat(p.path)
+		if err != nil || !os.SameFile(info, p.made) {
+			return nil
 		}
-		return nil
 	}
-	info, err := os.Lstat(p.path)
-	if err != nil || !os.SameFile(info, p.made) {
-		return nil
-	}
-	if err := os.Remove(p.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	// One unlink of the name, whichever of the two reached it, and never os.Remove, whose rmdir
+	// after a failed unlink deletes an empty directory someone put at the name without an error at
+	// all (measured on macOS: EPERM from the unlink, and ENOTEMPTY from os.Remove of a directory
+	// holding a file, which is rmdir's own errno). A directory at the name is what a hand or a
+	// command made, here as much as where nothing names the pipe — the one the hold named is one
+	// of those — so deleting it is refused rather than done without a word.
+	if err := unix.Unlink(p.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return &fs.PathError{Op: "unlink", Path: p.path, Err: err}
 	}
 	return nil
 }

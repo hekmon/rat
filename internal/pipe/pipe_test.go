@@ -424,6 +424,50 @@ func TestRemoveByNameReachesWhatHoldsTheName(t *testing.T) {
 	}
 }
 
+// TestRemoveByIdentityUnlinksWhatItNamed guards the other branch of the removal: where the pipe
+// made is named, it is deleted by one unlink of its path as well, never by os.Remove. What the hold
+// names is not always the pipe — a directory put at the name in the one call Make leaves open is
+// named as made and met by the removal, exactly as the pipe is — and an unlink refuses a directory
+// where os.Remove's rmdir deletes an empty one with no error at all. The ordinary pipe below says
+// the branch still clears the path it is there to clear.
+func TestRemoveByIdentityUnlinksWhatItNamed(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		// making is the seam, leaving at the name what the hold then names as made
+		making func(t *testing.T, path string)
+		gone   bool
+	}{
+		{"the pipe made, held and removed", func(*testing.T, string) {}, true},
+		{"an empty directory at the name, named as made", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Error(err)
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Error(err)
+			}
+		}, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "out.pipe")
+			Making = func(made string) { tc.making(t, made) }
+			t.Cleanup(func() { Making = func(string) {} })
+			p := New(path, PumpReads)
+			if err := p.Make(); err != nil || p.Made() == nil {
+				t.Fatalf("expected what the hold named taken as made, got %v, %v", err, p.Made())
+			}
+			t.Cleanup(p.Unpin)
+			err := p.Remove()
+			info, lookErr := os.Lstat(path)
+			switch {
+			case tc.gone && (err != nil || !errors.Is(lookErr, fs.ErrNotExist)):
+				t.Errorf("expected the name cleared, got %v, and %v at it", err, lookErr)
+			case !tc.gone && (err == nil || lookErr != nil || !info.IsDir()):
+				t.Errorf("expected the removal refused and the directory kept, got %v, and %v at it", err, lookErr)
+			}
+		})
+	}
+}
+
 // TestRemoveLeavesTheNameAMkfifoNeverTook guards the name of a pipe that was never made: a mkfifo
 // failing leaves nothing to remove, and what is at that name is someone else's (P1), whatever the
 // caller then does with the failure.
