@@ -282,6 +282,9 @@ func TestMakeTellsThePipeItCouldNotName(t *testing.T) {
 	t.Cleanup(func() { Making = func(string) {} })
 	err := p.Make()
 	if reaches {
+		// the branch named: this test asserts either state and skips neither, so a verbose run
+		// says which one it reached by this line alone
+		t.Log("the mode of the directory denied nothing: the look taken in the seam reached the pipe")
 		allow()
 		if err != nil || p.Made() == nil {
 			t.Fatalf("expected the pipe made and held, every mode being open to this run, got %v, %v", err, p.Made())
@@ -292,6 +295,7 @@ func TestMakeTellsThePipeItCouldNotName(t *testing.T) {
 		}
 		return
 	}
+	t.Log("the mode of the directory denied the look taken in the seam: nothing could name the pipe")
 	// the removal is attempted where the caller attempts it, the directory still denying it
 	removed := p.Remove()
 	// the mode first: a look of the path, a second mkfifo at it and the cleanup of the directory

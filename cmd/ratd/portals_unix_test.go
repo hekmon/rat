@@ -86,12 +86,16 @@ func TestPortalPipeLeftIsTold(t *testing.T) {
 	// needs it, and a second opening at that path would answer EACCES rather than "exists" without it
 	allow()
 	if reaches.Load() {
+		// the branch named: this test asserts either state and skips neither, so a verbose run
+		// says which one it reached by this line alone
+		t.Log("the mode of the directory denied nothing: the look taken in the seam reached the pipe")
 		if resp.StatusCode != http.StatusOK || pt.portalAt(path) == nil {
 			t.Fatalf("expected the portal open, every mode being open to this run, got %s", resp.Status)
 		}
 		cancel()
 		return
 	}
+	t.Log("the mode of the directory denied the look taken in the seam: nothing could name the pipe")
 	body, err := readBody(t, resp.Body)
 	if err != nil {
 		t.Fatal(err)

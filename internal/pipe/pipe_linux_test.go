@@ -81,6 +81,9 @@ func TestRemoveTellsThePipeItNamedAndCouldNotDelete(t *testing.T) {
 		t.Error("expected the pipe the look named taken as made")
 	}
 	if removed == nil {
+		// the branch named: this test asserts either state and skips neither, so a verbose run
+		// says which one it reached by this line alone
+		t.Log("the mode of the directory denied nothing: the unlink of the pipe cleared its path")
 		// the run reaches the pipe whatever the mode says, so the removal cleared the path: there
 		// is nothing left to tell, and this reaches none of the above
 		if info, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
@@ -88,6 +91,7 @@ func TestRemoveTellsThePipeItNamedAndCouldNotDelete(t *testing.T) {
 		}
 		return
 	}
+	t.Log("the mode of the directory denied the unlink of the pipe: it is still at its path")
 	if text := LeftText(path, removed); text != "Removing the pipe made at "+path+" failed: permission denied. "+
 		"Nothing removes it later: whatever is at that path is removed by hand." {
 		t.Errorf("the sentence of a removal that did not clear the path: %q", text)
