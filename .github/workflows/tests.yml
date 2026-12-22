@@ -151,11 +151,14 @@ jobs:
       # The pipes of internal/pipe need nothing of the image, and the one test of ratd taken here
       # neither: it serves a portal and never starts a terminal, so no tmux is installed. The rest
       # of ratd's tests are not run as uid 0: the containers above run them as a user of their own.
+      # Verbose, where the jobs running the whole suite are not: these few tests do not drown a
+      # reader, and the log is then the only trace this job leaves of what it ran — the tests it
+      # went through, named — where two bare PASS lines leave nothing but an exit status.
       - name: Test
         run: |
           docker run --rm --cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH \
             -v "$RUNNER_TEMP/tests:/tests:ro" debian:bookworm sh -c '
               status=0
-              /tests/pipe.test -test.count=1 || status=1
-              /tests/ratd.test -test.count=1 -test.run TestPortalPipeLeftIsTold || status=1
+              /tests/pipe.test -test.v -test.count=1 || status=1
+              /tests/ratd.test -test.v -test.count=1 -test.run TestPortalPipeLeftIsTold || status=1
               exit "$status"'
