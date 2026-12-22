@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"io/fs"
 	"net/http"
 	"os"
@@ -10,17 +11,50 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/hekmon/rat/connect"
 	"github.com/hekmon/rat/internal/pipe"
+	"golang.org/x/sys/unix"
 )
+
+// TestPortalExistsNamesAPipeLeftBehind guards that the refusal of an opening at a path where
+// something already is names every cause of a pipe being there, and not one. A pipe an opening
+// could not remove sits at its path with no portal open on it — the opening gave its claim back
+// before refusing — so an agent told of nothing but "the pipe of a portal still open, close it with
+// cancel" would call a tool that reaches nothing. The sentence names that pipe too, and that a hand
+// is what removes it. A FIFO put there is the same state for the opening whatever left it, which is
+// why this needs neither the seam nor a privilege of its own.
+func TestPortalExistsNamesAPipeLeftBehind(t *testing.T) {
+	pt := startPortals(t)
+	left := filepath.Join(pt.home, "left.pipe")
+	if err := unix.Mkfifo(left, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := newDownload(t, pt.r.addr, left)
+	req.Header.Set(connect.HeaderPipe, "true")
+	// bounded: an opening that is not refused waits for a command
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, body, err := sendTransfer(pt.alice, req.WithContext(ctx))
+	expectRefused(t, "a pipe at the path", resp, body, err, http.StatusConflict,
+		left+" exists: a portal makes its pipe itself, at a path where nothing is. If it is the pipe of a portal "+
+			"still open, close it with cancel. A pipe an opening could not remove is left behind too, and removed "+
+			"by hand.")
+	if info, err := os.Lstat(left); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("expected the pipe kept, ratd touching nothing there, got %v, %v", info, err)
+	}
+}
 
 // TestPortalPipeLeftIsTold guards the one pipe a running ratd leaves on disk: the directory of the
 // pipe loses every bit at the instant between the mkfifo and the hold, so ratd can neither hold the
 // pipe it made, nor look at it to name it, nor remove it by its name — and what it could not remove
 // is told, in the refusal the agent reads, with the path and the reason, and once in the journal,
-// with what each step failed with. No portal is held at that path. Where the look taken in the seam
-// reaches the pipe all the same the chmod denies nothing: the hold succeeds, the opening succeeds,
-// and there is nothing left to tell, which is asserted instead.
+// with what each step failed with. The refusal tells the making of the pipe failing, the mkfifo
+// having written that path, and never a path that could not be written. No portal is held at that
+// path. Where the look taken in the seam reaches the pipe all the same the chmod denies nothing:
+// the hold succeeds, the opening succeeds, and there is nothing left to tell, which is asserted
+// instead.
 func TestPortalPipeLeftIsTold(t *testing.T) {
 	pt := startPortals(t)
 	held := filepath.Join(pt.home, "held")
@@ -62,10 +96,14 @@ func TestPortalPipeLeftIsTold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	left := "Removing the pipe made at " + path + " failed: permission denied. Nothing removes it later: whatever " +
-		"is at that path is removed by hand."
-	if resp.StatusCode == http.StatusOK || !strings.Contains(string(body), left) {
-		t.Errorf("expected the opening refused telling %q, got %s: %q", left, resp.Status, body)
+	// The whole refusal, both halves of it: the mkfifo wrote the path, so what failed is told as
+	// the making of the pipe failing, with the reason the system gave, and never as a path ratd
+	// could not write — a pipe it has just written sits there — and what the removal could not
+	// clear is told after it.
+	refusal := "Making the pipe " + path + " failed: permission denied. Removing the pipe made at " + path +
+		" failed: permission denied. Nothing removes it later: whatever is at that path is removed by hand."
+	if resp.StatusCode == http.StatusOK || strings.TrimSpace(string(body)) != refusal {
+		t.Errorf("expected the opening refused telling %q, got %s: %q", refusal, resp.Status, body)
 	}
 	warnings := 0
 	for line := range strings.SplitSeq(pt.r.logs.String(), "\n") {

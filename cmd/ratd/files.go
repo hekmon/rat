@@ -401,7 +401,7 @@ func (d *daemon) fileFailure(err error, what string, how access, partial bool) r
 		r.text = fmt.Sprintf("Permission denied: %s can not be %s by %s, the user the terminals run as.",
 			pathErr.Path, verb, d.user)
 	case errors.As(err, &pathErr):
-		r.text = fmt.Sprintf("%s failed: %s.", what, pathErr.Err)
+		r.text = failureText(what, pathErr.Err)
 	default:
 		r.text, r.level = fmt.Sprintf("%s failed: internal error, logged.", what), slog.LevelWarn
 	}
@@ -409,4 +409,12 @@ func (d *daemon) fileFailure(err error, what string, how access, partial bool) r
 		r.text += " The file may be partial: write it again once fixed."
 	}
 	return r
+}
+
+// failureText tells what failing with reason, the reason the system gave as it gave it. What
+// fileFailure answers for every failure of a path but a denied permission, which it tells of the
+// path instead — and what the opening of a portal answers for the pipe its mkfifo made, where that
+// other sentence would say a path can not be written after writing it (see openPortal).
+func failureText(what string, reason error) string {
+	return fmt.Sprintf("%s failed: %s.", what, reason)
 }

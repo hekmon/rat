@@ -331,8 +331,11 @@ func readingCommandText(p *pipe.Pipe, end pipe.End) string {
 //   - The pipe is made first (P1), where nothing may be, refused otherwise with nothing touched; only
 //     then is ratd asked, the stream upload sending the bits of the pipe (P7: 0600, minus the umask
 //     of ratd for a new file) and the options of the remote file as asked. Its refusal, ratd not
-//     reached, or a cancel or rat stopping before its go-ahead, removes the pipe made: an opening
-//     that fails leaves nothing (P2).
+//     reached, or a cancel or rat stopping before its go-ahead, removes the pipe made: nothing is
+//     left where that removal cleared the path (P2), and the pipe stays where the removal failed
+//     as well — a parent directory that kept its search bit and lost its write bit refuses the
+//     unlink — the warning of removePipe naming it then, as it names every removal of a pipe that
+//     fails.
 //   - ratd went ahead: the job is ready (see await), and only then does the pump wait in the open of
 //     its end for a command: nothing of the pipe is opened before (How a portal waits). It copies
 //     what the command writes into the body of the upload, through an io.Pipe, the bytes counted
@@ -777,8 +780,9 @@ func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
 // this rat holding or reading that file is named, so that the agent knows which of its own calls to
 // cancel, and nothing tells it to remove by hand what may be its own live pipe or the file its own
 // upload is sending. Where nothing of this rat is there — a file of the user's, a pipe a killed rat
-// left — the sentence says what rat did and did not do, with the name the directory holds for the
-// file when the call gave another.
+// left, a pipe an opening of a live one made and could not remove (see makePipe) — the sentence
+// says what rat did and did not do, with the name the directory holds for the file when the call
+// gave another.
 func (t *transfers) pipeExistsText(j *job) string {
 	local := j.request.local
 	spelling := ""
@@ -791,7 +795,8 @@ func (t *transfers) pipeExistsText(j *job) string {
 		}
 	}
 	return spelling + fmt.Sprintf("%s exists: rat makes the pipe of a portal itself, at a path where nothing is, and "+
-		"touched nothing there. A pipe left there by a rat that was killed is removed by hand.", local)
+		"touched nothing there. A pipe left there by a rat that was killed is removed by hand. A pipe an opening "+
+		"could not remove is left behind too, and removed by hand.", local)
 }
 
 // removePipe deletes p, if its path still names it, or by its name alone where nothing names what

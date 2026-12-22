@@ -477,8 +477,14 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 	// here on every file system.
 	if err := p.pipe.Make(); err != nil {
 		if errors.Is(err, fs.ErrExist) {
+			// Two causes of something at that path are the portals' own, and the sentence names
+			// both: the pipe of a portal still open, which cancel closes, and the pipe an opening
+			// made and could not remove, which cancel reaches not at all — the opening that left it
+			// gave its claim back before refusing (failed), so no portal of this ratd holds that
+			// path — and which a hand alone removes (Q9).
 			r := result{err: err, attrs: attrs, text: fmt.Sprintf("%s exists: a portal makes its pipe itself, at a "+
-				"path where nothing is. If it is the pipe of a portal still open, close it with cancel.", path)}
+				"path where nothing is. If it is the pipe of a portal still open, close it with cancel. A pipe an "+
+				"opening could not remove is left behind too, and removed by hand.", path)}
 			// One look at what is there, which only a refusal pays for: the pipe of a portal still
 			// open, which the registry names along with the path to close — a true sentence where
 			// this one only says something exists — or, without a claim of this ratd, the name the
@@ -492,13 +498,24 @@ func (d *daemon) openPortal(w http.ResponseWriter, req *http.Request, way direct
 			}
 			return failed(http.StatusConflict, r)
 		}
-		// Anything else: the pipe was made and taking hold of it is what failed (no descriptor
-		// left), so the pipe made is removed — by what the look of it named, or by its name alone
-		// where that look failed too — and the reason of the system told. Removing is nothing where
-		// nothing was made. A removal that did not clear the path is told with it: nothing of ratd
-		// removes what is left there later, so the agent holding the path is told to have it
-		// removed (P2).
-		r := d.fileFailure(err, "Making the pipe "+path, written, false)
+		// Anything else: either the mkfifo failed, nothing made, or the pipe was made and taking
+		// hold of it is what failed (pipe.NotHeld: no descriptor left, a directory that stopped
+		// allowing what it allowed an instant before), so the pipe made is removed — by what the
+		// look of it named, or by its name alone where that look failed too — and the reason of the
+		// system told. Removing is nothing where nothing was made. A removal that did not clear the
+		// path is told with it: nothing of ratd removes what is left there later, so the agent
+		// holding the path is told to have it removed (P2).
+		what := "Making the pipe " + path
+		r := d.fileFailure(err, what, written, false)
+		// The mkfifo of a NotHeld wrote the path, so the permission sentence fileFailure gives a
+		// path it could not write is false of it: a pipe is there, and ratd made it. The hold being
+		// refused is told as the making of the pipe failing instead, with the reason the system
+		// gave, as every other failure of it is told (failureText).
+		var notHeld *pipe.NotHeld
+		var hold *fs.PathError
+		if errors.As(err, &notHeld) && errors.As(notHeld.Hold, &hold) {
+			r.text = failureText(what, hold.Err)
+		}
 		if left := d.removePipe(p, err); left != nil {
 			r.text += " " + pipe.LeftText(path, left)
 		}

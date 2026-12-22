@@ -340,7 +340,8 @@ func TestRealRatdUploadFromPipeRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	exists := " exists: rat makes the pipe of a portal itself, at a path where nothing is, and touched nothing " +
-		"there. A pipe left there by a rat that was killed is removed by hand."
+		"there. A pipe left there by a rat that was killed is removed by hand. A pipe an opening could not remove " +
+		"is left behind too, and removed by hand."
 	other := filepath.Join(tt.remote, "other.bin")
 	for _, tc := range []struct {
 		what, local string

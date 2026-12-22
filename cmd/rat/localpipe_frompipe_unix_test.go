@@ -167,7 +167,8 @@ func TestRealRatdPipeFromPipeRefused(t *testing.T) {
 	}{
 		{"a file at the local path", map[string]any{"remote_path": remote, "local_path": "file.bin", "remote_pipe": true,
 			"local_pipe": true}, "file.bin exists: rat makes the pipe of a portal itself, at a path where nothing is, " +
-			"and touched nothing there. A pipe left there by a rat that was killed is removed by hand."},
+			"and touched nothing there. A pipe left there by a rat that was killed is removed by hand. A pipe an " +
+			"opening could not remove is left behind too, and removed by hand."},
 		{"overwrite", pipeFromPipeArgs(remote, map[string]any{"overwrite": true}), "overwrite means nothing with " +
 			"local_pipe: rat makes the pipe at local_path, where nothing may exist. Call download_file again without it."},
 		{"its directory missing", map[string]any{"remote_path": remote, "local_path": "missing/out.pipe",
