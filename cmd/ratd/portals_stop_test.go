@@ -44,7 +44,7 @@ func TestPortalUploadStopNotDone(t *testing.T) {
 			switch {
 			case err != nil:
 				// cut by the stop
-			case told != stoppingText(path):
+			case told != stoppingText(path, nil):
 				t.Errorf("expected the answer cut, or ended telling the stop, got it ended with Rat-Error %q", told)
 			}
 			pt.r.d.portals.release()
@@ -120,7 +120,7 @@ func TestPortalUploadStopTold(t *testing.T) {
 				t.Errorf("expected the portal ended by the stop, got %v", r.err)
 			}
 			told := connect.DecodeError(w.Result().Trailer.Get(connect.HeaderError))
-			if want := stoppingText(path); told != want {
+			if want := stoppingText(path, nil); told != want {
 				t.Errorf("expected Rat-Error %q, got %q", want, told)
 			}
 		})

@@ -994,8 +994,13 @@ func TestLocalPipeLeftIsTold(t *testing.T) {
 // reaches that pipe twice, leaving the pump and ending the job, and what was left is told once in
 // the log — one warning and not two, naming the path and the reason the system gave — where nothing
 // was told at all before: no refusal carries this state, the opening having succeeded. The pipe is
-// still at its path. Where the privilege of the run deletes in that directory all the same, the
-// removal clears the path and there is nothing to tell, which is asserted instead.
+// still at its path.
+//
+// The outcome of the job tells it too, and says no pipe deleted: the sentence a pipe nothing could
+// name is told by, word for word, once in that answer however many removals its ending made. Where
+// the privilege of the run deletes in that directory all the same, the removals clear the path and
+// there is nothing to tell: the answer then says the pipe deleted and says nothing of a removal,
+// which is asserted instead.
 func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
 	tt := startTransfers(t)
 	held := filepath.Join(tt.local, "held")
@@ -1039,7 +1044,8 @@ func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
 	// the cancel leaves the pump of the portal and then ends the job, each removing that pipe: the
 	// second call of the pair is the one G1's clearing makes a no-op
 	args["cancel"] = true
-	tt.call(t, downloadTool, args)
+	// the outcome of the job, which the cancel waits for and answers with
+	text, _ := tt.call(t, downloadTool, args)
 	// the mode back before anything else: a look of the path, the cleanup of the directory and a
 	// second portal at that path all need it
 	allow()
@@ -1066,9 +1072,23 @@ func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
 		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("expected the name of the pipe cleared, got %v", err)
 		}
+		if !strings.Contains(text, "the pipe is deleted") || strings.Contains(text, "Removing the pipe made at") {
+			t.Errorf("expected the job to tell the pipe deleted, the removals having cleared its path, got %q", text)
+		}
 		return
 	}
 	t.Logf("the mode of the directory denied the unlink of a name it holds: %s", reason)
+	// the sentence of a removal that did not clear the path, from the reason this run was given
+	// itself, naming the pipe as the call did: the path, that the removal failed, the reason, and
+	// the hand that deals with whatever is there
+	left := pipe.LeftText("held/out.pipe", errors.New(reason))
+	if n := strings.Count(text, left); n != 1 {
+		t.Errorf("expected the outcome of the job to carry %q once, the same pipe reached twice, got it %d times: %q",
+			left, n, text)
+	}
+	if strings.Contains(text, "pipe is deleted") {
+		t.Errorf("expected the outcome of the job to say no pipe deleted, its removal having left one, got %q", text)
+	}
 	if warnings != 1 {
 		t.Errorf("expected one warning for the pipe the cancel could not delete, the same pipe reached twice, got "+
 			"%d:\n%s", warnings, tt.rat.logs)

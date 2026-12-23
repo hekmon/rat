@@ -60,28 +60,43 @@ func (t *transfers) pumpOpens(p *pipe.Pipe) {
 //
 // ctx is the context of the job, which a cancel and rat stopping end; it is also the context of the
 // request to ratd, whose body a read then stops waiting for.
-func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bool, bool) {
+func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (text string, isError, canceled bool) {
 	q := j.request
 	p := pipe.New(t.fullPath(q.local), pipe.PumpWrites)
 	if refused := t.makePipe(j, p); refused != "" {
 		return refused, true, false
 	}
 	defer p.Unpin()
+	// left is why the removal of the pipe did not clear its path, nil where it did: every ending
+	// below tells its own text without saying the pipe deleted where it was not, and what was left
+	// is told once at the end of whichever of them answered — the path, the reason the system gave,
+	// and that a hand is what deals with whatever is there. It is appended here rather than in each
+	// of those endings, which are a dozen: one answer, one telling, whichever wrote it.
+	var left error
+	defer func() {
+		if left != nil {
+			text += " " + pipe.LeftText(q.local, left)
+		}
+	}()
 	at := t.at(q)
 	download, err := connect.StartDownload(ctx, at.peer.client, at.peer.address, q.remote,
 		connect.DownloadOptions{Pipe: q.remotePipe})
 	if err != nil {
-		t.removePipe(p, nil)
+		left = t.removePipe(p, nil)
 		if q.remotePipe {
-			return t.pipeFromPipeOpeningText(j, err)
+			return t.pipeFromPipeOpeningText(j, err, left)
+		}
+		deleted, made := "is deleted", "is deleted: nothing is left"
+		if left != nil {
+			deleted, made = "could not be deleted", "could not be deleted"
 		}
 		if ctx.Err() != nil && j.cancelWasAsked() {
 			// nothing is held on ratd's side for a file: the request cut is the whole close
-			return fmt.Sprintf("Closed the portal from %s to %s before ratd answered its opening: the pipe is "+
-				"deleted. No command had opened it.", q.remote, q.local), false, true
+			return fmt.Sprintf("Closed the portal from %s to %s before ratd answered its opening: the pipe "+
+				"%s. No command had opened it.", q.remote, q.local, deleted), false, true
 		}
-		text, isError, canceled := t.failureText(j, err)
-		return text + fmt.Sprintf(" The pipe made at %s is deleted: nothing is left.", q.local), isError, canceled
+		opening, isError, canceled := t.failureText(j, err)
+		return opening + fmt.Sprintf(" The pipe made at %s %s.", q.local, made), isError, canceled
 	}
 	defer download.Close()
 	j.size.Store(download.Size)
@@ -113,10 +128,18 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 	select {
 	case end = <-ended:
 	case <-ctx.Done():
-		end, reached = t.leavePipe(p, ended)
+		end, reached, left = t.leavePipe(p, ended)
 	}
 	// P9: the name first, whatever the end (left by leavePipe already, or not the pipe made)
-	t.removePipe(p, nil)
+	if err := t.removePipe(p, nil); err != nil {
+		// the second call of a pair answers nothing (see pipe.Pipe.Remove), so this is the removal
+		// that ran, whichever of the two it was
+		left = err
+	}
+	deleted := "is deleted"
+	if left != nil {
+		deleted = "could not be deleted"
+	}
 	j.moving()
 	closeEnd := func() {
 		if reached && end.File != nil {
@@ -124,19 +147,19 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 		}
 	}
 	if q.remotePipe {
-		return t.endPipeFromPipe(ctx, j, p, end, reached, closeEnd, closed)
+		return t.endPipeFromPipe(ctx, j, p, end, reached, left, closeEnd, closed)
 	}
 	switch {
 	case ctx.Err() != nil && (!reached || end.Left || end.LinkErr != nil):
 		// closed: a cancel, or rat stopping; a read of the body failing then is the cut of ctx
 		closeEnd()
-		return closedPipeText(j, p, ""), false, true
+		return closedPipeText(j, p, "", left), false, true
 	case end.LinkErr != nil:
 		cause := brokenCause(end.LinkErr)
 		j.brokenText = fmt.Sprintf("The portal from %s to %s is broken after %s of %s were written into the pipe. "+
-			"%s The pipe is deleted, but a command reading it still waits, having seen no end of its input: stop it "+
+			"%s The pipe %s, but a command reading it still waits, having seen no end of its input: stop it "+
 			"in its shell, then call %s again with cancel to close the portal.", q.remote, q.local,
-			sizeText(p.Moved()), sizeText(download.Size), cause, q.tool)
+			sizeText(p.Moved()), sizeText(download.Size), cause, deleted, q.tool)
 		broken := []any{"direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
 			"error", end.LinkErr}
 		if q.server != "" {
@@ -148,7 +171,7 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 		// P5: the job holds the end open, the command seeing no end, until a cancel or rat stopping
 		<-ctx.Done()
 		closeEnd()
-		return closedPipeText(j, p, cause), false, true
+		return closedPipeText(j, p, cause, left), false, true
 	case end.NotMade:
 		closeEnd()
 		return fmt.Sprintf("%s is no longer the pipe of the portal: something took its place before a command opened "+
@@ -156,30 +179,37 @@ func (t *transfers) runDownloadIntoPipe(ctx context.Context, j *job) (string, bo
 	case errors.Is(end.PipeErr, syscall.EPIPE):
 		closeEnd()
 		return fmt.Sprintf("The command reading %s left before the end of the stream, after %s of %s were written into "+
-			"the pipe: read why in its shell. The pipe is deleted.", q.local, sizeText(p.Moved()),
-			sizeText(download.Size)), true, false
+			"the pipe: read why in its shell. The pipe %s.", q.local, sizeText(p.Moved()),
+			sizeText(download.Size), deleted), true, false
 	case end.PipeErr != nil:
 		closeEnd()
-		text := t.localFailure(end.PipeErr, "Writing the pipe", q.local) + " The pipe is deleted."
+		failed := t.localFailure(end.PipeErr, "Writing the pipe", q.local) + " The pipe " + deleted + "."
 		if p.Opened() {
-			text += fmt.Sprintf(" A command still reading it saw the end of its input after %s of %s, which is not "+
+			failed += fmt.Sprintf(" A command still reading it saw the end of its input after %s of %s, which is not "+
 				"the whole stream.", sizeText(p.Moved()), sizeText(download.Size))
 		}
-		return text, true, false
+		return failed, true, false
 	}
 	closeEnd()
 	// Q4: delivered, not used
 	return fmt.Sprintf("Delivered %s into %s (%s): all of it was written into the pipe, and the command reading it "+
-		"saw the end of its input; the pipe is deleted. Its exit status tells what it made of it.", q.remote, q.local,
-		sizeText(p.Moved())), false, false
+		"saw the end of its input; the pipe %s. Its exit status tells what it made of it.", q.remote, q.local,
+		sizeText(p.Moved()), deleted), false, false
 }
 
 // pipeFromPipeOpeningText tells the opening of j, a portal from a remote pipe into a local one,
-// failing with err, its local pipe deleted, no command having opened it: as failureText tells it
-// (refused by ratd, ratd not reached, or the opening given up after a cancel, Q17), then that
-// nothing is left only when ratd is known to have made nothing.
-func (t *transfers) pipeFromPipeOpeningText(j *job, err error) (string, bool, bool) {
+// failing with err, no command having opened its local pipe: as failureText tells it (refused by
+// ratd, ratd not reached, or the opening given up after a cancel, Q17), then what became of that
+// pipe. left is why its removal did not clear the path, nil where it did (see removePipe): the pipe
+// is told deleted only where it was, and nothing is told left on either side where this process
+// does not know what is at its own path — what it left is told after this text, by the caller
+// (pipe.LeftText). Where the removal cleared the path, nothing is left only when ratd is known to
+// have made nothing.
+func (t *transfers) pipeFromPipeOpeningText(j *job, err, left error) (string, bool, bool) {
 	text, isError, canceled := t.failureText(j, err)
+	if left != nil {
+		return text + fmt.Sprintf(" The pipe made at %s could not be deleted.", j.request.local), isError, canceled
+	}
 	text += fmt.Sprintf(" The pipe made at %s is deleted", j.request.local)
 	var refused *connect.Refusal
 	if errors.As(err, &refused) || errors.Is(err, connect.ErrNoPortals) || errors.Is(err, connect.ErrNoTransfers) {
@@ -207,8 +237,11 @@ func (t *transfers) pipeFromPipeOpeningText(j *job, err error) (string, bool, bo
 //   - Otherwise the end is closed once ratd's side was closed, if a cancel asked it: the command
 //     reading left (Stopped), the path not the pipe made, a write of p failing, or rat stopping.
 //     Returning closes the download, which cuts the link: ratd, seeing it, deletes its pipe.
+//
+// left is why the removal of p did not clear its path, nil where it did (see removePipe): the texts
+// below say the local pipe deleted only where it was, and the caller tells what was left.
 func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, end pipe.End, reached bool,
-	closeEnd func(), closed func() closeAnswer) (string, bool, bool) {
+	left error, closeEnd func(), closed func() closeAnswer) (string, bool, bool) {
 	q := j.request
 	if reached && end.File != nil && !end.Left && !end.NotMade && end.PipeErr == nil && end.LinkErr == nil {
 		closeEnd()
@@ -227,10 +260,14 @@ func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, e
 			// ratd's sentence tells what became of its pipe; a cut tells nothing of it
 			cause += " " + remoteCutText(q)
 		}
+		deleted := "is deleted"
+		if left != nil {
+			deleted = "could not be deleted"
+		}
 		j.brokenText = fmt.Sprintf("The portal from %s to %s is broken after %s were written into the local pipe. %s "+
-			"The local pipe %s is deleted, but a command reading it still waits, having seen no end of its input: stop "+
+			"The local pipe %s %s, but a command reading it still waits, having seen no end of its input: stop "+
 			"it in its shell, then call %s again with cancel to close the portal.", q.remote, q.local,
-			sizeText(p.Moved()), cause, q.local, q.tool)
+			sizeText(p.Moved()), cause, q.local, deleted, q.tool)
 		broken := []any{"direction", q.tool, "local", q.local, "remote", q.remote, "bytes", p.Moved(),
 			"error", end.LinkErr}
 		if q.server != "" {
@@ -245,7 +282,7 @@ func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, e
 	}
 	answer := closed()
 	closeEnd()
-	return t.pipeFromPipeText(j, p, end, cause, answer)
+	return t.pipeFromPipeText(j, p, end, cause, left, answer)
 }
 
 // remoteCutText tells what a cut does to the remote pipe of q, a portal from a remote pipe: ratd
@@ -259,18 +296,24 @@ func remoteCutText(q transferRequest) string {
 // (see endPipeFromPipe), accounting for both commands (P11): the one writing into the remote pipe by
 // ratd's sentence (its trailer, in cause, or its answer to a close) or, at a cut rat made or saw, by
 // what ratd does as it sees one; the one reading p from end, how its pump ended. cause, when the
-// portal was broken first, tells why. answer is how a cancel closed ratd's side. Two pipes being in
-// play, the local one is named before what its command saw. No size exists (Q8): bytes only.
-func (t *transfers) pipeFromPipeText(j *job, p *pipe.Pipe, end pipe.End, cause string, answer closeAnswer) (string,
-	bool, bool) {
+// portal was broken first, tells why. left is why the removal of p did not clear its path, nil
+// where it did (see removePipe): the local pipe is told deleted only where it was, the caller
+// telling what was left. answer is how a cancel closed ratd's side. Two pipes being in play, the
+// local one is named before what its command saw. No size exists (Q8): bytes only.
+func (t *transfers) pipeFromPipeText(j *job, p *pipe.Pipe, end pipe.End, cause string, left error,
+	answer closeAnswer) (string, bool, bool) {
 	q := j.request
+	deleted := "is deleted"
+	if left != nil {
+		deleted = "could not be deleted"
+	}
 	local := func() string {
 		if end.NotMade {
 			// not rat's to delete, and no command opened the pipe made
 			return fmt.Sprintf(" %s is no longer the local pipe of the portal: something took its place before a "+
 				"command opened it, left as it is.", q.local)
 		}
-		return fmt.Sprintf(" The local pipe %s is deleted. %s", q.local, readingCommandText(p, end))
+		return fmt.Sprintf(" The local pipe %s %s. %s", q.local, deleted, readingCommandText(p, end))
 	}
 	// returning closes the download, which cuts the link
 	cut := " The link to ratd is cut: " + remoteCutText(q)
@@ -299,7 +342,7 @@ func (t *transfers) pipeFromPipeText(j *job, p *pipe.Pipe, end pipe.End, cause s
 			"opened it, left as it is. Nothing was written into it.", q.local) + cut, true, false
 	case errors.Is(end.PipeErr, syscall.EPIPE):
 		text := fmt.Sprintf("The command reading %s left before the end of the stream, after %s were written into the "+
-			"local pipe: read why in its shell. The local pipe is deleted.", q.local, sizeText(p.Moved()))
+			"local pipe: read why in its shell. The local pipe %s.", q.local, sizeText(p.Moved()), deleted)
 		return text + cut, true, false
 	case end.PipeErr != nil:
 		return t.localFailure(end.PipeErr, "Writing the pipe", q.local) + local() + cut, true, false
@@ -334,8 +377,8 @@ func readingCommandText(p *pipe.Pipe, end pipe.End) string {
 //     reached, or a cancel or rat stopping before its go-ahead, removes the pipe made: nothing is
 //     left where that removal cleared the path (P2), and the pipe stays where the removal failed
 //     as well — a parent directory that kept its search bit and lost its write bit refuses the
-//     unlink — the warning of removePipe naming it then, as it names every removal of a pipe that
-//     fails.
+//     unlink — told then in the answer of the job, which says no pipe deleted and what was left
+//     instead, and in the warning of removePipe, which names every removal of a pipe that fails.
 //   - ratd went ahead: the job is ready (see await), and only then does the pump wait in the open of
 //     its end for a command: nothing of the pipe is opened before (How a portal waits). It copies
 //     what the command writes into the body of the upload, through an io.Pipe, the bytes counted
@@ -358,7 +401,7 @@ func readingCommandText(p *pipe.Pipe, end pipe.End) string {
 // ctx is the context of the job, which a cancel and rat stopping end: the cancel of the upload,
 // which cuts it unless the stream was sent whole, then waiting for ratd's answer (too late to
 // cancel), while rat stopping cuts it whatever was sent (see connect.UploadStream).
-func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool, bool) {
+func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (text string, isError, canceled bool) {
 	q := j.request
 	at := t.at(q)
 	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
@@ -366,6 +409,14 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 		return refused, true, false
 	}
 	defer p.Unpin()
+	// what the removal of the pipe left, told once at the end of whichever ending answered (see
+	// runDownloadIntoPipe)
+	var left error
+	defer func() {
+		if left != nil {
+			text += " " + pipe.LeftText(q.local, left)
+		}
+	}()
 	body, stream := io.Pipe()
 	goAhead := make(chan struct{})
 	results := make(chan uploadResult, 1)
@@ -388,8 +439,8 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 		}
 	}
 	if answered {
-		t.removePipe(p, nil)
-		return t.uploadOpeningText(ctx, j, result)
+		left = t.removePipe(p, nil)
+		return t.uploadOpeningText(ctx, j, result, left)
 	}
 	close(j.ready)
 	ended := make(chan pipe.End, 1)
@@ -403,10 +454,14 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 	case end = <-ended:
 	case result = <-results:
 		answered = true
-		end, reached = t.leaveSourcePipe(p, ended)
+		end, reached, left = t.leaveSourcePipe(p, ended)
 	}
 	// P9: the name first, whatever the end (left by leaveSourcePipe already, or not the pipe made)
-	t.removePipe(p, nil)
+	if err := t.removePipe(p, nil); err != nil {
+		// the second call of a pair answers nothing (see pipe.Pipe.Remove), so this is the removal
+		// that ran, whichever of the two it was
+		left = err
+	}
 	if reached && end.File != nil {
 		// P6: a command still writing gets a broken pipe
 		_ = end.File.Close()
@@ -433,7 +488,7 @@ func (t *transfers) runUploadFromPipe(ctx context.Context, j *job) (string, bool
 		// nothing but rat stopping bounds it, as for a file upload waiting for ratd's answer
 		result = <-results
 	}
-	return t.uploadFromPipeText(ctx, j, p, end, reached, closedByCommand, result)
+	return t.uploadFromPipeText(ctx, j, p, end, reached, closedByCommand, left, result)
 }
 
 // errPipeLeft and errNotThePipe are why rat fails the body of an upload from a local pipe whose
@@ -456,47 +511,61 @@ type uploadResult struct {
 	err error
 }
 
-// uploadOpeningText tells the opening of j, an upload from a local pipe, ended before ready, its
-// pipe deleted, no command having opened it: closed by a cancel before ratd answered (or rat
-// stopping, told to nobody); refused by ratd, or ratd not reached, as a file upload tells it, the
-// pipe made deleted, nothing left (P2).
-func (t *transfers) uploadOpeningText(ctx context.Context, j *job, result uploadResult) (string, bool, bool) {
+// uploadOpeningText tells the opening of j, an upload from a local pipe, ended before ready, no
+// command having opened its pipe, and what became of that pipe: closed by a cancel before ratd
+// answered (or rat stopping, told to nobody); refused by ratd, or ratd not reached, as a file
+// upload tells it, the pipe made deleted, nothing left (P2). left is why the removal of that pipe
+// did not clear the path, nil where it did (see removePipe): the pipe is told deleted only where it
+// was, and nothing is told left where this process does not know what is at its own path — what it
+// left is told after this text, by the caller (pipe.LeftText).
+func (t *transfers) uploadOpeningText(ctx context.Context, j *job, result uploadResult,
+	left error) (string, bool, bool) {
 	q := j.request
+	deleted, made := "is deleted", "is deleted: nothing is left"
+	if left != nil {
+		deleted, made = "could not be deleted", "could not be deleted"
+	}
 	switch {
 	case result.err == nil:
 		// ratd answering the file written before its go-ahead, without asking for the body
 		return fmt.Sprintf("ratd answered %s written (%s) before asking for anything: %s. No command had opened the "+
-			"pipe made at %s, which is deleted.", q.remote, sizeText(result.up.Sent), uploadedHow(result.up),
-			q.local), false, false
+			"pipe made at %s, which %s.", q.remote, sizeText(result.up.Sent), uploadedHow(result.up),
+			q.local, deleted), false, false
 	case ctx.Err() != nil && errors.Is(result.err, context.Canceled):
-		return fmt.Sprintf("Closed the portal from %s to %s before ratd answered its opening: the pipe is deleted. No "+
-			"command had opened it.", q.local, q.remote), false, true
+		return fmt.Sprintf("Closed the portal from %s to %s before ratd answered its opening: the pipe %s. No "+
+			"command had opened it.", q.local, q.remote, deleted), false, true
 	}
 	text, isError, canceled := t.failureText(j, result.err)
-	return text + fmt.Sprintf(" The pipe made at %s is deleted: nothing is left.", q.local), isError, canceled
+	return text + fmt.Sprintf(" The pipe made at %s %s.", q.local, made), isError, canceled
 }
 
 // uploadFromPipeText tells how j, an upload from the local pipe p, ended, from both facts (P11):
 // what the upload returned, the remote file written or not, never told written unless ratd
 // answered so; and what the command writing saw, from end, how its pump ended, reached false if it
-// was abandoned, and closedByCommand, the command having closed its end.
+// was abandoned, and closedByCommand, the command having closed its end. left is why the removal of
+// p did not clear its path, nil where it did (see removePipe): the pipe is told deleted only where
+// it was, the caller telling what was left.
 func (t *transfers) uploadFromPipeText(ctx context.Context, j *job, p *pipe.Pipe, end pipe.End, reached,
-	closedByCommand bool, result uploadResult) (string, bool, bool) {
+	closedByCommand bool, left error, result uploadResult) (string, bool, bool) {
 	q := j.request
+	deleted := "is deleted"
+	if left != nil {
+		deleted = "could not be deleted"
+	}
 	switch {
 	case result.err == nil:
 		// Q3: a command failing closes the pipe too, the end of the stream all the same
 		text := fmt.Sprintf("Uploaded what was written into %s to %s (%s): %s. The command writing closed its end of "+
-			"the pipe, which is deleted: its exit status tells whether that was all.", q.local, q.remote,
-			sizeText(result.up.Sent), uploadedHow(result.up))
+			"the pipe, which %s: its exit status tells whether that was all.", q.local, q.remote,
+			sizeText(result.up.Sent), uploadedHow(result.up), deleted)
 		if result.up.Note != "" {
 			text += " " + result.up.Note
 		}
 		return text, false, false
 	case ctx.Err() != nil && errors.Is(result.err, context.Canceled):
 		// closed: a cancel, or rat stopping, told to nobody
-		return fmt.Sprintf("Closed the portal from %s to %s: the pipe is deleted, and %s. %s", q.local, q.remote,
-			destinationText(j), writingCommandText(j, p, reached, closedByCommand, "close")), false, true
+		return fmt.Sprintf("Closed the portal from %s to %s: the pipe %s, and %s. %s", q.local, q.remote,
+			deleted, destinationText(j), writingCommandText(j, p, reached, closedByCommand, "close")), false, true
 	case closedByCommand:
 		// the stream whole, then ratd refusing it, or its answer lost: the command saw nothing of it
 		text, isError, canceled := t.uploadFailureText(j, result.err)
@@ -505,12 +574,12 @@ func (t *transfers) uploadFromPipeText(ctx context.Context, j *job, p *pipe.Pipe
 		return fmt.Sprintf("%s is no longer the pipe of the portal: something took its place before a command opened "+
 			"it, left as it is. Nothing was copied: %s.", q.local, destinationText(j)), true, false
 	case end.PipeErr != nil:
-		return fmt.Sprintf("%s %s. The pipe is deleted. %s", t.localFailure(end.PipeErr, "Reading the pipe", q.local),
-			destinationText(j), writingCommandText(j, p, reached, false, "")), true, false
+		return fmt.Sprintf("%s %s. The pipe %s. %s", t.localFailure(end.PipeErr, "Reading the pipe", q.local),
+			destinationText(j), deleted, writingCommandText(j, p, reached, false, "")), true, false
 	}
 	// cut, nothing held: the link lost, ratd refusing or failing midway, ratd stopping
 	text, isError, canceled := t.uploadFailureText(j, result.err)
-	return text + " The pipe is deleted. " + writingCommandText(j, p, reached, false, ""), isError, canceled
+	return text + " The pipe " + deleted + ". " + writingCommandText(j, p, reached, false, ""), isError, canceled
 }
 
 // uploadFailureText tells j, an upload from a local pipe once ready, failing with err, as
@@ -576,7 +645,7 @@ func writingCommandText(j *job, p *pipe.Pipe, reached, closedByCommand bool, wha
 //
 // ctx is the context of the job, and of the portal: a cancel asks ratd to close first, then cuts it
 // (see closeOnCancel), and rat stopping cuts it, whatever was sent.
-func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bool, bool) {
+func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (text string, isError, canceled bool) {
 	q := j.request
 	at := t.at(q)
 	p := pipe.New(t.fullPath(q.local), pipe.PumpReads)
@@ -584,19 +653,32 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 		return refused, true, false
 	}
 	defer p.Unpin()
+	// what the removal of the pipe left, told once at the end of whichever ending answered (see
+	// runDownloadIntoPipe)
+	var left error
+	defer func() {
+		if left != nil {
+			text += " " + pipe.LeftText(q.local, left)
+		}
+	}()
 	body, stream := io.Pipe()
 	up, err := connect.StartPipeUploadStream(ctx, at.peer.client, at.peer.address, body, q.remote)
 	if err != nil {
-		t.removePipe(p, nil)
-		text, isError, canceled := t.failureText(j, err)
-		text += fmt.Sprintf(" The pipe made at %s is deleted", q.local)
+		left = t.removePipe(p, nil)
+		opening, isError, canceled := t.failureText(j, err)
+		if left != nil {
+			// nothing is told left on either side: what is at the local path this process does not
+			// know, and ratd answers nothing of its own pipe here
+			return opening + fmt.Sprintf(" The pipe made at %s could not be deleted.", q.local), isError, canceled
+		}
+		opening += fmt.Sprintf(" The pipe made at %s is deleted", q.local)
 		var refused *connect.Refusal
 		if errors.As(err, &refused) || errors.Is(err, connect.ErrNoPortals) || errors.Is(err, connect.ErrNoTransfers) {
 			// ratd refused, or is older than the portals: it made nothing, and only then is nothing
 			// known to be left on its side
-			return text + ": nothing is left.", isError, canceled
+			return opening + ": nothing is left.", isError, canceled
 		}
-		return text + ".", isError, canceled
+		return opening + ".", isError, canceled
 	}
 	defer up.Close()
 	closed := t.closeOnCancel(j, j.cancel)
@@ -621,10 +703,14 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 		// the pump waiting for the upload to take it returns, for leaveSourcePipe to take the lock
 		// that write holds.
 		_ = body.CloseWithError(errPipeLeft)
-		end, reached = t.leaveSourcePipe(p, ended)
+		end, reached, left = t.leaveSourcePipe(p, ended)
 	}
 	// P9: the name first, whatever the end (left by leaveSourcePipe already, or not the pipe made)
-	t.removePipe(p, nil)
+	if removed := t.removePipe(p, nil); removed != nil {
+		// the second call of a pair answers nothing (see pipe.Pipe.Remove), so this is the removal
+		// that ran, whichever of the two it was
+		left = removed
+	}
 	if reached && end.File != nil {
 		// P6: a command still writing gets a broken pipe
 		_ = end.File.Close()
@@ -654,25 +740,31 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (string, bo
 		err = <-waited
 	}
 	answer := closed()
-	return t.pipeToPipeText(j, p, end, reached, closedByCommand, err, answer)
+	return t.pipeToPipeText(j, p, end, reached, closedByCommand, left, err, answer)
 }
 
 // pipeToPipeText tells how j, a portal from the local pipe p into a remote pipe, ended, accounting
 // for both commands (P11): the one reading the remote pipe by ratd's sentence (its trailer, or its
 // answer to a close) or by the cut rat saw; the one writing into p from end, how its pump ended,
-// reached false if it was abandoned, and closedByCommand, the command having closed its end. err is
-// what the portal returned, answer how a cancel closed it. Two pipes being in play, the local one is
-// named before what its command saw.
-func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, closedByCommand bool, err error,
-	answer closeAnswer) (string, bool, bool) {
+// reached false if it was abandoned, and closedByCommand, the command having closed its end. left
+// is why the removal of p did not clear its path, nil where it did (see removePipe): the local pipe
+// is told deleted only where it was, the caller telling what was left. err is what the portal
+// returned, answer how a cancel closed it. Two pipes being in play, the local one is named before
+// what its command saw.
+func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, closedByCommand bool, left,
+	err error, answer closeAnswer) (string, bool, bool) {
 	q := j.request
+	deleted := "is deleted"
+	if left != nil {
+		deleted = "could not be deleted"
+	}
 	local := func(what string) string {
 		if end.NotMade {
 			// not rat's to delete, and no command opened the pipe made
 			return fmt.Sprintf(" %s is no longer the local pipe of the portal: something took its place before a "+
 				"command opened it, left as it is.", q.local)
 		}
-		return fmt.Sprintf(" The local pipe %s is deleted. %s", q.local, writingCommandText(j, p, reached,
+		return fmt.Sprintf(" The local pipe %s %s. %s", q.local, deleted, writingCommandText(j, p, reached,
 			closedByCommand, what))
 	}
 	switch {
@@ -710,19 +802,21 @@ func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, 
 // never saw (see pipe.Other.Close), as ratd leaves its own (see leave in cmd/ratd/portals.go). It returns how the pump ended, the caller closing its end; or, the other
 // end out of reach (the pipe removed by someone else, Q16), the pump abandoned, closing its own end
 // once it ends, false then unless it had ended already: a cancel and a stop never wait for a
-// command.
-func (t *transfers) leaveSourcePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool) {
+// command. Last, it returns why the removal did not clear the path, nil where it did: the removal
+// happens here, and the answer of the job is written by its caller, which has nothing else of it.
+func (t *transfers) leaveSourcePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool, error) {
 	p.SetClosing()
 	other := p.OtherEnd()
-	t.removePipe(p, nil)
+	left := t.removePipe(p, nil)
 	if other == nil {
 		t.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 			p.Path())
-		return p.Abandon(ended)
+		end, reached := p.Abandon(ended)
+		return end, reached, left
 	}
 	end := other.Release(ended)
 	other.Close()
-	return end, true
+	return end, true, left
 }
 
 // movingBody is the body of a download into a local pipe, read by the pump, bringing the bytes
@@ -827,26 +921,29 @@ func (t *transfers) removePipe(p *pipe.Pipe, made error) error {
 // name removed, then the pump's end awaited and the other end closed.
 // It returns how the pump ended, the caller closing its end; or, the other end out of reach (the
 // pipe removed by someone else, Q16), the pump abandoned, closing its own end once it ends, false
-// then unless it had ended already: a cancel and a stop never wait for a command.
-func (t *transfers) leavePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool) {
+// then unless it had ended already: a cancel and a stop never wait for a command. Last, it returns
+// why the removal did not clear the path, nil where it did: the removal happens here, and the
+// answer of the job is written by its caller, which has nothing else of it.
+func (t *transfers) leavePipe(p *pipe.Pipe, ended chan pipe.End) (pipe.End, bool, error) {
 	p.SetClosing()
 	// closing set, past its open is final: the pump sets it only while closing is not
 	var other *pipe.Other
 	if !p.PastOpen() {
 		if other = p.OtherEnd(); other == nil {
-			t.removePipe(p, nil)
+			left := t.removePipe(p, nil)
 			t.logger.Warn("the pipe of a portal could not be reached to end its wait: left to its command", "path",
 				p.Path())
-			return p.Abandon(ended)
+			end, reached := p.Abandon(ended)
+			return end, reached, left
 		}
 	}
-	t.removePipe(p, nil)
+	left := t.removePipe(p, nil)
 	// past its open, the pump leaves within pipe.RoomWait (see pipe.Pipe.PumpInto)
 	end := <-ended
 	if other != nil {
 		other.Close()
 	}
-	return end, true
+	return end, true, left
 }
 
 // brokenCause tells why a download into a local pipe broke, err being how the read of its body
@@ -865,16 +962,22 @@ func brokenCause(err error) string {
 }
 
 // closedPipeText tells the portal of j into p closed, a cancel asked (or rat stopping, told to
-// nobody): its pipe deleted, and what the command reading saw (P11), none having opened it, or the
-// end of its input after the bytes written, a stream that was not whole unless all of the file was
-// written (Q2). cause, when the portal was broken first, tells why, the cut told with the close.
-func closedPipeText(j *job, p *pipe.Pipe, cause string) string {
+// nobody): what became of its pipe, and what the command reading saw (P11), none having opened it,
+// or the end of its input after the bytes written, a stream that was not whole unless all of the
+// file was written (Q2). cause, when the portal was broken first, tells why, the cut told with the
+// close. left is why the removal of p did not clear its path, nil where it did (see removePipe):
+// the pipe is told deleted only where it was, the caller telling what was left.
+func closedPipeText(j *job, p *pipe.Pipe, cause string, left error) string {
 	q := j.request
 	moved, size := p.Moved(), j.size.Load()
-	text := fmt.Sprintf("Closed the portal from %s to %s: the pipe is deleted.", q.remote, q.local)
+	deleted := "is deleted"
+	if left != nil {
+		deleted = "could not be deleted"
+	}
+	text := fmt.Sprintf("Closed the portal from %s to %s: the pipe %s.", q.remote, q.local, deleted)
 	if cause != "" {
 		text = fmt.Sprintf("The portal from %s to %s was broken after %s of %s were written into the pipe. %s Closed "+
-			"it, as asked: the pipe is deleted.", q.remote, q.local, sizeText(moved), sizeText(size), cause)
+			"it, as asked: the pipe %s.", q.remote, q.local, sizeText(moved), sizeText(size), cause, deleted)
 	}
 	switch {
 	case !p.Opened():

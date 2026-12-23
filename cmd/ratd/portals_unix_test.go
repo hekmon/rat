@@ -142,8 +142,13 @@ func TestPortalPipeLeftIsTold(t *testing.T) {
 // asks removes the pipe, is refused, and what was left is told once in the journal, with the path
 // and the reason the system gave, where nothing was told at all before: no refusal carries this
 // state, the opening having succeeded. The pipe is still at its path and no portal is held there.
-// Where the privilege of the run deletes in that directory all the same, the removal clears the
-// path and there is nothing to tell, which is asserted instead.
+//
+// Both answers of that close tell it too, and neither says the pipe deleted: the body of the close
+// itself, written in another request than the removal, and the trailer of the portal's own answer.
+// The sentence is the one a pipe nothing could name is told by, word for word, and it is in each
+// answer once. Where the privilege of the run deletes in that directory all the same, the removal
+// clears the path and there is nothing to tell: the answers then say the pipe deleted and say
+// nothing of a removal, which is asserted instead.
 func TestPortalPipeLeftByIdentityIsTold(t *testing.T) {
 	pt := startPortals(t)
 	held := filepath.Join(pt.home, "held")
@@ -187,9 +192,16 @@ func TestPortalPipeLeftByIdentityIsTold(t *testing.T) {
 		t.Fatalf("expected the portal open, the hold reaching the pipe through the search bit, got %s: %q",
 			resp.Status, body)
 	}
-	if closed, body := pt.closePortal(t, pt.alice, path); closed.StatusCode != http.StatusOK {
-		t.Fatalf("expected the portal closed as asked, got %s: %q", closed.Status, body)
+	closed, answer := pt.closePortal(t, pt.alice, path)
+	if closed.StatusCode != http.StatusOK {
+		t.Fatalf("expected the portal closed as asked, got %s: %q", closed.Status, answer)
 	}
+	// the answer of the portal itself, its body ended with the close, read for the trailer that
+	// carries its outcome
+	if _, err := readBody(t, resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	trailer := connect.DecodeError(resp.Trailer.Get(connect.HeaderError))
 	// the mode back before anything else: a look of the path, the cleanup of the directory and a
 	// second portal at that path all need it
 	allow()
@@ -215,9 +227,28 @@ func TestPortalPipeLeftByIdentityIsTold(t *testing.T) {
 		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("expected the name of the pipe cleared, got %v", err)
 		}
+		for what, told := range map[string]string{"the close": answer, "the portal": trailer} {
+			if !strings.Contains(told, "pipe is deleted") || strings.Contains(told, "Removing the pipe made at") {
+				t.Errorf("expected %s to tell the pipe deleted, the removal having cleared its path, got %q", what,
+					told)
+			}
+		}
 		return
 	}
 	t.Logf("the mode of the directory denied the unlink of a name it holds: %s", reason)
+	// the sentence of a removal that did not clear the path, from the reason this run was given
+	// itself: the path, that the removal failed, the reason, and the hand that deals with whatever
+	// is there
+	left := pipe.LeftText(path, errors.New(reason))
+	for what, told := range map[string]string{"the close": answer, "the portal": trailer} {
+		if n := strings.Count(told, left); n != 1 {
+			t.Errorf("expected the answer of %s to carry %q once, got it %d times: %q", what, left, n, told)
+		}
+		if strings.Contains(told, "pipe is deleted") {
+			t.Errorf("expected the answer of %s to say no pipe deleted, its removal having left one, got %q", what,
+				told)
+		}
+	}
 	if warnings != 1 {
 		t.Errorf("expected one warning for the pipe the close could not delete, got %d:\n%s", warnings, pt.r.logs)
 	}

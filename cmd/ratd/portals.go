@@ -281,6 +281,13 @@ type portal struct {
 	packed chan struct{}
 	// ending is how the portal ended, once packed
 	ending portalEnding
+	// left is why the removal of the pipe did not clear its path, nil where it did (see
+	// removePipe, which writes it, and pipe.Pipe.Remove): the answer of the portal says what it
+	// left rather than the pipe deleted, and never says it twice, one pipe being removed once.
+	// Kept here because the answer to a close is written in another request than the removal
+	// (closeText, called by closePortal), which has nothing else of it: written before packed is
+	// closed, as ending is, and read after it.
+	left error
 }
 
 // newPortal returns a portal of way at path for session, not registered yet.
@@ -408,10 +415,15 @@ func (d *daemon) stopBodyRead(p *portal, controller *http.ResponseController) {
 // names what was made (see pipe.Pipe.Remove): another file put there is not ratd's to delete. made
 // is what making the pipe failed with, nil where it was made and held, and names in the warning of
 // a removal that failed what each step before it failed with: an operator reading the journal then
-// has every reason the path may not be clear, as the agent has the last of them (pipe.LeftText). It
-// returns the error of the removal, for the caller to tell.
+// has every reason the path may not be clear, as the agent has the last of them (pipe.LeftText).
+//
+// It records the outcome on p (left) and returns it: the endings of the two handlers read the
+// field, which the answer to a close, written in another request, has nothing else of. One portal
+// is removed once, the branches of each handler being exclusive, so the field is the outcome of
+// that one removal and not of a last one among several.
 func (d *daemon) removePipe(p *portal, made error) error {
 	err := p.pipe.Remove()
+	p.left = err
 	if err == nil {
 		return nil
 	}
@@ -427,11 +439,18 @@ func (d *daemon) removePipe(p *portal, made error) error {
 	return err
 }
 
-// stoppingText tells the portal at path ended by ratd stopping, in the trailer of its answer. It
-// tells no portal closed: one a command reads is held until the terminals stopped (Q5), after
-// this answer.
-func stoppingText(path string) string {
-	return fmt.Sprintf("ratd is stopping: the portal at %s ends with it, its pipe deleted.", path)
+// stoppingText tells the portal at path ended by ratd stopping, in the trailer of its answer, left
+// being why the removal of its pipe did not clear the path, nil where it did (see removePipe): the
+// pipe is told deleted only where it was. It tells no portal closed: one a command reads is held
+// until the terminals stopped (Q5), after this answer.
+func stoppingText(path string, left error) string {
+	deleted := "deleted"
+	if left != nil {
+		// what was left is told after this sentence, in the same answer (pipe.LeftText): the
+		// reason belongs there, with the path and the hand that deals with it
+		deleted = "not deleted"
+	}
+	return fmt.Sprintf("ratd is stopping: the portal at %s ends with it, its pipe %s.", path, deleted)
 }
 
 // errPortalClosed is the error of a portal closed as asked.
@@ -589,14 +608,20 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 		_ = end.File.Close()
 	}
 	attrs = append(attrs, "bytes", p.pipe.Moved(), "opened", p.pipe.Opened())
+	// The pipe is told deleted only where the removal cleared its path: what it left is told
+	// instead, after whichever text this ending writes (below).
+	deleted := "is deleted"
+	if p.left != nil {
+		deleted = "could not be deleted"
+	}
 	var failure result
 	switch {
 	case cause == errPortalClosed:
 		p.ending = endedClosed
-		failure = result{err: cause, text: fmt.Sprintf("The portal at %s was closed, as asked: its pipe is deleted.",
-			path)}
+		failure = result{err: cause, text: fmt.Sprintf("The portal at %s was closed, as asked: its pipe %s.",
+			path, deleted)}
 	case cause == errStopping:
-		failure = result{err: cause, text: stoppingText(path)}
+		failure = result{err: cause, text: stoppingText(path, p.left)}
 	case cause != nil:
 		return result{outcome: failed, err: d.cutError(cause), attrs: attrs}
 	case end.LinkErr != nil:
@@ -610,6 +635,11 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 	default:
 		p.ending = endedWhole
 		return result{attrs: attrs}
+	}
+	if p.left != nil {
+		// nothing of ratd removes it later, and no answer of this portal says it twice: one pipe,
+		// one removal, one telling (pipe.Pipe.Remove)
+		failure.text += " " + pipe.LeftText(path, p.left)
 	}
 	header.Set(connect.HeaderError, connect.EncodeError(failure.text))
 	failure.outcome, failure.attrs = failed, append(failure.attrs, attrs...)
@@ -657,9 +687,12 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	// upload and a download two ways to say ready. The limit (Q13): a proxy between rat and ratd
 	// may hold this answer until the body ended; a portal is promised on a direct connection.
 	if err := controller.EnableFullDuplex(); err != nil {
-		d.removePipe(p, nil)
-		return refuse(w, http.StatusInternalServerError, result{err: err, attrs: attrs,
-			text: "The portal can not be opened: this connection can not answer before its body is read."})
+		left := d.removePipe(p, nil)
+		text := "The portal can not be opened: this connection can not answer before its body is read."
+		if left != nil {
+			text += " " + pipe.LeftText(path, left)
+		}
+		return refuse(w, http.StatusInternalServerError, result{err: err, attrs: attrs, text: text})
 	}
 	w.Header().Set("Trailer", connect.HeaderError)
 	w.WriteHeader(http.StatusOK)
@@ -713,7 +746,11 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 			// end is not seen, nor held (Q23).
 			held = true
 			d.hold(p, end.File)
-			w.Header().Set(connect.HeaderError, connect.EncodeError(stoppingText(path)))
+			stopping := stoppingText(path, p.left)
+			if p.left != nil {
+				stopping += " " + pipe.LeftText(path, p.left)
+			}
+			w.Header().Set(connect.HeaderError, connect.EncodeError(stopping))
 			return result{outcome: failed, err: cause, attrs: append(attrs, "bytes", p.pipe.Moved(), "opened", true,
 				"held", true)}
 		}
@@ -733,6 +770,12 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		_ = end.File.Close()
 	}
 	attrs = append(attrs, "bytes", p.pipe.Moved(), "opened", p.pipe.Opened())
+	// as a download tells it (see downloadPipe): the pipe deleted only where the removal cleared
+	// its path, what it left after the text of the ending
+	deleted := "is deleted"
+	if p.left != nil {
+		deleted = "could not be deleted"
+	}
 	var failure result
 	switch {
 	case cause == errPortalClosed:
@@ -742,20 +785,24 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		// The answer is cut by the stop (see links), most often: told in the trailer all the
 		// same, an answer ending cleanly without one being a portal done, which a client reading it
 		// before the cut would take a stop for.
-		failure = result{err: cause, text: stoppingText(path)}
+		failure = result{err: cause, text: stoppingText(path, p.left)}
 	case end.NotMade:
 		failure = result{err: errors.New("pipe replaced"), text: fmt.Sprintf("%s is no longer the pipe of the portal: "+
 			"something took its place before a command opened it. Nothing was written.", path)}
 	case errors.Is(end.PipeErr, syscall.EPIPE):
 		p.ending = endedStopped
 		failure = result{err: end.PipeErr, text: fmt.Sprintf("The command reading %s left before the end of the "+
-			"stream, after %s were written into the pipe: read why in its terminal. The pipe is deleted.", path,
-			sizeText(int(p.pipe.Moved())))}
+			"stream, after %s were written into the pipe: read why in its terminal. The pipe %s.", path,
+			sizeText(int(p.pipe.Moved())), deleted)}
 	case end.PipeErr != nil:
 		failure = d.fileFailure(end.PipeErr, "Writing the pipe "+path, written, false)
 	default:
 		p.ending = endedWhole
 		return result{attrs: attrs}
+	}
+	if p.left != nil {
+		// as a download tells it (see downloadPipe): once, after the text of the ending
+		failure.text += " " + pipe.LeftText(path, p.left)
 	}
 	w.Header().Set(connect.HeaderError, connect.EncodeError(failure.text))
 	failure.outcome, failure.attrs = failed, append(failure.attrs, attrs...)
@@ -826,7 +873,12 @@ func (d *daemon) closePortal(way direction) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = io.WriteString(w, closeText(p))
+		text := closeText(p)
+		if p.left != nil {
+			// the close an agent asked for tells what it left, as the portal's own answer does
+			text += " " + pipe.LeftText(p.path, p.left)
+		}
+		_, _ = io.WriteString(w, text)
 		d.logger.Info("portal close", append(attrs, "outcome", "ok", "closed", true, "bytes", p.pipe.Moved(),
 			"opened", p.pipe.Opened())...)
 	})
@@ -835,39 +887,46 @@ func (d *daemon) closePortal(way direction) http.Handler {
 // closeText tells what the command at the pipe of p, packed up, saw: for a download, a broken pipe
 // at its next write after the bytes copied; for an upload, the end of its input after the bytes it
 // saw, a stream that was not whole; or nothing, none having opened it; or that the portal had
-// ended before the close took it, the end of its source or cut, or the command reading left.
+// ended before the close took it, the end of its source or cut, or the command reading left. It
+// tells the pipe deleted only where its removal cleared the path (p.left), whichever request
+// writes this sentence: what was left is told after it, by the caller, pipe.LeftText carrying the
+// path and the reason.
 func closeText(p *portal) string {
 	moved := sizeText(int(p.pipe.Moved()))
+	deleted := "is deleted"
+	if p.left != nil {
+		deleted = "could not be deleted"
+	}
 	if p.way == upload {
 		switch {
 		case p.ending == endedWhole:
 			return fmt.Sprintf("The portal at %s had ended: all of it was written into the pipe, after %s, and the "+
-				"command reading it saw the end of its input. The pipe is deleted.", p.path, moved)
+				"command reading it saw the end of its input. The pipe %s.", p.path, moved, deleted)
 		case p.ending == endedStopped:
 			return fmt.Sprintf("The portal at %s had ended: the command reading it left before the end of the stream, "+
-				"after %s were written into the pipe. The pipe is deleted.", p.path, moved)
+				"after %s were written into the pipe. The pipe %s.", p.path, moved, deleted)
 		case p.ending != endedClosed:
-			return fmt.Sprintf("The portal at %s had ended before the close, cut after %s: the pipe is deleted.", p.path,
-				moved)
+			return fmt.Sprintf("The portal at %s had ended before the close, cut after %s: the pipe %s.", p.path,
+				moved, deleted)
 		case !p.pipe.Opened():
-			return fmt.Sprintf("Closed the portal at %s: the pipe is deleted. No command had opened it.", p.path)
+			return fmt.Sprintf("Closed the portal at %s: the pipe %s. No command had opened it.", p.path, deleted)
 		default:
-			return fmt.Sprintf("Closed the portal at %s: the pipe is deleted. A command still reading it saw the end of "+
+			return fmt.Sprintf("Closed the portal at %s: the pipe %s. A command still reading it saw the end of "+
 				"its input after %s, which is not the whole stream: stop it if it still runs, and do not trust what it "+
-				"made of them.", p.path, sizeText(int(p.pipe.Moved())))
+				"made of them.", p.path, deleted, sizeText(int(p.pipe.Moved())))
 		}
 	}
 	switch {
 	case p.ending == endedWhole:
 		return fmt.Sprintf("The portal at %s had ended: the command writing into it closed the pipe after %s, all of "+
-			"it sent. The pipe is deleted.", p.path, moved)
+			"it sent. The pipe %s.", p.path, moved, deleted)
 	case p.ending != endedClosed:
-		return fmt.Sprintf("The portal at %s had ended before the close, cut after %s: the pipe is deleted.", p.path,
-			moved)
+		return fmt.Sprintf("The portal at %s had ended before the close, cut after %s: the pipe %s.", p.path,
+			moved, deleted)
 	case !p.pipe.Opened():
-		return fmt.Sprintf("Closed the portal at %s: the pipe is deleted. No command had opened it.", p.path)
+		return fmt.Sprintf("Closed the portal at %s: the pipe %s. No command had opened it.", p.path, deleted)
 	default:
-		return fmt.Sprintf("Closed the portal at %s after %s: the pipe is deleted, and the command writing into it "+
-			"gets a broken pipe at its next write.", p.path, moved)
+		return fmt.Sprintf("Closed the portal at %s after %s: the pipe %s, and the command writing into it "+
+			"gets a broken pipe at its next write.", p.path, moved, deleted)
 	}
 }
