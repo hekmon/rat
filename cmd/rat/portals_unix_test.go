@@ -451,7 +451,9 @@ func TestRealRatdPipeUploadReady(t *testing.T) {
 
 // TestRealRatdPipeUpload guards an upload into a remote pipe through rat: the first call answers
 // ready at once, the pipe made on ratd's side; a command reading it, then the same call, tells it
-// delivered, the command having read the file whole, then the end of its input, the pipe deleted.
+// delivered, the command having read the file whole, then the end of its input. The pipe is ratd's
+// alone — rat makes none for a local file — so the answer says nothing of it, rat never seeing
+// ratd's removal of it; the disk is what says it went.
 func TestRealRatdPipeUpload(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipeup")
 	pipe := filepath.Join(tt.remote, "in.pipe")
@@ -463,8 +465,7 @@ func TestRealRatdPipeUpload(t *testing.T) {
 	expectFIFO(t, pipe)
 	read, _ := readPipe(t, pipe, 0, nil)
 	tt.expect(t, uploadTool, args, false, "Delivered in.bin into "+pipe+" (2 MiB): all of it was written into the "+
-		"pipe, and the command reading it saw the end of its input; the pipe is deleted. Its exit status tells what "+
-		"it made of it.")
+		"pipe, and the command reading it saw the end of its input. Its exit status tells what it made of it.")
 	if data := received(t, read); !bytes.Equal(data, content) {
 		t.Errorf("expected the file whole and in order, got %d bytes", len(data))
 	}

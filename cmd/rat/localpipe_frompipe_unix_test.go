@@ -70,7 +70,9 @@ func pipeFromPipeContent(n int) []byte {
 // answers ready before any command, both pipes existing as pipes, the local one named by its full
 // path, nothing flowed (P2, Q14); several MiB written into the remote pipe in pieces reach the
 // command reading the local one whole and in order, then the end of its input (P3, P4); the call
-// tells it delivered, both pipes deleted, nothing left in either directory (P10).
+// tells it delivered and the local pipe deleted, saying nothing of ratd's pipe, which rat never
+// sees the removal of; and nothing is left in either directory (P10), the disk being what says the
+// remote pipe went.
 func TestRealRatdPipeFromPipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipefrompipe")
 	tr := inProcess(t, tt, tt.local)
@@ -104,9 +106,9 @@ func TestRealRatdPipeFromPipe(t *testing.T) {
 	text, isError = callTold(t, tr, context.Background(), downloadTool, args)
 	// not the end of the text: the job may have ended before the call, which then tells how long ago
 	if want := "Delivered what was written into " + remote + " into out.pipe (6 MiB): all of it was written into the " +
-		"local pipe, and the command reading it saw the end of its input; both pipes are deleted. The command writing " +
-		"closed its end, its exit status telling whether that was all; the exit status of the command reading tells " +
-		"what it made of it."; isError || !strings.HasPrefix(text, want) {
+		"local pipe, and the command reading it saw the end of its input; the local pipe is deleted. The command " +
+		"writing closed its end, its exit status telling whether that was all; the exit status of the command " +
+		"reading tells what it made of it."; isError || !strings.HasPrefix(text, want) {
 		t.Errorf("expected the portal told done, got %v: %q, expected %q", isError, text, want)
 	}
 	if data := received(t, read); !bytes.Equal(data, content) {
@@ -696,9 +698,9 @@ func TestPipeFromPipeDoneOverCancel(t *testing.T) {
 	close(answer)
 	returnsSoon(t, "the cancel", answered)
 	if want := "Too late to cancel: Delivered what was written into /remote/in.pipe into out.pipe (64 KiB): all of it " +
-		"was written into the local pipe, and the command reading it saw the end of its input; both pipes are deleted. " +
-		"The command writing closed its end, its exit status telling whether that was all; the exit status of the " +
-		"command reading tells what it made of it."; isError || text != want {
+		"was written into the local pipe, and the command reading it saw the end of its input; the local pipe is " +
+		"deleted. The command writing closed its end, its exit status telling whether that was all; the exit status " +
+		"of the command reading tells what it made of it."; isError || text != want {
 		t.Errorf("expected the stream told delivered, the cancel too late, got %v: %q, expected %q", isError, text, want)
 	}
 	expectNothingLeft(t, tr.dir)

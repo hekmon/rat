@@ -1579,9 +1579,11 @@ func (t *transfers) runUploadPipe(ctx context.Context, j *job, source *os.File) 
 	case err != nil:
 		return t.failureText(j, err)
 	}
-	// Q4: delivered, not used
+	// Q4: delivered, not used. The pipe is ratd's alone here, rat having made none: nothing of what
+	// became of it is said, this answer being the upload ending whole and carrying no text of
+	// ratd's, and a pipe ratd could not delete is in ratd's log.
 	return fmt.Sprintf("Delivered %s into %s (%s): all of it was written into the pipe, and the command reading it "+
-		"saw the end of its input; the pipe is deleted. Its exit status tells what it made of it.", j.request.local,
+		"saw the end of its input. Its exit status tells what it made of it.", j.request.local,
 		j.request.remote, sizeText(j.moved.Load())), false, false
 }
 

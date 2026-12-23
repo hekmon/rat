@@ -1100,3 +1100,136 @@ func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestLocalPipeMissingAtMakeTellsWhichWentMissing guards the two states behind one errno: making the
+// pipe of a portal fails with nothing at a path, and that path is the directory of the pipe in one
+// and the pipe's own name in the other. Where the mkfifo is what failed, the directory is missing,
+// nothing was made, and the agent is told to make the directory. Where the mkfifo made the pipe and
+// the hold a moment later found nothing — the seam removing the name in that one call — the
+// directory is there and making it would fix nothing: the refusal names the pipe itself, says
+// nothing was removed, and leaves the name with whatever is at it. Neither state depends on a
+// privilege: the seam removes a name of the test's own directory.
+func TestLocalPipeMissingAtMakeTellsWhichWentMissing(t *testing.T) {
+	tt := startTransfers(t)
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 1<<10, 0o644)
+	args := map[string]any{"remote_path": remote, "local_path": "missing/out.pipe", "local_pipe": true}
+	text, isError := tt.call(t, downloadTool, args)
+	if want := "Making the pipe missing/out.pipe failed: no such file or directory. Its directory must exist: none " +
+		"is made for a pipe."; !isError || text != want {
+		t.Errorf("expected the directory named as the cause, got %v: %q, expected %q", isError, text, want)
+	}
+	// the name of the pipe taken away inside the one call Make leaves between its mkfifo and the
+	// hold, where the hold and the look after it both find nothing: the directory is there, the
+	// mkfifo having needed it
+	pipe.Making = func(made string) {
+		if err := os.Remove(made); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { pipe.Making = func(string) {} })
+	args["local_path"] = "out.pipe"
+	text, isError = tt.call(t, downloadTool, args)
+	if want := "Making the pipe out.pipe failed: no such file or directory. The pipe was made and its name was gone " +
+		"before rat took hold of it: nothing was removed, and that name is left with whatever is at it. Call " +
+		"download_file again."; !isError || text != want {
+		t.Errorf("expected the pipe itself named as the cause, got %v: %q, expected %q", isError, text, want)
+	}
+	if _, err := os.Lstat(filepath.Join(tt.local, "out.pipe")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected nothing at the name of the pipe, rat having removed nothing, got %v", err)
+	}
+}
+
+// TestPipeFromPipeDeliveredWithTheLocalPipeLeft guards the one answer of a portal from a remote pipe
+// that says both pipes at once: the stream delivered whole. It tells what became of the local pipe
+// and nothing of ratd's, which rat never sees the removal of — and where its own removal did not
+// clear the path, the sentence that says deleted is the one that must not be said. The directory of
+// the local pipe keeps its search bit at the instant between the mkfifo and the hold and loses its
+// write bit, so the portal opens and every unlink in that directory is refused: the delivered answer
+// then says the local pipe could not be deleted, and carries once the sentence of what was left.
+// Where the privilege of the run deletes in that directory all the same, the removal clears the path
+// and the same answer says the local pipe deleted and nothing of a removal, which is asserted
+// instead.
+func TestPipeFromPipeDeliveredWithTheLocalPipeLeft(t *testing.T) {
+	const k = 64 << 10
+	content := pipeFromPipeContent(k)
+	tr := pipeFromPipeFake(t, func(w http.ResponseWriter, r *http.Request) {
+		portalHeaders(w)
+		_, _ = w.Write(content)
+		_ = http.NewResponseController(w).Flush()
+	}, noPortalThere, func() {})
+	held := filepath.Join(tr.dir, "held")
+	if err := os.Mkdir(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	allow := func() {
+		if err := os.Chmod(held, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(allow)
+	// the control of TestLocalPipeLeftByIdentityIsTold: a name of that directory which is not the
+	// pipe's, whose unlink is the call the removal is about to make, under the same mode, asked of
+	// the kernel rather than read from a uid or a capability
+	control := filepath.Join(held, "control")
+	if err := os.WriteFile(control, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var refused atomic.Value
+	pipe.Making = func(string) {
+		if err := os.Chmod(held, 0o500); err != nil {
+			t.Error(err)
+		}
+		reason := ""
+		if err := unix.Unlink(control); err != nil {
+			reason = err.Error()
+		}
+		refused.Store(reason)
+	}
+	t.Cleanup(func() { pipe.Making = func(string) {} })
+	args := map[string]any{"remote_path": "/remote/in.pipe", "local_path": "held/out.pipe",
+		"remote_pipe": true, "local_pipe": true}
+	if text, _ := soonDownload(t, tr, args); !strings.HasPrefix(text, "The portal is open: ") {
+		t.Fatalf("expected the portal ready, got %q", text)
+	}
+	read, _ := readPipe(t, filepath.Join(held, "out.pipe"), 0, nil)
+	text, isError := callTold(t, tr, context.Background(), downloadTool, args)
+	// the mode back before anything else: a look of the path and the cleanup of the directory need it
+	allow()
+	if data := received(t, read); !bytes.Equal(data, content) {
+		t.Errorf("expected the stream whole and in order, got %d bytes", len(data))
+	}
+	delivered := "Delivered what was written into /remote/in.pipe into held/out.pipe (64 KiB): all of it was written " +
+		"into the local pipe, and the command reading it saw the end of its input; the local pipe "
+	reason, _ := refused.Load().(string)
+	if reason == "" {
+		// the branch named: this test asserts either state and skips neither, so a verbose run says
+		// which one it reached by this line alone
+		t.Log("the mode of the directory denied this run no unlink: the removal of the local pipe cleared its path")
+		if want := delivered + "is deleted."; isError || !strings.HasPrefix(text, want) {
+			t.Errorf("expected the local pipe told deleted, got %v: %q, expected %q", isError, text, want)
+		}
+		if strings.Contains(text, "Removing the pipe made at") {
+			t.Errorf("expected nothing told of a removal that cleared the path, got %q", text)
+		}
+		return
+	}
+	t.Logf("the mode of the directory denied the unlink of a name it holds: %s", reason)
+	if want := delivered + "could not be deleted."; isError || !strings.HasPrefix(text, want) {
+		t.Errorf("expected the local pipe told left, got %v: %q, expected %q", isError, text, want)
+	}
+	left := pipe.LeftText("held/out.pipe", errors.New(reason))
+	if n := strings.Count(text, left); n != 1 {
+		t.Errorf("expected the delivered answer to carry %q once, got it %d times: %q", left, n, text)
+	}
+	if strings.Contains(text, "pipe is deleted") || strings.Contains(text, "both pipes are deleted") {
+		t.Errorf("expected no pipe told deleted, the removal having left one, got %q", text)
+	}
+	path := filepath.Join(held, "out.pipe")
+	if info, err := os.Lstat(path); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("expected the local pipe still at %s, its removal having failed, got %v, %v", path, info, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Error(err)
+	}
+}

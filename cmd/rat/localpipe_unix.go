@@ -239,18 +239,28 @@ func (t *transfers) pipeFromPipeOpeningText(j *job, err, left error) (string, bo
 //     Returning closes the download, which cuts the link: ratd, seeing it, deletes its pipe.
 //
 // left is why the removal of p did not clear its path, nil where it did (see removePipe): the texts
-// below say the local pipe deleted only where it was, and the caller tells what was left.
+// below say the local pipe deleted only where it was, and the caller tells what was left. Of ratd's
+// pipe they say what ratd told rat and no more — its trailer where it sent one, its answer to a
+// close, nothing at all where the stream simply ended: rat never sees ratd's own removal, and a
+// pipe ratd could not delete is in ratd's log.
 func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, end pipe.End, reached bool,
 	left error, closeEnd func(), closed func() closeAnswer) (string, bool, bool) {
 	q := j.request
 	if reached && end.File != nil && !end.Left && !end.NotMade && end.PipeErr == nil && end.LinkErr == nil {
 		closeEnd()
 		closed()
-		// Q3, Q4: delivered, not used; a command failing closes its end too
+		// Q3, Q4: delivered, not used; a command failing closes its end too. Only the local pipe
+		// is told of: ratd said nothing of its own, this answer being the stream ending whole and
+		// carrying no text of ratd's at all, and whether ratd's removal cleared its path is in
+		// ratd's log.
+		deleted := "is deleted"
+		if left != nil {
+			deleted = "could not be deleted"
+		}
 		return fmt.Sprintf("Delivered what was written into %s into %s (%s): all of it was written into the local "+
-			"pipe, and the command reading it saw the end of its input; both pipes are deleted. The command writing "+
+			"pipe, and the command reading it saw the end of its input; the local pipe %s. The command writing "+
 			"closed its end, its exit status telling whether that was all; the exit status of the command reading "+
-			"tells what it made of it.", q.remote, q.local, sizeText(p.Moved())), false, false
+			"tells what it made of it.", q.remote, q.local, sizeText(p.Moved()), deleted), false, false
 	}
 	cause := ""
 	if end.LinkErr != nil && !j.cancelWasAsked() && ctx.Err() == nil {
@@ -748,9 +758,11 @@ func (t *transfers) runUploadPipeToPipe(ctx context.Context, j *job) (text strin
 // answer to a close) or by the cut rat saw; the one writing into p from end, how its pump ended,
 // reached false if it was abandoned, and closedByCommand, the command having closed its end. left
 // is why the removal of p did not clear its path, nil where it did (see removePipe): the local pipe
-// is told deleted only where it was, the caller telling what was left. err is what the portal
-// returned, answer how a cancel closed it. Two pipes being in play, the local one is named before
-// what its command saw.
+// is told deleted only where it was, the caller telling what was left. Of the remote pipe they say
+// what ratd told rat and no more — its trailer, its answer to a close, nothing at all where the
+// upload simply ended — rat never seeing ratd's own removal, whose failure is in ratd's log. err is
+// what the portal returned, answer how a cancel closed it. Two pipes being in play, the local one is
+// named before what its command saw.
 func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, closedByCommand bool, left,
 	err error, answer closeAnswer) (string, bool, bool) {
 	q := j.request
@@ -769,11 +781,13 @@ func (t *transfers) pipeToPipeText(j *job, p *pipe.Pipe, end pipe.End, reached, 
 	}
 	switch {
 	case err == nil:
-		// Q3, Q4: delivered, not used; a command failing closes its end too
+		// Q3, Q4: delivered, not used; a command failing closes its end too. Only the local pipe is
+		// told of: the upload ended whole and its answer carries no text of ratd's, so rat saw
+		// nothing of ratd's own removal, which ratd's log tells.
 		return fmt.Sprintf("Delivered what was written into %s into %s (%s): all of it was written into the pipe "+
-			"there, and the command reading it saw the end of its input; both pipes are deleted. The command writing "+
+			"there, and the command reading it saw the end of its input; the local pipe %s. The command writing "+
 			"closed its end, its exit status telling whether that was all; the exit status of the command reading "+
-			"tells what it made of it.", q.local, q.remote, sizeText(j.moved.Load())), false, false
+			"tells what it made of it.", q.local, q.remote, sizeText(j.moved.Load()), deleted), false, false
 	case answer.asked:
 		// the close in its trailer, or the cut that followed it
 		text, isError, canceled := closedText(j, answer)
@@ -836,7 +850,13 @@ func (b movingBody) Read(p []byte) (int, error) {
 // pipe it did not make, but for the one name a pipe nothing names is removed by); anything else as
 // the system tells it, the pipe made then removed, taking hold of it being what failed then — and
 // where that removal did not clear the path, what it left is told with the reason, nothing removing
-// it later (Q9 again, a live rat leaving a pipe too). No directory is made for a pipe (P1).
+// it later (Q9 again, a live rat leaving a pipe too).
+//
+// Nothing at a path tells two states apart, and the sentence names the one that happened: the
+// directory of the pipe missing, where the mkfifo is what failed and no directory is made for a
+// pipe (P1), and the pipe's own name gone, where the mkfifo made it and the hold found nothing
+// there. The second is not a path the agent prepares, and the directory sentence would send it to
+// make a directory that is already there.
 //
 // The pipe made is the claim of the portal on its local path, recorded so that another job reaching
 // that file under another name finds it (see claims.go).
@@ -847,7 +867,19 @@ func (t *transfers) makePipe(j *job, p *pipe.Pipe) string {
 		case errors.Is(err, fs.ErrExist):
 			return t.pipeExistsText(j)
 		case errors.Is(err, fs.ErrNotExist):
-			return t.localFailure(err, "Making the pipe", local) + " Its directory must exist: none is made for a pipe."
+			text := t.localFailure(err, "Making the pipe", local)
+			var notHeld *pipe.NotHeld
+			if errors.As(err, &notHeld) {
+				// The mkfifo made the pipe and the hold found nothing at its path: the directory
+				// was there, the mkfifo needing it, and what went is the pipe itself, taken away
+				// inside the one call Make leaves open. The directory sentence names a cause this
+				// state does not have and sends the agent to make a directory that is there. No
+				// removal is attempted either, this branch returning before one: nothing of the
+				// pipe was found to remove, so no hand is asked to deal with anything.
+				return text + fmt.Sprintf(" The pipe was made and its name was gone before rat took hold of it: "+
+					"nothing was removed, and that name is left with whatever is at it. Call %s again.", j.request.tool)
+			}
+			return text + " Its directory must exist: none is made for a pipe."
 		}
 		// Anything else: the pipe was made and taking hold of it is what failed, so what was made
 		// is removed — by what the look of it named, or by its name alone where that look failed

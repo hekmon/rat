@@ -62,8 +62,9 @@ func soonTold(t *testing.T, tr *transfers, args map[string]any) (string, bool) {
 // TestRealRatdPipeToPipe guards a pipe into a pipe against ratd: the first call answers ready before
 // any command, both pipes existing as pipes, the local one named by its full path, nothing flowed
 // (P2, Q14); several MiB written into the local pipe in pieces reach the command reading the remote
-// one whole and in order, then the end of its input (P3, P4); the call tells it delivered, both
-// pipes deleted, nothing left in the transfers directory (P10).
+// one whole and in order, then the end of its input (P3, P4); the call tells it delivered and the
+// local pipe deleted, saying nothing of ratd's pipe, which rat never sees the removal of; and
+// nothing is left in the transfers directory (P10), the disk being what says the remote pipe went.
 func TestRealRatdPipeToPipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipetopipe")
 	tr := inProcess(t, tt, tt.local)
@@ -99,9 +100,9 @@ func TestRealRatdPipeToPipe(t *testing.T) {
 	}
 	text, isError = callTold(t, tr, context.Background(), uploadTool, args)
 	if want := "Delivered what was written into in.pipe into " + remote + " (6 MiB): all of it was written into the " +
-		"pipe there, and the command reading it saw the end of its input; both pipes are deleted. The command writing " +
-		"closed its end, its exit status telling whether that was all; the exit status of the command reading tells " +
-		"what it made of it."; isError || text != want {
+		"pipe there, and the command reading it saw the end of its input; the local pipe is deleted. The command " +
+		"writing closed its end, its exit status telling whether that was all; the exit status of the command " +
+		"reading tells what it made of it."; isError || text != want {
 		t.Errorf("expected the portal told done, got %v: %q, expected %q", isError, text, want)
 	}
 	if data := received(t, read); !bytes.Equal(data, content) {
