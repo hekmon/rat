@@ -1230,7 +1230,7 @@ aside, which tells that ratd's side is not known.
 | Cut, nothing held | the link lost or the source failing, the destination a file: the file untouched, a command still writing got a broken pipe. A command that had closed its end, all it wrote taken, saw nothing of what failed after it: ratd failing to write the file, untouched, or its answer lost, the file then written or not, as for a file upload | fixes the cause, opens again; the answer lost, checks the file first |
 | Broken | the same, the destination a pipe: its command waits | stops that command in its terminal, then calls with `cancel` |
 | Closed | `cancel` was asked | stops a command still reading, and does not trust what it made of a stream that was not whole |
-| Refused | it could not open | fixes the cause; nothing was left |
+| Refused | it could not open | fixes the cause; nothing was left, but for a pipe the refusal names (P2) |
 
 **Limits.** Each is a line a finding is closed with.
 
