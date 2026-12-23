@@ -66,6 +66,12 @@ jobs:
               CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build "${commands[@]}"
             done
           done
+      # A chmod binds an ordinary user only: as uid 0 holding cap_dac_override, the tests resting on
+      # a mode that denies a call would assert the ordinary ending instead (see the modes job, which
+      # keeps uid 0 on purpose). What these runners run as is GitHub's to change, so each run says
+      # it, rather than a reader taking it from their documentation.
+      - name: The uid this job runs as
+        run: id -u
       # Docker is there: TestMinimumTmux runs
       - name: Test
         run: go test -count=1 ./...
@@ -113,6 +119,12 @@ jobs:
         run: |
           brew install tmux bash
           echo "$(brew --prefix)/bin" >>"$GITHUB_PATH"
+      # A chmod binds an ordinary user only: as uid 0 holding cap_dac_override, the tests resting on
+      # a mode that denies a call would assert the ordinary ending instead (see the modes job, which
+      # keeps uid 0 on purpose). What these runners run as is GitHub's to change, so each run says
+      # it, rather than a reader taking it from their documentation.
+      - name: The uid this job runs as
+        run: id -u
       # -short: no Docker on these runners, TestMinimumTmux runs on Ubuntu. One package at a time
       # and verbose, so that each test is printed as it starts, with limits of its own under the
       # job's: this step hung on these runners (twice on 2026-11-24, where it had taken a minute),
@@ -148,8 +160,8 @@ jobs:
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/tests/pipe.test" ./internal/pipe
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/tests/ratd.test" ./cmd/ratd
-      # The pipes of internal/pipe need nothing of the image, and the one test of ratd taken here
-      # neither: it serves a portal and never starts a terminal, so no tmux is installed. The rest
+      # The pipes of internal/pipe need nothing of the image, and the tests of ratd taken here
+      # neither: each serves a portal and never starts a terminal, so no tmux is installed. The rest
       # of ratd's tests are not run as uid 0: the containers above run them as a user of their own.
       # Verbose, where the jobs running the whole suite are not: these few tests do not drown a
       # reader, and the log is then the only trace this job leaves of what it ran — the tests it
@@ -160,5 +172,6 @@ jobs:
             -v "$RUNNER_TEMP/tests:/tests:ro" debian:bookworm sh -c '
               status=0
               /tests/pipe.test -test.v -test.count=1 || status=1
-              /tests/ratd.test -test.v -test.count=1 -test.run TestPortalPipeLeftIsTold || status=1
+              /tests/ratd.test -test.v -test.count=1 \
+                -test.run "TestPortalPipeLeftIsTold|TestPortalPipeLeftByIdentityIsTold" || status=1
               exit "$status"'
