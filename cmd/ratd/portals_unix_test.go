@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -128,6 +129,103 @@ func TestPortalPipeLeftIsTold(t *testing.T) {
 	}
 	if info, err := os.Lstat(path); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
 		t.Errorf("expected the pipe still at %s, nothing of ratd having removed it, got %v, %v", path, info, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestPortalPipeLeftByIdentityIsTold guards the other pipe a running ratd leaves on disk: the one
+// it made and held, whose removal is what failed. The directory of the pipe keeps its search bit at
+// the instant between the mkfifo and the hold and loses its write bit, so the hold succeeds and the
+// portal opens, while every unlink in that directory is refused from then on. The close the agent
+// asks removes the pipe, is refused, and what was left is told once in the journal, with the path
+// and the reason the system gave, where nothing was told at all before: no refusal carries this
+// state, the opening having succeeded. The pipe is still at its path and no portal is held there.
+// Where the privilege of the run deletes in that directory all the same, the removal clears the
+// path and there is nothing to tell, which is asserted instead.
+func TestPortalPipeLeftByIdentityIsTold(t *testing.T) {
+	pt := startPortals(t)
+	held := filepath.Join(pt.home, "held")
+	if err := os.Mkdir(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	allow := func() {
+		if err := os.Chmod(held, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(allow)
+	// The control is a name of that directory which is not the pipe's: its unlink is the call the
+	// removal of the pipe is about to make, under the same mode, in the same directory, asked of
+	// the kernel rather than read from a uid or a capability (see denyAt in internal/pipe). It
+	// holds the reason that unlink was refused, empty where it was not: a run walking through the
+	// mode deletes in that directory, and the removal then clears the path. Written on the
+	// goroutine serving the opening, read once the close is answered.
+	control := filepath.Join(held, "control")
+	if err := os.WriteFile(control, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var refused atomic.Value
+	path := filepath.Join(held, "out.pipe")
+	pipe.Making = func(string) {
+		// the search bit left, where contract 6's state takes every bit: the hold needs it, and
+		// the unlink of a name in that directory needs the write bit it loses
+		if err := os.Chmod(held, 0o500); err != nil {
+			t.Error(err)
+		}
+		reason := ""
+		if err := unix.Unlink(control); err != nil {
+			reason = err.Error()
+		}
+		refused.Store(reason)
+	}
+	t.Cleanup(func() { pipe.Making = func(string) {} })
+	resp, _ := pt.open(t, pt.alice, path)
+	if resp.StatusCode != http.StatusOK || pt.portalAt(path) == nil {
+		body, _ := readBody(t, resp.Body)
+		t.Fatalf("expected the portal open, the hold reaching the pipe through the search bit, got %s: %q",
+			resp.Status, body)
+	}
+	if closed, body := pt.closePortal(t, pt.alice, path); closed.StatusCode != http.StatusOK {
+		t.Fatalf("expected the portal closed as asked, got %s: %q", closed.Status, body)
+	}
+	// the mode back before anything else: a look of the path, the cleanup of the directory and a
+	// second portal at that path all need it
+	allow()
+	reason, _ := refused.Load().(string)
+	warnings := 0
+	for line := range strings.SplitSeq(pt.r.logs.String(), "\n") {
+		if !strings.Contains(line, "failed to delete the pipe of a portal") {
+			continue
+		}
+		warnings++
+		if !strings.Contains(line, "path="+path) || !strings.Contains(line, reason) {
+			t.Errorf("expected the path and the reason %q in the warning, got %q", reason, line)
+		}
+	}
+	if reason == "" {
+		// the branch named: this test asserts either state and skips neither, so a verbose run
+		// says which one it reached by this line alone
+		t.Log("the mode of the directory denied this run no unlink: the removal of the pipe cleared its path")
+		if warnings != 0 {
+			t.Errorf("expected nothing told of a removal that cleared the path, got %d warnings:\n%s", warnings,
+				pt.r.logs)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("expected the name of the pipe cleared, got %v", err)
+		}
+		return
+	}
+	t.Logf("the mode of the directory denied the unlink of a name it holds: %s", reason)
+	if warnings != 1 {
+		t.Errorf("expected one warning for the pipe the close could not delete, got %d:\n%s", warnings, pt.r.logs)
+	}
+	if held := pt.portalAt(path); held != nil {
+		t.Errorf("expected no portal held at %s", path)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("expected the pipe still at %s, the close having failed to remove it, got %v, %v", path, info, err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Error(err)

@@ -26,10 +26,11 @@ type Pipe struct {
 	// made is the pipe as made, taken from the descriptor holding it where one can be had (see
 	// pin), told apart from what may take its path later
 	made fs.FileInfo
-	// atPath tells the mkfifo made the pipe at path: the name is then the process's own to remove
-	// (Remove), whether what was made is named by anything or by nothing at all. Where the mkfifo
-	// is what failed nothing was made, and nothing is removed: the name is left as it is, with
-	// whatever may be at it.
+	// atPath tells the mkfifo made the pipe at path and nothing has removed it yet: the name is
+	// then the process's own to remove (Remove), whether what was made is named by anything or by
+	// nothing at all, and a removal clears it on its way, having had its one go at the name. Where
+	// the mkfifo is what failed nothing was made, and nothing is removed: the name is left as it
+	// is, with whatever may be at it.
 	atPath bool
 	// unpin lets go of what keeps made the pipe at its path alone (see pin)
 	unpin func()
@@ -569,16 +570,42 @@ func (o *Other) Close() {
 // later: that one name, whatever it holds by then — the pipe made, or what took its name since. It
 // deletes nothing where the mkfifo is what failed: nothing was made, and the name is left with
 // whatever is at it. What took the name inside the one call Make leaves open is what it took as
-// made, and is met here as the pipe itself. It returns the error of the removal, none if the pipe
-// was already gone: where it returns one, what is at that path is nobody's to know and the caller
-// tells it (LeftText).
+// made, and is met here as the pipe itself.
+//
+// It removes once: what Make recorded of the name is cleared here, so a second call on the same
+// pipe touches no path and returns nothing, whatever the first answered.
+//
+// It returns the reason the path may not be clear, none where it is: the error of the unlink, or
+// that of its own look of the path, which the comparison needs and which a directory denying it
+// leaves this process unable to make — the pipe is then neither removed nor known to be there.
+// Nothing at the path any more is a clear path, from the look as from the unlink, and so is another
+// file at the name, the pipe being no longer there. Where it returns an error, what is at that path
+// is nobody's to know and the caller tells it (LeftText).
 func (p *Pipe) Remove() error {
 	if !p.atPath {
 		return nil
 	}
+	// The name is this process's to remove once, and this call is that once: cleared before the
+	// attempt, since what follows may answer at any of three places. Three paths of cmd/rat reach
+	// the same pipe twice, leaving the pump and then ending the job, and the second call has
+	// nothing left to do: a second unlink is a retry of what the first was refused, on a name
+	// whatever took it meanwhile would answer, and a second failure is the same warning in the
+	// journal and the same sentence again in one answer.
+	p.atPath = false
 	if p.made != nil {
 		info, err := os.Lstat(p.path)
-		if err != nil || !os.SameFile(info, p.made) {
+		if err != nil {
+			// The look the comparison needs, refused by the directory holding the pipe: this
+			// process can not tell whether its own pipe is still at that name, so it unlinks
+			// nothing and gives what it could not find out as the reason. Answering nil here told
+			// every caller a clear path and left the pipe with nobody told at all, at the three
+			// parent modes of seven that deny the look and the unlink alike.
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !os.SameFile(info, p.made) {
 			return nil
 		}
 	}

@@ -986,3 +986,97 @@ func TestLocalPipeLeftIsTold(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestLocalPipeLeftByIdentityIsTold guards the other pipe a running rat leaves on disk: the one it
+// made and held, whose removal is what failed. The directory of the pipe keeps its search bit at
+// the instant between the mkfifo and the hold and loses its write bit, so the hold succeeds and the
+// portal opens, while every unlink in that directory is refused from then on. The cancel then asked
+// reaches that pipe twice, leaving the pump and ending the job, and what was left is told once in
+// the log — one warning and not two, naming the path and the reason the system gave — where nothing
+// was told at all before: no refusal carries this state, the opening having succeeded. The pipe is
+// still at its path. Where the privilege of the run deletes in that directory all the same, the
+// removal clears the path and there is nothing to tell, which is asserted instead.
+func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
+	tt := startTransfers(t)
+	held := filepath.Join(tt.local, "held")
+	if err := os.Mkdir(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	allow := func() {
+		if err := os.Chmod(held, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(allow)
+	// The control is a name of that directory which is not the pipe's: its unlink is the call the
+	// removal of the pipe is about to make, under the same mode, in the same directory, asked of
+	// the kernel rather than read from a uid or a capability (see denyAt in internal/pipe). It
+	// holds the reason that unlink was refused, empty where it was not: a run walking through the
+	// mode deletes in that directory, and the removals then clear the path. Written on the
+	// goroutine running the job, read once its cancel is answered.
+	control := filepath.Join(held, "control")
+	if err := os.WriteFile(control, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var refused atomic.Value
+	pipe.Making = func(string) {
+		// the search bit left, where contract 6's state takes every bit: the hold needs it, and
+		// the unlink of a name in that directory needs the write bit it loses
+		if err := os.Chmod(held, 0o500); err != nil {
+			t.Error(err)
+		}
+		reason := ""
+		if err := unix.Unlink(control); err != nil {
+			reason = err.Error()
+		}
+		refused.Store(reason)
+	}
+	t.Cleanup(func() { pipe.Making = func(string) {} })
+	remote := filepath.Join(tt.remote, "src.bin")
+	randomFile(t, remote, 1<<10, 0o644)
+	args := map[string]any{"remote_path": remote, "local_path": "held/out.pipe", "local_pipe": true}
+	tt.expect(t, downloadTool, args, false, "The portal is open: ")
+	// the cancel leaves the pump of the portal and then ends the job, each removing that pipe: the
+	// second call of the pair is the one G1's clearing makes a no-op
+	args["cancel"] = true
+	tt.call(t, downloadTool, args)
+	// the mode back before anything else: a look of the path, the cleanup of the directory and a
+	// second portal at that path all need it
+	allow()
+	path := filepath.Join(held, "out.pipe")
+	reason, _ := refused.Load().(string)
+	warnings := 0
+	for line := range strings.SplitSeq(tt.rat.logs.String(), "\n") {
+		if !strings.Contains(line, "failed to delete the pipe of a portal") {
+			continue
+		}
+		warnings++
+		if !strings.Contains(line, "path="+path) || !strings.Contains(line, reason) {
+			t.Errorf("expected the path and the reason %q in the warning, got %q", reason, line)
+		}
+	}
+	if reason == "" {
+		// the branch named: this test asserts either state and skips neither, so a verbose run
+		// says which one it reached by this line alone
+		t.Log("the mode of the directory denied this run no unlink: the removals of the pipe cleared its path")
+		if warnings != 0 {
+			t.Errorf("expected nothing told of a removal that cleared the path, got %d warnings:\n%s", warnings,
+				tt.rat.logs)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("expected the name of the pipe cleared, got %v", err)
+		}
+		return
+	}
+	t.Logf("the mode of the directory denied the unlink of a name it holds: %s", reason)
+	if warnings != 1 {
+		t.Errorf("expected one warning for the pipe the cancel could not delete, the same pipe reached twice, got "+
+			"%d:\n%s", warnings, tt.rat.logs)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("expected the pipe still at %s, the cancel having failed to remove it, got %v, %v", path, info, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Error(err)
+	}
+}

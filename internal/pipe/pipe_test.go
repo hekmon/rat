@@ -472,6 +472,118 @@ func TestRemoveByIdentityUnlinksWhatItNamed(t *testing.T) {
 	}
 }
 
+// TestRemoveByIdentityTellsWhatItCouldNotDelete guards what a removal by identity answers, and what
+// it leaves, where the directory holding the pipe refuses it: the pipe is made and held, that
+// directory then loses bits the removal needs, and the removal says what it could not do — the
+// reason of the unlink where the look succeeded, and the reason of its own look where that look is
+// what was refused, the process then unable to tell whether its pipe is still at that name. Where
+// the directory refuses nothing the path is cleared and nothing is told. Called again, on the same
+// pipe, a removal answers nothing and reaches no path in any of the three: the first had the one go
+// at the name, so the name a directory refused to delete is not unlinked by a second call once that
+// directory allows it again — a second unlink is a retry of what the first was refused, and reaches
+// whatever took the name meanwhile.
+func TestRemoveByIdentityTellsWhatItCouldNotDelete(t *testing.T) {
+	// reason is what a caller tells of an error of a removal, as LeftText takes it: the reason the
+	// system gave, which is what two calls refused by the same directory have in common.
+	reason := func(err error) error {
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			return pathErr.Err
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		what string
+		mode fs.FileMode
+	}{
+		{"a directory that lost its search bit", 0o400},
+		{"a directory that lost its write bit", 0o500},
+		{"a directory that lost nothing", 0o700},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			held := filepath.Join(t.TempDir(), "held")
+			if err := os.Mkdir(held, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			allow := func() {
+				if err := os.Chmod(held, 0o700); err != nil {
+					t.Error(err)
+				}
+			}
+			t.Cleanup(allow)
+			// The control is a name of that directory which is not the pipe's: a look of it and the
+			// unlink of it are the two calls the removal is about to make, under the same mode, in
+			// the same directory, asked of the kernel rather than read from a uid or a capability,
+			// which no model of them gets right (see denyAt). A run walking through the mode
+			// answers both, and the removal below then clears the path.
+			control := filepath.Join(held, "control")
+			if err := os.WriteFile(control, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(held, "out.pipe")
+			p := New(path, PumpReads)
+			if err := p.Make(); err != nil || p.Made() == nil {
+				t.Fatalf("expected the pipe made and held, got %v, %v", err, p.Made())
+			}
+			t.Cleanup(p.Unpin)
+			// no seam: the pipe is made and held first, and the mode falls between the two calls
+			// of this test, which is where the mode of a parent falls for a portal that opened
+			if err := os.Chmod(held, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			_, lookErr := os.Lstat(control)
+			var unlinkErr error
+			if lookErr == nil {
+				unlinkErr = unix.Unlink(control)
+			}
+			removed := p.Remove()
+			// the mode back before anything else: a look of the path, a second removal and the
+			// cleanup of the directory all need it (see denyAt)
+			allow()
+			var pathErr *fs.PathError
+			left := true
+			switch {
+			case lookErr != nil:
+				// the branch named: this test asserts every state and skips none, so a verbose run
+				// says which one it reached by this line alone
+				t.Logf("the mode denied the look the comparison needs: %v", lookErr)
+				if !errors.As(removed, &pathErr) || pathErr.Op != "lstat" || pathErr.Path != path ||
+					reason(removed) != reason(lookErr) {
+					t.Errorf("expected the look of the path told as it failed, %v, got %v", reason(lookErr), removed)
+				}
+			case unlinkErr != nil:
+				t.Logf("the mode denied the unlink the removal is: %v", unlinkErr)
+				if !errors.As(removed, &pathErr) || pathErr.Op != "unlink" || pathErr.Path != path ||
+					reason(removed) != reason(unlinkErr) {
+					t.Errorf("expected the unlink told as it failed, %v, got %v", reason(unlinkErr), removed)
+				}
+			default:
+				t.Log("the mode denied this run nothing: the removal cleared the path")
+				left = false
+				if removed != nil {
+					t.Errorf("expected the path cleared and nothing told, got %v", removed)
+				}
+			}
+			if again := p.Remove(); again != nil {
+				t.Errorf("expected a second removal of the same pipe to tell nothing, got %v", again)
+			}
+			info, err := os.Lstat(path)
+			switch {
+			case left && (err != nil || info.Mode().Type() != fs.ModeNamedPipe):
+				t.Errorf("expected the pipe still at %s, the removal refused and no second call reaching that name, "+
+					"got %v, %v", path, info, err)
+			case !left && !errors.Is(err, fs.ErrNotExist):
+				t.Errorf("expected the name cleared, got %v, %v", info, err)
+			}
+			if left {
+				if err := os.Remove(path); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
 // TestRemoveLeavesTheNameAMkfifoNeverTook guards the name of a pipe that was never made: a mkfifo
 // failing leaves nothing to remove, and what is at that name is someone else's (P1), whatever the
 // caller then does with the failure.
