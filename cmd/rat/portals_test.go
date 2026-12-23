@@ -66,7 +66,8 @@ func TestPortalCut(t *testing.T) {
 	cut()
 	text := tt.expect(t, downloadTool, args, true, "The portal from /remote/out.pipe to out.tar was cut after ")
 	if !strings.Contains(text, "out.tar is as it was. ratd deletes the pipe on the machine of the terminals as it "+
-		"sees the cut, the command writing into it getting a broken pipe: open the portal again once the cause is "+
+		"sees the cut, the command writing into it getting a broken pipe, and a removal the system refuses leaves the "+
+		"pipe at its name, which ratd's log tells, rat never seeing it: open the portal again once the cause is "+
 		"fixed.") {
 		t.Errorf("expected the cut told, the local file as it was, got %q", text)
 	}

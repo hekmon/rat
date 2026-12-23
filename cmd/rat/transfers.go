@@ -129,8 +129,8 @@ const downloadPortalDescription = " With remote_pipe, the source is a portal rat
 	"example: tar -c dir > PIPE, PIPE being remote_path), and call download_file again with the same paths to " +
 	"follow the copy. The local file is put in place once that command closes the pipe, its exit status telling " +
 	"whether what it wrote was all. There is no size: progress tells bytes only. cancel closes the portal, " +
-	"deleting the pipe, the command writing into it getting a broken pipe, and works with the same paths even " +
-	"after rat restarted."
+	"deleting the pipe and telling in its answer what it could not delete, the command writing into it getting a " +
+	"broken pipe, and works with the same paths even after rat restarted."
 
 // uploadPortalDescription tells, after transferDescription, what upload_file does with remote_pipe:
 // to stop midway, the command reading goes first, a close ending its input (Q2).
@@ -140,9 +140,9 @@ const uploadPortalDescription = " With remote_pipe, the destination is a portal 
 	"start, in a terminal, the command reading it (for example: tar -x < PIPE, PIPE being remote_path), and call " +
 	"upload_file again with the same paths to follow the copy. Done means your file was delivered whole into the " +
 	"pipe and its end closed, the command seeing the end of its input: its exit status tells what it made of it. " +
-	"To stop midway, stop the command reading first, then cancel: cancel closes the portal, deleting the pipe, a " +
-	"command still reading it seeing the end of its input on a stream that is not whole; it works with the same " +
-	"paths even after rat restarted."
+	"To stop midway, stop the command reading first, then cancel: cancel closes the portal, deleting the pipe and " +
+	"telling in its answer what it could not delete, a command still reading it seeing the end of its input on a " +
+	"stream that is not whole; it works with the same paths even after rat restarted."
 
 // toolDefinition is a tool as tools/list tells it.
 type toolDefinition struct {
@@ -1366,12 +1366,23 @@ func isReady(j *job) bool {
 	}
 }
 
+// remoteRemovalRefusedText tells what rat can not see of ratd's removal of its pipe: a removal the
+// system refused leaves the pipe at its name, and the warning ratd logs is the only account of it,
+// a cut carrying no text of ratd's at all. It is a clause of the sentence telling what ratd does
+// as it sees a cut, not a sentence of its own, so that the agent reading the deletion reads what
+// may have come of it in the same breath. The two texts that say what a cut does to ratd's pipe
+// (portalCutText and remoteCutText) say it in these words, one string reached from both: the pipe
+// is ratd's, and what became of it is one thing to say once.
+const remoteRemovalRefusedText = "and a removal the system refuses leaves the pipe at its name, which ratd's log " +
+	"tells, rat never seeing it"
+
 // portalCutText tells what a portal cut leaves. Its destination a file: the file as it was, the
-// pipe deleted by ratd as it sees the cut, the command writing into it getting a broken pipe, and
-// that the agent opens it again once the cause is fixed. Its destination a pipe, broken: ratd keeps
-// the end of the command reading open, which sees no end (P5), until the portal is closed; rat
-// does not know whether a command was reading, and ratd sees the cut only as one reads (Q15), its
-// pipe there until then: the agent is told the portal is not closed.
+// pipe ratd deletes as it sees the cut, the command writing into it getting a broken pipe, that the
+// agent opens it again once the cause is fixed, and what a removal the system refused leaves
+// (remoteRemovalRefusedText). Its destination a pipe, broken: ratd keeps the end of the command
+// reading open, which sees no end (P5), until the portal is closed; rat does not know whether a
+// command was reading, and ratd sees the cut only as one reads (Q15), its pipe there until then:
+// the agent is told the portal is not closed.
 func portalCutText(j *job) string {
 	if j.request.upload() {
 		return fmt.Sprintf("The portal is not closed on the machine of the terminals, which sees the cut only as a "+
@@ -1379,8 +1390,8 @@ func portalCutText(j *job) string {
 			"then call %s again with cancel to close the portal.", j.request.remote, j.request.tool)
 	}
 	return fmt.Sprintf("%s is as it was. ratd deletes the pipe on the machine of the terminals as it sees the cut, "+
-		"the command writing into it getting a broken pipe: open the portal again once the cause is fixed.",
-		j.request.local)
+		"the command writing into it getting a broken pipe, "+remoteRemovalRefusedText+": open the portal again "+
+		"once the cause is fixed.", j.request.local)
 }
 
 // noPortalsText tells the ratd at server older than the portals.

@@ -296,10 +296,12 @@ func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, e
 }
 
 // remoteCutText tells what a cut does to the remote pipe of q, a portal from a remote pipe: ratd
-// deletes it as it sees the cut, a command still writing into it getting a broken pipe (P6, P9).
+// deletes it as it sees the cut, a command still writing into it getting a broken pipe (P6, P9),
+// and a removal the system refused leaves it at its name (remoteRemovalRefusedText, the words
+// portalCutText says it in too).
 func remoteCutText(q transferRequest) string {
 	return fmt.Sprintf("ratd deletes the pipe %s as it sees the cut, a command still writing into it getting a broken "+
-		"pipe.", q.remote)
+		"pipe, "+remoteRemovalRefusedText+".", q.remote)
 }
 
 // pipeFromPipeText tells how j, a portal from a remote pipe into the local pipe p, ended, not done

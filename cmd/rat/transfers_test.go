@@ -636,7 +636,8 @@ func TestTransferTools(t *testing.T) {
 		!strings.Contains(tool.Description, "With local_pipe and remote_pipe together, both ends are portals") ||
 		!strings.Contains(tool.Description, "Start the command reading local_path in the background of your "+
 			"shell, and the command writing into remote_path in a terminal.") || !strings.Contains(tool.Description, "cancel closes "+
-		"both, deleting both pipes: to stop midway, stop the command reading first, then cancel.")) {
+		"both, deleting both pipes and telling in its answer what it could not delete: to stop midway, stop the "+
+		"command reading first, then cancel.")) {
 		t.Errorf("expected download_file telling its portals, a command at a local pipe in the background, how to "+
 			"stop one midway, and a pipe into a pipe, got %q", tool.Description)
 	}
@@ -647,7 +648,8 @@ func TestTransferTools(t *testing.T) {
 		"your shell, which otherwise waits on it") || !strings.Contains(tool.Description, "a new one gets the "+
 		"permissions of the pipe, 0600 minus the umask") || !strings.Contains(tool.Description, "With local_pipe and "+
 		"remote_pipe together, both ends are portals") || !strings.Contains(tool.Description, "cancel closes both, "+
-		"deleting both pipes: to stop midway, stop the command reading first, then cancel.")) {
+		"deleting both pipes and telling in its answer what it could not delete: to stop midway, stop the command "+
+		"reading first, then cancel.")) {
 		t.Errorf("expected upload_file telling its portals, how to stop one midway, a command at a local pipe in the "+
 			"background, the permissions a new file gets from a local pipe, and a pipe into a pipe, got %q",
 			tool.Description)

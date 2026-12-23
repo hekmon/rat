@@ -28,13 +28,17 @@ import (
 // A portal is closed by its path rather than by its request, which a client restarted no longer
 // has: DELETE on either endpoint of the transfers, naming the path in [HeaderPath] (see
 // [ClosePortal]). ratd closes the portal it holds at that path, whichever way it goes, for the
-// session of the client certificate, a portal of another session being none, packs it up (its pipe deleted first, then
-// its end closed), and answers once done, telling what the command at the pipe saw.
+// session of the client certificate, a portal of another session being none, packs it up (its pipe
+// deleted first, then its end closed, a removal the system refused leaving the pipe at its name),
+// and answers once done, telling what the command at the pipe saw and what that removal could not
+// delete.
 
 // ClosePortal asks the ratd at server, HOST:PORT, through client (see [HTTPClient]), to close the
 // portal it holds at path for the session of the client, on endpoint ([DownloadPath] or
 // [UploadPath]), and returns the sentence ratd wrote for the agent, and whether it closed one:
-// ratd answers once the portal packed up, its pipe deleted. Holding none there, ratd tells so,
+// ratd answers once the portal packed up, the sentence telling its pipe deleted, or, where the
+// system refused that removal, what it could not delete, the pipe left at its name. Holding none
+// there, ratd tells so,
 // closed false: nothing to close. A ratd older than the portals, which serves the transfers, holds
 // none either, and fails with [ErrNoPortals]; one older than the transfers with [ErrNoTransfers].
 // A refusal of ratd (a path it can not read, the checks of the client) is a [Refusal]; ratd not

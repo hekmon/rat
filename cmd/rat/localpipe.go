@@ -26,8 +26,8 @@ const downloadLocalPipeDescription = " With local_pipe, the destination is a por
 	"PIPE &, PIPE being that path), and call download_file again with the same paths to follow the copy. Done " +
 	"means the remote file was delivered whole into the pipe and its end closed, the command seeing the end of " +
 	"its input: its exit status tells what it made of it. To stop midway, stop the command reading first, then " +
-	"cancel: cancel closes the portal, deleting the pipe, a command still reading it seeing the end of its input " +
-	"on a stream that is not whole."
+	"cancel: cancel closes the portal, deleting the pipe and telling in its answer what it could not delete, a " +
+	"command still reading it seeing the end of its input on a stream that is not whole."
 
 // downloadPipeToPipeDescription tells, after downloadLocalPipeDescription, what download_file does
 // with both local_pipe and remote_pipe: two commands to start, each where its pipe is; cancel
@@ -37,8 +37,8 @@ const downloadPipeToPipeDescription = " With local_pipe and remote_pipe together
 	"(nothing may exist at either, their directories must), and what a command writes into the first is what a " +
 	"command reads from the second. Start the command reading local_path in the background of your shell, and the " +
 	"command writing into remote_path in a terminal. Done means all that was written was delivered into the local " +
-	"pipe and its end closed. cancel closes both, deleting both pipes: to stop midway, stop the command reading " +
-	"first, then cancel."
+	"pipe and its end closed. cancel closes both, deleting both pipes and telling in its answer what it could not " +
+	"delete: to stop midway, stop the command reading first, then cancel."
 
 // uploadLocalPipeDescription tells, after uploadPortalDescription, what upload_file does with
 // local_pipe: the command writing runs in the background of the shell, which otherwise waits on
@@ -51,8 +51,9 @@ const uploadLocalPipeDescription = " With local_pipe, the source is a portal rat
 	"path), and call upload_file again with the same paths to follow the copy. The remote file is written once " +
 	"that command closes the pipe, its exit status telling whether what it wrote was all: overwrite and in_place " +
 	"apply to it as to any upload, and a new one gets the permissions of the pipe, 0600 minus the umask. There is " +
-	"no size: progress tells bytes only. cancel closes the portal before that, deleting the pipe, the command " +
-	"writing into it getting a broken pipe, and leaves the remote file as a cancel leaves it."
+	"no size: progress tells bytes only. cancel closes the portal before that, deleting the pipe and telling in its " +
+	"answer what it could not delete, the command writing into it getting a broken pipe, and leaves the remote " +
+	"file as a cancel leaves it."
 
 // uploadPipeToPipeDescription tells, after uploadLocalPipeDescription, what upload_file does with
 // both local_pipe and remote_pipe: two commands to start, each where its pipe is; cancel closing
@@ -62,8 +63,8 @@ const uploadPipeToPipeDescription = " With local_pipe and remote_pipe together, 
 	"may exist at either, their directories must), and what a command writes into the first is what a command " +
 	"reads from the second. Start the command reading remote_path in a terminal, and the command writing into " +
 	"local_path in the background of your shell. Done means all that was written was delivered into the remote " +
-	"pipe and its end closed. cancel closes both, deleting both pipes: to stop midway, stop the command reading first, then " +
-	"cancel."
+	"pipe and its end closed. cancel closes both, deleting both pipes and telling in its answer what it could not " +
+	"delete: to stop midway, stop the command reading first, then cancel."
 
 // localPipeReadyText tells the portal of j, with a local pipe, open: the pipe made at its full
 // path (Q14), nothing flowed, the command at it, reading for a download, writing for an upload, the

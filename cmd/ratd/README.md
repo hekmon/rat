@@ -1162,6 +1162,10 @@ a stop delayed by nothing (P12). Inside, an answer may tell the instant before o
 and a command may be given what either gives. Such a finding is a limit, its line below (Q16 and
 Q23 are of that kind), and no code.
 
+Where the system refuses the removal of a pipe, the pipe is left at its name, which the side that
+made it tells, in the answer where there is one and in the log always: a sentence saying a pipe is
+deleted says the removal was attempted, not that the path is clear.
+
 **Guarantees.**
 
 - **P1. The pipes are the portal's.** A portal makes its pipes, at the paths named: rat the local

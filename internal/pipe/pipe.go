@@ -201,7 +201,9 @@ type End struct {
 // thing that reaches it: a command waiting at its other end is let in, and sees it closed at once.
 // It returns the end opened, or how the pump ends. An open failing once closing is set is a leave,
 // not a failure of the pipe: whoever leaves deletes the name of the pipe, which a pump that had
-// not reached its open yet then no longer finds.
+// not reached its open yet then no longer finds. Where that removal was refused the name is there
+// still and such an open may reach the pipe: the look at closing after it makes that one a leave
+// as well.
 func (p *Pipe) openEnd(flag int) (*os.File, *End) {
 	file, err := os.OpenFile(p.path, flag, 0)
 	if err != nil {

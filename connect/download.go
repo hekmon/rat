@@ -55,7 +55,8 @@ type DownloadOptions struct {
 // The answer must echo [HeaderPipe]: one without it, from a ratd older than the portals which took
 // the request for a file transfer, fails with [ErrNoPortals], whatever it answered, a file sent
 // from that path or a refusal. Closing the download, or cancelling ctx, cuts the link, which ratd
-// takes as the end of the portal, deleting its pipe.
+// takes as the end of the portal, deleting its pipe; where the system refuses that removal the pipe
+// is left at its name, which ratd's log alone tells, a cut being answered by nothing.
 func StartDownload(ctx context.Context, client *http.Client, server, path string, options DownloadOptions) (
 	*Download, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, transferURL(server, DownloadPath), nil)
