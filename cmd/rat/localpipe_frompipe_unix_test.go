@@ -275,9 +275,9 @@ func TestRealRatdPipeFromPipeReaderLeaves(t *testing.T) {
 	text, isError := soonDownload(t, tr, pipeFromPipeArgs(remote, nil))
 	if !isError || !strings.HasPrefix(text, "The command reading out.pipe left before the end of the stream, after ") ||
 		!strings.Contains(text, " were written into the local pipe: read why in its shell. The local pipe is deleted. "+
-			"The link to ratd is cut: ratd deletes the pipe "+remote+" as it sees the cut, a command still writing into "+
-			"it getting a broken pipe, and a removal the system refuses leaves the pipe at its name, which ratd's log "+
-			"tells, rat never seeing it.") {
+			"The link to ratd is cut: ratd alone sees what the cut leaves of the pipe "+remote+", a command still "+
+			"writing into it getting a broken pipe, and a removal the system refuses leaves the pipe at its name, "+
+			"which ratd's log tells, rat never seeing it.") {
 		t.Errorf("expected the command reading told leaving, and the cut, got %v: %q", isError, text)
 	}
 	expectNoPipe(t, remote)
@@ -493,11 +493,11 @@ func TestRealRatdPipeFromPipeLinkLost(t *testing.T) {
 	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
 	text, isError := soonDownload(t, tr, pipeFromPipeArgs(remote, nil))
 	if !isError || !strings.HasPrefix(text, "The portal from "+remote+" to out.pipe is broken after 64 KiB were written "+
-		"into the local pipe. The copy was cut: ") || !strings.HasSuffix(text, " ratd deletes the pipe "+remote+" as it "+
-		"sees the cut, a command still writing into it getting a broken pipe, and a removal the system refuses leaves "+
-		"the pipe at its name, which ratd's log tells, rat never seeing it. The local pipe out.pipe is deleted, but a "+
-		"command reading it still waits, having seen no end of its input: stop it in its shell, then call "+
-		"download_file again with cancel to close the portal.") {
+		"into the local pipe. The copy was cut: ") || !strings.HasSuffix(text, " ratd alone sees what the cut leaves "+
+		"of the pipe "+remote+", a command still writing into it getting a broken pipe, and a removal the system "+
+		"refuses leaves the pipe at its name, which ratd's log tells, rat never seeing it. The local pipe out.pipe is "+
+		"deleted, but a command reading it still waits, having seen no end of its input: stop it in its shell, then "+
+		"call download_file again with cancel to close the portal.") {
 		t.Errorf("expected the portal told broken by the cut, got %v: %q", isError, text)
 	}
 	expectNoPipe(t, remote)
@@ -530,9 +530,9 @@ func TestRealRatdPipeFromPipeNotThePipe(t *testing.T) {
 	returnsSoon(t, "the portal", j.done)
 	text, isError := soonDownload(t, tr, pipeFromPipeArgs(remote, nil))
 	if want := "out.pipe is no longer the local pipe of the portal: something took its place before a command opened " +
-		"it, left as it is. Nothing was written into it. The link to ratd is cut: ratd deletes the pipe " + remote +
-		" as it sees the cut, a command still writing into it getting a broken pipe, and a removal the system refuses " +
-		"leaves the pipe at its name, which ratd's log tells, rat never seeing it."; !isError ||
+		"it, left as it is. Nothing was written into it. The link to ratd is cut: ratd alone sees what the cut leaves " +
+		"of the pipe " + remote + ", a command still writing into it getting a broken pipe, and a removal the system " +
+		"refuses leaves the pipe at its name, which ratd's log tells, rat never seeing it."; !isError ||
 		!strings.HasPrefix(text, want) {
 		t.Errorf("expected the pipe told replaced, got %v: %q, expected %q", isError, text, want)
 	}
@@ -565,7 +565,7 @@ func noPortalThere(w http.ResponseWriter, r *http.Request) {
 }
 
 // TestPipeFromPipeCut guards the link cut once the command reading got K bytes (P5, P9): broken,
-// with the cause and what ratd does with its pipe as it sees the cut, the command reading still
+// with the cause and what the cut leaves of ratd's pipe left to ratd, the command reading still
 // waiting; the cancel then tells the break and the close, with ratd's answer to it, the command
 // seeing the end of its input after K bytes.
 func TestPipeFromPipeCut(t *testing.T) {
@@ -591,9 +591,9 @@ func TestPipeFromPipeCut(t *testing.T) {
 	}
 	close(cut)
 	waitUntil(t, "the portal broken", func() bool { return isBroken(onlyJob(t, tr)) })
-	cause := "The copy was cut: unexpected EOF. ratd deletes the pipe /remote/in.pipe as it sees the cut, a command " +
-		"still writing into it getting a broken pipe, and a removal the system refuses leaves the pipe at its name, " +
-		"which ratd's log tells, rat never seeing it."
+	cause := "The copy was cut: unexpected EOF. ratd alone sees what the cut leaves of the pipe /remote/in.pipe, a " +
+		"command still writing into it getting a broken pipe, and a removal the system refuses leaves the pipe at its " +
+		"name, which ratd's log tells, rat never seeing it."
 	if text, isError := soonDownload(t, tr, args); !isError || text != "The portal from /remote/in.pipe to out.pipe is "+
 		"broken after 100 KiB were written into the local pipe. "+cause+" The local pipe out.pipe is deleted, but a "+
 		"command reading it still waits, having seen no end of its input: stop it in its shell, then call "+

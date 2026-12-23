@@ -295,13 +295,16 @@ func (t *transfers) endPipeFromPipe(ctx context.Context, j *job, p *pipe.Pipe, e
 	return t.pipeFromPipeText(j, p, end, cause, left, answer)
 }
 
-// remoteCutText tells what a cut does to the remote pipe of q, a portal from a remote pipe: ratd
-// deletes it as it sees the cut, a command still writing into it getting a broken pipe (P6, P9),
-// and a removal the system refused leaves it at its name (remoteRemovalRefusedText, the words
-// portalCutText says it in too).
+// remoteCutText tells what a cut leaves of the remote pipe of q, a portal from a remote pipe: the
+// pipe is ratd's and rat sees nothing of what the cut leaves of it, so the text says what the
+// agent's own command meets, a broken pipe, and leaves the pipe itself to ratd's log
+// (remoteRemovalRefusedText, the words portalCutText says it in too). Not that ratd deletes it as
+// it sees the cut (P6, P9): that is ratd's promise and not something rat watched happen, a cut
+// carrying no text of ratd's at all, and an agent reads a pipe told deleted as a path it may open a
+// portal at again.
 func remoteCutText(q transferRequest) string {
-	return fmt.Sprintf("ratd deletes the pipe %s as it sees the cut, a command still writing into it getting a broken "+
-		"pipe, "+remoteRemovalRefusedText+".", q.remote)
+	return fmt.Sprintf("ratd alone sees what the cut leaves of the pipe %s, a command still writing into it getting a "+
+		"broken pipe, "+remoteRemovalRefusedText+".", q.remote)
 }
 
 // pipeFromPipeText tells how j, a portal from a remote pipe into the local pipe p, ended, not done

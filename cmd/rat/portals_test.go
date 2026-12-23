@@ -34,7 +34,7 @@ func startPortalFake(t *testing.T, download http.HandlerFunc) *transferTest {
 
 // TestPortalCut guards a portal cut once ready, the connection closed midway as when ratd is
 // killed: the call following it tells it cut, the local file untouched and no temporary file left,
-// ratd deleting its pipe as it sees the cut, the agent to open it again.
+// what the cut leaves of ratd's pipe left to ratd, the agent to open it again.
 func TestPortalCut(t *testing.T) {
 	release := make(chan struct{})
 	cut := sync.OnceFunc(func() { close(release) })
@@ -65,9 +65,9 @@ func TestPortalCut(t *testing.T) {
 	tt.expect(t, downloadTool, args, false, "The portal is open: /remote/out.pipe is a pipe")
 	cut()
 	text := tt.expect(t, downloadTool, args, true, "The portal from /remote/out.pipe to out.tar was cut after ")
-	if !strings.Contains(text, "out.tar is as it was. ratd deletes the pipe on the machine of the terminals as it "+
-		"sees the cut, the command writing into it getting a broken pipe, and a removal the system refuses leaves the "+
-		"pipe at its name, which ratd's log tells, rat never seeing it: open the portal again once the cause is "+
+	if !strings.Contains(text, "out.tar is as it was. ratd alone sees what the cut leaves of the pipe on the machine "+
+		"of the terminals, the command writing into it getting a broken pipe, and a removal the system refuses leaves "+
+		"the pipe at its name, which ratd's log tells, rat never seeing it: open the portal again once the cause is "+
 		"fixed.") {
 		t.Errorf("expected the cut told, the local file as it was, got %q", text)
 	}
