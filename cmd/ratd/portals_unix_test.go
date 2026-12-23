@@ -174,8 +174,8 @@ func TestPortalPipeLeftByIdentityIsTold(t *testing.T) {
 	var refused atomic.Value
 	path := filepath.Join(held, "out.pipe")
 	pipe.Making = func(string) {
-		// the search bit left, where contract 6's state takes every bit: the hold needs it, and
-		// the unlink of a name in that directory needs the write bit it loses
+		// read and search, and no write: the hold of the pipe needs the search bit and is let
+		// through, the unlink of a name in that directory needs the write bit and is refused
 		if err := os.Chmod(held, 0o500); err != nil {
 			t.Error(err)
 		}

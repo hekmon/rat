@@ -1025,8 +1025,8 @@ func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
 	}
 	var refused atomic.Value
 	pipe.Making = func(string) {
-		// the search bit left, where contract 6's state takes every bit: the hold needs it, and
-		// the unlink of a name in that directory needs the write bit it loses
+		// read and search, and no write: the hold of the pipe needs the search bit and is let
+		// through, the unlink of a name in that directory needs the write bit and is refused
 		if err := os.Chmod(held, 0o500); err != nil {
 			t.Error(err)
 		}
@@ -1042,7 +1042,8 @@ func TestLocalPipeLeftByIdentityIsTold(t *testing.T) {
 	args := map[string]any{"remote_path": remote, "local_path": "held/out.pipe", "local_pipe": true}
 	tt.expect(t, downloadTool, args, false, "The portal is open: ")
 	// the cancel leaves the pump of the portal and then ends the job, each removing that pipe: the
-	// second call of the pair is the one G1's clearing makes a no-op
+	// second of the pair touches no path, the first having cleared what was recorded of the name
+	// (see Remove in internal/pipe)
 	args["cancel"] = true
 	// the outcome of the job, which the cancel waits for and answers with
 	text, _ := tt.call(t, downloadTool, args)
