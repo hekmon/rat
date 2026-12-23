@@ -725,9 +725,11 @@ transfer. In the harness, with its client directory:
   where nothing exists, with mode 0600, refusing a path where anything is and touching nothing
   there; rat makes its own within the transfers directory, as any local path. A file put at that
   path in the instant the pipe is made is taken for the pipe all the same, on every machine: the
-  portal opens it, writes into it or reads from it, and deletes it when it closes. They never start
+  portal opens it, writes into it or reads from it, and deletes it when it closes, telling what it
+  could not delete: in the answer where there is one, in the log always. They never start
   a command, nor stop one. A portal stays open until its stream ended or the agent closes it
-  (`cancel`): rat and ratd, stopping, close their side and delete their pipe, but a portal left
+  (`cancel`): rat and ratd, stopping, close their side and delete their pipe, a deletion the system
+  refuses then named in their log alone, a stop having nobody to answer; but a portal left
   open on ratd by a rat that stopped may stay there until closed, or until ratd stops. A command
   reading the pipe of a rat that stops (the harness quitting) gets the end of its input, and takes a
   stream cut there for a whole one: nothing tells otherwise. A rat or a ratd killed leaves its pipe

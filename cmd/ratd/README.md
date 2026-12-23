@@ -744,7 +744,8 @@ machine, is the transfer of a file to ratd, and none of this. On the wire:
   failing. `Rat-Overwrite`, `Rat-In-Place` and `Rat-Mode` mean nothing for a pipe made where nothing
   is, and are not read. A body cut (the link lost, or the client failing it, its file having
   changed) once a command opened the pipe holds the portal: its pipe deleted, its end kept open, the
-  command seeing no end, until `DELETE`, or until ratd stopped its terminals.
+  command seeing no end, until `DELETE`, or until ratd stopped its terminals. That ending answers no
+  text at all: where the deletion of the pipe was refused, ratd's log alone says so.
 - **`DELETE /download`** and **`DELETE /upload`** close the portal ratd holds at the path `Rat-Path`
   names, either one whichever way the portal goes, the path alone naming it, for the session of the
   client certificate, and answer once it packed up: 200 with a sentence telling what the command at
@@ -776,13 +777,14 @@ connection, which mutual TLS makes the usual one.
 
 Whatever ends a portal (the end of its source, the link lost, a close, ratd stopping), ratd
 deletes the pipe first, then closes its end: a command writing then gets a broken pipe at its next
-write, a command reading sees the end of its input, and one coming later finds no such file. Two
-events keep the end of a command reading open instead, as no end of input must come of them: the
-body of an upload cut once a command opened the pipe, and ratd stopping, whose terminals stop the
-command after the door; the portal is then held, known by its path (another portal there
-refused), until a close, or until the terminals stopped. The design is in `portals.go`, and the
-mechanics of a pipe (making it, its two ends, the pump, leaving a wait) in package
-`internal/pipe`.
+write, a command reading sees the end of its input, and one coming later finds no such file —
+unless that deletion was refused, the name then staying for a command to meet, which ratd's log
+says always and its answer where that ending has one. Two events keep the end of a command reading
+open instead, as no end of input must come of them: the body of an upload cut once a command opened
+the pipe, and ratd stopping, whose terminals stop the command after the door; the portal is then
+held, known by its path (another portal there refused), until a close, or until the terminals
+stopped. The design is in `portals.go`, and the mechanics of a pipe (making it, its two ends, the
+pump, leaving a wait) in package `internal/pipe`.
 
 ### What a transfer promises
 
@@ -1149,7 +1151,8 @@ hold, and a finding is a bug only when it breaks one of them:
 
 - **nothing told whole that is not**: Done is told of a stream delivered whole and of no other
   (P3), and a destination file is whole or untouched (P7);
-- **nothing left** by rat nor ratd: no pipe, no temporary file, no end left open (P10);
+- **nothing left** by rat nor ratd: no pipe, no temporary file, no end left open, but for a pipe
+  whose removal the system refused, which is told (P10);
 - **nothing waits past its bound**: a tool call 50 seconds; a stop of ratd 10 seconds, the grace
   it gives its calls in flight; a stop of rat the time its transfers, cut, take to pack up, rat
   keeping no timer of its own.
@@ -1171,14 +1174,15 @@ Q23 are of that kind), and no code.
 - **P2. Ready is told from the fact.** "Ready" is answered once every pipe exists, every file end
   was checked as a transfer checks it before its first byte (L9), and ratd answered that its side
   is ready. Nothing has flowed, and the call returns then, without waiting for a command. An
-  opening that fails leaves nothing on either side, or, where it could not take hold of the pipe it
-  made, says what it could not remove: the side whose removal of it failed names that path in its
-  refusal, with the reason the system gave, and nothing removes what is there later (Q9).
+  opening that fails leaves nothing on either side, or, where its removal of the pipe it made did
+  not clear that path, says what it could not remove: the side whose removal failed names that path
+  in its refusal, with the reason the system gave, and nothing removes what is there later (Q9).
 - **P3. One stream, as given.** A portal carries one stream. What reaches its destination is what
   its source gave, in order, nothing added: all of it when told done, its beginning otherwise.
 - **P4. It closes by itself when its source ended.** A source file sent whole, or a source pipe
   whose command closed its end: the rest is delivered, a command reading sees the end of its
-  input, a destination file is put in place, and both sides delete their pipes.
+  input, a destination file is put in place, and each side deletes its pipe — or tells what its
+  removal could not delete, in the answer where there is one and in the log always (P10).
 - **P5. A cut is never an end for a command reading.** When the link is lost, or the source fails
   (a file that changed, a read failing), the side of a destination pipe keeps its end open: its
   command sees no end, and waits, until the portal is closed.
@@ -1189,7 +1193,8 @@ Q23 are of that kind), and no code.
   every option of the transfer of a file. A new file made from a pipe takes the bits of that source
   as from any other, those of the pipe, 0600, minus the umask.
 - **P8. A close packs up.** `cancel` closes the portal of its paths: each side closes its end and
-  deletes its pipe. Its paths name it, with the machine its call names where rat reaches several:
+  deletes its pipe, or says in the answer of that close what its removal could not delete (P10).
+  Its paths name it, with the machine its call names where rat reaches several:
   it works after a cut and, for a portal ratd holds (a remote pipe), from a rat started again and
   from another rat of the session (a cut rat has not told yet: Q20; a local pipe another rat holds:
   Q21). A portal whose only pipe is local is its rat's alone, ratd holding a transfer of a file and
@@ -1199,9 +1204,13 @@ Q23 are of that kind), and no code.
 - **P9. The names go first.** At a close, and at a cut as it sees it (Q15, Q22), each side deletes
   its pipe at once (a download its client does not take: Q24), whatever becomes of a command
   still at it: a command arriving later is told there is no such file, rather than left waiting
-  at a pipe nobody serves.
-- **P10. Nothing left.** Once a portal closed, by itself or asked, and after a clean stop of rat
-  or of ratd: no pipe, no temporary file, no end left open.
+  at a pipe nobody serves. Where that removal was refused the name stays, and a command arriving
+  later may wait at it after all: that is told, in the answer where there is one and in the log
+  always (P10).
+- **P10. Nothing left, or told.** Once a portal closed, by itself or asked, and after a clean stop
+  of rat or of ratd: no pipe, no temporary file, no end left open — but for a pipe whose removal
+  the system refused, which the side that made it tells, in the answer where there is one and in
+  the log always (Q9).
 - **P11. Each command is accounted for.** An answer about a portal that ended tells, for each
   pipe, what its command saw: the end of its input once all of it came; the end of its input
   after N bytes of a stream that was not whole; a broken pipe; or that it still waits.
@@ -1255,12 +1264,12 @@ aside, which tells that ratd's side is not known.
   what each download that was under way claimed at its destination as well, in the three forms L3
   names: a symbolic link naming itself where the name was free, the file `overwrite` was replacing
   left exactly as it was, and nothing at all on a file system that holds no such link. A live one
-  leaves a pipe too, where an opening made it, could not take hold of it, and could not remove it
-  either: that one is told, in the answer of the opening and in the log of the side that made it
-  (P2). A pipe and a link left either way are refused at their path as anything else is (P1), and
-  removed by hand: neither rat nor ratd deletes a pipe or a link it did not make, but for the one
-  name a pipe nothing names is removed by, the look that would have named it having failed — and
-  nothing on disk tells one it left from one of the user's own.
+  leaves a pipe too, wherever its own removal of a pipe it made was refused — at an opening, at a
+  close, at a cut, at a stop: that one is told, in the answer where there is one and always in the
+  log of the side that made it (P2, P10). A pipe and a link left either way are refused at their
+  path as anything else is (P1), and removed by hand: neither rat nor ratd deletes a pipe or a link
+  it did not make, but for the one name a pipe nothing names is removed by, the look that would have
+  named it having failed — and nothing on disk tells one it left from one of the user's own.
 - **Q10. Windows** (rat only): no local pipe. `local_pipe` is refused there, `remote_pipe` works.
 - **Q11. File systems without pipes** (FAT, some network ones) refuse a portal, as the system
   tells it.
@@ -1316,9 +1325,11 @@ aside, which tells that ratd's side is not known.
   pipe drops what rat's connection held, a stream written whole included: the command that wrote
   it saw nothing wrong, and the answer tells ratd's portal gone, not what was dropped. P11 does
   not reach that command.
-- **Q23. A command arriving as a portal closes.** A close deletes the name of its pipe: a command
-  opening it at that instant finds no pipe, or is let in and given what a close gives any command
-  (P6, Q2). On macOS a third outcome exists: its open found the name just before it was deleted,
+- **Q23. A command arriving as a portal closes.** A close deletes the name of its pipe, and where
+  that deletion cleared the path a command opening it at that instant finds no pipe, or is let in
+  and given what a close gives any command (P6, Q2). A deletion the system refused is no instant of
+  that kind: the name stays, and a command arriving at any time after may meet the pipe (P9). On
+  macOS a third outcome exists: its open found the name just before it was deleted,
   then waits for an other end that is closed already, at a pipe nothing can name any more, the
   answer telling that no command had opened it. The system does that, between finding the name
   and waiting at the pipe, and nothing a portal does reaches that command: it is stopped in its
@@ -1374,9 +1385,10 @@ writes into an empty pipe and no longer sees a stream end. The price: a progress
 that nothing came through yet, not whether a command is there.
 
 A close takes a side out of that open by opening the other end itself for an instant, then
-closing both, the name deleted first. A command arriving at that very instant finds no pipe, or
-gets what a close asked gives any command (P6, Q2); on macOS it may be left in its open instead
-(Q23).
+closing both, the name deleted first. Where that deletion cleared the path, a command arriving at
+that very instant finds no pipe, or gets what a close asked gives any command (P6, Q2); on macOS it
+may be left in its open instead (Q23). A deletion the system refused leaves the name, and no instant
+bounds what meets it then (P9).
 
 #### The link
 

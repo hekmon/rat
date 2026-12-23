@@ -239,7 +239,8 @@ well: twelve tools, eleven of them naming a server.
   serve once.
 - **Stopping works as in the relay** (see Stopping): rat ends what is in flight and exits rather
   than waiting for it, then cuts the file transfers under way and waits for them to remove their
-  temporary files and delete their pipes. What ends it differs: the end of stdin, SIGTERM or SIGINT
+  temporary files and delete their pipes, a deletion the system refuses named in rat's log, a stop
+  having nobody to answer. What ends it differs: the end of stdin, SIGTERM or SIGINT
   as in the relay, and a message the library refuses, which ends its session, rat having nothing
   left to do either way.
 
@@ -394,8 +395,10 @@ transfer, found by its paths and its server, with two differences. Its first ans
 told once every pipe exists and before anything flowed, the call not waiting for a command, which
 the agent starts once told. And a portal whose link was cut while a command reads its local pipe
 has not ended: it is broken, its pipe deleted and its end kept open, as an end of input would tell
-that command a stream cut short was whole; every call tells it broken, until `cancel` closes it.
-Stopping, rat closes its side and deletes its pipes, never waiting for a command. Windows has no
+that command a stream cut short was whole; where that deletion was refused, the answer of the job
+and rat's log say so; every call tells it broken, until `cancel` closes it.
+Stopping, rat closes its side and deletes its pipes, never waiting for a command; a deletion the
+system refuses is named in its log, a stop having nobody to answer. Windows has no
 such pipe in its file system: `local_pipe` is refused there, before anything is made or asked
 (`localpipe_other.go`). The order in which each kind of portal makes, opens and packs up is in
 `localpipe_unix.go`.
