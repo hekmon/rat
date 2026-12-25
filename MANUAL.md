@@ -732,11 +732,14 @@ transfer. In the harness, with its client directory:
   refuses then named in their log alone, a stop having nobody to answer; but a portal left
   open on ratd by a rat that stopped may stay there until closed, or until ratd stops. A command
   reading the pipe of a rat that stops (the harness quitting) gets the end of its input, and takes a
-  stream cut there for a whole one: nothing tells otherwise. A rat or a ratd killed leaves its pipe
-  behind, an empty entry which can be removed. `local_pipe` is for Unix, a rat on Windows refusing
-  it, where `remote_pipe` works. A portal is promised on a direct connection: a proxy between rat
-  and ratd may hold its "ready" until the stream ended. What a portal promises, and where that
-  stops, is listed in `cmd/ratd/README.md` (What a portal promises).
+  stream cut there for a whole one: nothing tells otherwise. Stopping ratd can do the same: a
+  command reading the pipe of a portal it held is killed with its terminal, or handed the end of
+  its input by the close that follows and takes what reached it for the whole, and nothing orders
+  the two. A rat or a ratd killed leaves its pipe behind, an empty entry which can be removed.
+  `local_pipe` is for Unix, a rat on Windows refusing it, where `remote_pipe` works. A portal is
+  promised on a direct connection: a proxy between rat and ratd may hold its "ready" until the
+  stream ended. What a portal promises, and where that stops, is listed in `cmd/ratd/README.md`
+  (What a portal promises).
 - **Through the same door.** Transfers reach the port of ratd with the same client certificate,
   through the proxy of the environment if any: nothing else to open. Both sides log one line per
   transfer (the paths and the size, never the content), naming the machine where rat reaches

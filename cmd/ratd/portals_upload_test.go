@@ -596,9 +596,10 @@ func TestPortalUploadClose(t *testing.T) {
 
 // TestPortalUploadStop guards the kill switch for the portals of an upload: ratd stopping is not
 // delayed by one, waiting in the open, its pump waiting in a write of the pipe full, or in a read
-// of the body. Waiting, the pipe is deleted and nothing left. With a command reading, its input is
-// not ended by the stop (Q5): the name deleted, the portal held until the terminals stopped
-// (release), the command then seeing the end of its input, nothing left.
+// of the body. Waiting, the pipe is deleted and nothing left. With a command reading, the name is
+// deleted and the portal held until the terminals stopped (release), the end of its input coming
+// from that close: the command here is the test itself, which no terminal holds, so the stop of
+// the terminals never reaches it and this test settles neither outcome of Q5.
 func TestPortalUploadStop(t *testing.T) {
 	t.Run("waiting", func(t *testing.T) {
 		pt := startPortals(t)
@@ -644,9 +645,10 @@ func TestPortalUploadStop(t *testing.T) {
 }
 
 // TestPortalUploadRun guards the order in which ratd stopping packs up the portal of an upload a
-// command reads (Q5): the door closed, the request returned at once, the terminals stopped (and a
-// command reading with them), and only then the pipe's end closed, the command seeing the end of
-// its input once run returned, nothing left.
+// command reads (Q5): the door closed, the request returned at once, the terminals stopped, and
+// only then the pipe's end closed, the command seeing the end of its input once run returned,
+// nothing left. The command reading here is the test, in no terminal: what a command in one meets
+// is not the order's to decide, and this test does not exercise it.
 func TestPortalUploadRun(t *testing.T) {
 	requireTmux(t)
 	bundle := newBundle(t, "test-ratd-portalrun")

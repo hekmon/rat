@@ -599,10 +599,11 @@ func TestRealRatdPipeUploadCancelWithoutJob(t *testing.T) {
 }
 
 // TestRealRatdPipeUploadChanged guards a local file changing while rat sends it into a pipe a
-// command reads: rat cuts the portal, and tells it broken, the command reading having seen no end
-// of its input, which ratd keeps open, its pipe deleted; the agent told to stop the command, then
-// cancel, which closes the portal held, the command then seeing the end of its input after the
-// bytes ratd tells.
+// command reads: rat cuts the portal, and tells it broken, saying of the machine of the terminals
+// and of a command reading there what it knows, which is nothing, and what it sent for that command
+// to be compared with; ratd, which this cut leaves running, keeps the input of the command open, its
+// pipe deleted; a cancel then closes the portal held, the command then seeing the end of its input
+// after the bytes ratd tells.
 func TestRealRatdPipeUploadChanged(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipechanged")
 	pipe := filepath.Join(tt.remote, "in.pipe")
@@ -628,10 +629,11 @@ func TestRealRatdPipeUploadChanged(t *testing.T) {
 	defer unix.Close(look)
 	read, _ := readPipe(t, pipe, 0, nil)
 	tt.expect(t, uploadTool, args, true, "in.bin changed while it was read: it may still be written. The portal "+
-		"from in.bin to "+pipe+" is cut after 64 MiB of 64 MiB sent. The portal is not closed on the machine of the "+
-		"terminals, which sees the cut only as a command reads its pipe. If a command was reading "+pipe+" it still "+
-		"waits, it has seen no end: stop it in its terminal, then call upload_file again with cancel to close the "+
-		"portal.")
+		"from in.bin to "+pipe+" is cut after 64 MiB of 64 MiB sent. From here rat sees nothing of the machine of the "+
+		"terminals: whether it is still running, and what a command reading "+pipe+" was handed, are beyond rat. If "+
+		"one was reading, it may be waiting for more, it may have been handed the end of its input and taken a stream "+
+		"cut short for a whole one, or it may have gone with its terminal: read its terminal, which that machine "+
+		"alone serves, to see which, and what it took of the 64 MiB of 64 MiB rat sent.")
 	expectNoPipe(t, pipe)
 	waitUntil(t, "the second reader waiting for more, a writer held", func() bool {
 		n, err := unix.Read(look, make([]byte, 64<<10))
@@ -950,10 +952,11 @@ func (r *tcpRelay) cut() {
 }
 
 // TestRealRatdPipeUploadLinkLost guards the link lost while a command reads the pipe of an upload,
-// rat and ratd both alive: rat tells the portal broken, the command reading still waiting, having
-// seen no end, and the agent to stop it, then cancel; ratd, seeing the cut as the command reads on,
-// keeps its input open, its pipe deleted; the cancel closes it, the command then getting a
-// beginning of the file and the end of its input.
+// rat and ratd both alive: rat tells the portal broken, and pins the clause of that answer which
+// holds the outcomes a command reading there may have met, the one rat cannot choose between, to its
+// last word, the bytes rat sent — here it waits, the link alone being gone; ratd, seeing the cut as
+// the command reads on, keeps its input open, its pipe deleted; a cancel closes it, the command then
+// getting a beginning of the file and the end of its input.
 func TestRealRatdPipeUploadLinkLost(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipelost")
 	relay := startRelay(t, tt.addr)
@@ -973,10 +976,17 @@ func TestRealRatdPipeUploadLinkLost(t *testing.T) {
 	returnsSoon(t, "the first bytes of the command reading", firstRead)
 	relay.cut()
 	text, isError := callTold(t, cut, context.Background(), uploadTool, args)
-	if !isError || !strings.HasPrefix(text, "The portal from in.bin to "+pipe+" was cut after ") ||
-		!strings.Contains(text, "If a command was reading "+pipe+" it still waits, it has seen no end: stop it in its "+
-			"terminal, then call upload_file again with cancel to close the portal.") {
-		t.Errorf("expected the portal told broken, the command reading waiting, got %v: %q", isError, text)
+	// the sentence ends in the bytes rat sent, which vary with where the cut fell: the lead tells
+	// how many, and the sentence is read to its last word with that figure, the bytes it names
+	// being the same ones
+	lead := "The portal from in.bin to " + pipe + " was cut after "
+	sent, _, _ := strings.Cut(strings.TrimPrefix(text, lead), " sent: ")
+	if !isError || !strings.HasPrefix(text, lead) ||
+		!strings.Contains(text, "If one was reading, it may be waiting for more, it may have been handed the end of "+
+			"its input and taken a stream cut short for a whole one, or it may have gone with its terminal: read its "+
+			"terminal, which that machine alone serves, to see which, and what it took of the "+sent+" rat sent.") {
+		t.Errorf("expected the portal told broken, the outcomes of a command reading held together, got %v: %q",
+			isError, text)
 	}
 	// ratd sees the cut as it reads the body, once the command reads on: it holds the portal then,
 	// its pipe deleted

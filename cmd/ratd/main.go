@@ -145,8 +145,8 @@ func run(ctx context.Context, logger *slog.Logger, bundle string, readBudget int
 	terminals, stopTerminals := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopTerminals()
 	// The pipes of the portals held go after the terminals, released once they stopped (registered
-	// before, this runs after): a command reading one stops with its terminal, never handed the end of
-	// its input by the stop (see portals.release).
+	// before, this runs after): a command reading one stops with its terminal, or is handed the end
+	// of its input as that release closes it, nothing ordering the two (see portals.release).
 	var d *daemon
 	defer func() {
 		if d != nil {

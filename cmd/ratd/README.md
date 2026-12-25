@@ -781,7 +781,8 @@ write, a command reading sees the end of its input, and one coming later finds n
 unless that deletion was refused, the name then staying for a command to meet, which ratd's log
 says always and its answer where that ending has one. Two events keep the end of a command reading
 open instead, as no end of input must come of them: the body of an upload cut once a command opened
-the pipe, and ratd stopping, whose terminals stop the command after the door; the portal is then
+the pipe, and ratd stopping, whose terminals stop the command after the door — unless the end of
+the pipe, closed once they stopped, reaches it first, which nothing orders (Q5); the portal is then
 held, known by its path (another portal there refused), until a close, or until the terminals
 stopped. The design is in `portals.go`, and the mechanics of a pipe (making it, its two ends, the
 pump, leaving a wait) in package `internal/pipe`.
@@ -1217,7 +1218,8 @@ deleted says the removal was attempted, not that the path is clear.
   the log always (Q9).
 - **P11. Each command is accounted for.** An answer about a portal that ended tells, for each
   pipe, what its command saw: the end of its input once all of it came; the end of its input
-  after N bytes of a stream that was not whole; a broken pipe; or that it still waits.
+  after N bytes of a stream that was not whole; a broken pipe; that it still waits; or, for a pipe
+  on a machine a cut put out of reach, that the side telling cannot tell which of those it met.
 - **P12. Nothing waits on a portal.** A tool call waits 50 seconds at most, the same paths and the
   same machine again following the portal, and stopping rat or ratd is never delayed by one (G8).
   The outcome of a transfer rat runs is kept until told (Q18 for a close it runs none for). No byte
@@ -1232,7 +1234,7 @@ aside, which tells that ratd's side is not known.
 | Done | its source ended and all of it was delivered | reads the exit statuses of its commands |
 | Stopped | the command reading left before the end of the source; the command writing got a broken pipe | reads why in its terminal |
 | Cut, nothing held | the link lost or the source failing, the destination a file: the file untouched, a command still writing got a broken pipe. A command that had closed its end, all it wrote taken, saw nothing of what failed after it: ratd failing to write the file, untouched, or its answer lost, the file then written or not, as for a file upload | fixes the cause, opens again; the answer lost, checks the file first |
-| Broken | the same, the destination a pipe: its command waits | stops that command in its terminal, then calls with `cancel` |
+| Broken | the same, the destination a pipe: its command waits as long as the side holding that pipe runs — rat's does, answering the call; of ratd's, a cut tells rat nothing, and a ratd stopped kills that command with its terminal or hands it the end of its input first (Q5) | reads in its terminal what that command met, stops it if it waits, then calls with `cancel`, which closes the side that answers |
 | Closed | `cancel` was asked | stops a command still reading, and does not trust what it made of a stream that was not whole |
 | Refused | it could not open | fixes the cause; nothing was left, but for a pipe the refusal names (P2) |
 
@@ -1250,9 +1252,17 @@ aside, which tells that ratd's side is not known.
   all, and the answer says so.
 - **Q4. Done is delivered, not used.** The stream reached the pipe and its end was closed: what
   the command made of it is its own, told by its exit status.
-- **Q5. rat stopping closes its side.** A local command reading then takes what it got for the
-  whole, and nobody tells it otherwise. ratd stops its terminals before its pipes, so its side
-  has no such case, but for a command arriving as ratd stops (Q23).
+- **Q5. A stop ends a command reading, one way or the other.** rat stopping closes its side: a
+  local command reading then takes what it got for the whole, and nobody tells it otherwise. ratd
+  stops its terminals before its pipes, which spares its side nothing: a command reading the pipe
+  of a portal held is killed with its terminal, or handed the end of its input by the close that
+  follows, 0.2 to 7.0 ms after the terminals stopped where that was measured (median 0.9), and
+  takes what it got for the whole as the local one does: in every run that saw the end it then
+  exited 0, its terminal gone and its exit status unreadable. The order decides neither — nothing
+  orders the death of a command against the close of a pipe — and both outcomes were measured on
+  both systems, at rates that differ widely (41 of 100 idle stops on macOS handed the end, 4 of 60
+  loaded stops on Linux, none of 30 idle there). A command arriving as ratd stops is its own case
+  (Q23).
 - **Q6. A portal nobody closes** stays: one ready and unused, or one broken, until ratd stops. rat
   stopping ends one case only, a download ready and unused, which ratd sees leave: an upload no
   command reads is not seen (Q15), and a broken portal stays whoever leaves. No time limit.
@@ -1315,8 +1325,9 @@ aside, which tells that ratd's side is not known.
   and the `cancel` then tells it closed. Both answers are true, in that order; the agent, which
   asked the `cancel`, knows which stands.
 - **Q20. A cancel finding a cut not told yet.** rat tells an outcome before anything else: a
-  `cancel` coming after a cut no call has told yet tells the cut, and that the portal is not
-  closed on ratd's side; the same `cancel` again closes it (Q18).
+  `cancel` coming after a cut no call has told yet tells the cut, and of the machine of the
+  terminals what rat knows of it, which is nothing; the same `cancel` again closes the side that
+  answers (Q18).
 - **Q21. A close asked by another rat.** The rat holding a local pipe is told by ratd that the
   portal ended, not who asked: it keeps a command reading waiting, as at a cut (P5), tells what
   ratd said, or a cut when the close cut a write under way (Q24), and its own `cancel` closes its
@@ -1630,8 +1641,9 @@ does not answer (see `mtls/README.md`) holds the door for its fetch, 10 seconds 
 the grace.
 
 Last, once the terminals stopped, ratd packs up the portals it held for their commands
-(`portals.release`): a command reading the pipe of one stops with its terminal, never handed the
-end of its input by the stop (Q5). The status shows no step for it.
+(`portals.release`): a command reading the pipe of one stops with its terminal, or is handed the
+end of its input by that close, under a millisecond after they stopped in half the runs where that
+was measured, which nothing orders (Q5). The status shows no step for it.
 
 The controller terminates its server when the context it was started with ends: ratd starts it
 with a context the signal does not cancel, which would otherwise stop the terminals with the

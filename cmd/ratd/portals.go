@@ -41,7 +41,8 @@ import (
 // its input, which a close asked means (Q2), the answer telling it the stream was not whole.
 //
 // Two of them must not end the input of a command reading (P5): the link lost, which nobody asked
-// for, and ratd stopping, whose terminals stop after the door, the command with them (Q5). The
+// for, and ratd stopping, whose terminals stop after the door, the command with them — unless the
+// end of the pipe, closed once they stopped, reaches it first, which nothing orders (Q5). The
 // portal is then held instead (see hold): its name deleted, its pipe kept open by the end of its
 // pump, and known by its path in the registry, another portal there refused, until a close asked,
 // or the release once the terminals stopped, packs it up; the request returns meanwhile. A link
@@ -252,8 +253,9 @@ func (ps *portals) hold(p *portal, pack func()) {
 }
 
 // release packs up the held portals, and returns once they did. ratd calls it once its terminals
-// stopped (see run), and the commands reading with them: a command reading the pipe of a portal
-// held while ratd stops is killed with its terminal, never handed the end of its input before (Q5).
+// stopped (see run): a command reading the pipe of a portal held while ratd stops is killed with
+// its terminal, or handed the end of its input by this close, which reached it under a millisecond
+// after they stopped in half the runs where that was measured, nothing ordering the two (Q5).
 func (ps *portals) release() {
 	ps.mu.Lock()
 	if !ps.released && ps.releasing != nil {
@@ -655,8 +657,10 @@ func (d *daemon) downloadPipe(w http.ResponseWriter, req *http.Request) result {
 // leaving before the end (a write failing with a broken pipe), a close asked, ratd stopping, a
 // write of the pipe failing, otherwise. A body cut (the client gone, or failing its body on purpose, its file having
 // changed) once a command opened the pipe, and ratd stopping then, hold the portal (see hold): the
-// command sees no end. Rat-Overwrite, Rat-In-Place and Rat-Mode mean nothing for a pipe, made where
-// nothing is with its own bits: they are not read.
+// command sees no end of the cut (P5); at the stop it is killed with its terminal, or handed the
+// end of its input as the release closes the pipe, nothing ordering the two (Q5). Rat-Overwrite,
+// Rat-In-Place and Rat-Mode mean nothing for a pipe, made where nothing is with its own bits: they
+// are not read.
 func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 	w.Header().Set(connect.HeaderPipe, "true")
 	if refused := octetStreamRefusal(req); refused != nil {
@@ -741,9 +745,10 @@ func (d *daemon) uploadPipe(w http.ResponseWriter, req *http.Request) result {
 		// a command found by the look of the other end too (see pipe.Pipe.OtherEnd), made by now;
 		// without an end of the pump (it found no pipe, or was abandoned), nothing is there to hold
 		if cause == errStopping && p.pipe.Opened() && end.File != nil {
-			// Q5: the command reading stops with its terminal, after the door; its input is not
-			// ended before, the end of the pump kept open. One arriving after the look of the other
-			// end is not seen, nor held (Q23).
+			// Q5: the command reading stops with its terminal, after the door, the end of the pump
+			// kept open until then — or is handed the end of its input as the release closes it,
+			// nothing ordering its death against that close (see release). One arriving after the
+			// look of the other end is not seen, nor held (Q23).
 			held = true
 			d.hold(p, end.File)
 			stopping := stoppingText(path, p.left)

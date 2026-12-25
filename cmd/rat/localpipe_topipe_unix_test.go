@@ -434,8 +434,9 @@ func TestRealRatdPipeToPipeRatStops(t *testing.T) {
 
 // TestRealRatdPipeToPipeNotThePipe guards a file put at the path of the local pipe before its pump
 // opened it: nothing of it is sent, the end of that file never taken for the end of the stream
-// (P3), the file left as it is, and the answer telling so, with ratd's side not closed (Q15); a
-// cancel then closes it, the remote pipe deleted (P8).
+// (P3), the file left as it is, and the answer telling so, then saying of the machine of the
+// terminals what rat knows of it, which is nothing (Q15); a cancel then closes the portal there,
+// the remote pipe deleted (P8).
 func TestRealRatdPipeToPipeNotThePipe(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipetopipenot")
 	tr := inProcess(t, tt, tt.local)
@@ -447,10 +448,11 @@ func TestRealRatdPipeToPipeNotThePipe(t *testing.T) {
 	returnsSoon(t, "the portal", j.done)
 	text, isError := callTold(t, tr, context.Background(), uploadTool, pipeToPipeArgs(remote, nil))
 	if want := "in.pipe is no longer the pipe of the portal: something took its place before a command opened it, " +
-		"left as it is. Nothing was sent. The portal is not closed on the machine of the terminals, which sees the cut " +
-		"only as a command reads its pipe. If a command was reading " + remote + " it still waits, it has seen no end: " +
-		"stop it in its terminal, then call upload_file again with cancel to close the portal."; !isError ||
-		!strings.HasPrefix(text, want) {
+		"left as it is. Nothing was sent. From here rat sees nothing of the machine of the terminals: whether it is " +
+		"still running, and what a command reading " + remote + " was handed, are beyond rat. If one was reading, it " +
+		"may be waiting for more, it may have been handed the end of its input and taken a stream cut short for a " +
+		"whole one, or it may have gone with its terminal: read its terminal, which that machine alone serves, to " +
+		"see which, and what it took of the 0 B rat sent."; !isError || !strings.HasPrefix(text, want) {
 		t.Errorf("expected the pipe told replaced, got %v: %q, expected %q", isError, text, want)
 	}
 	if found, err := os.ReadFile(filepath.Join(tt.local, "in.pipe")); err != nil || string(found) != "not the stream" {
@@ -488,14 +490,20 @@ func pipeToPipeFake(t *testing.T, release <-chan struct{}, before int64) *transf
 	})
 }
 
-// TestPipeToPipeCut guards the link cut once ready (Broken, P5, P6, P9, P11): told cut, ratd's side
-// not closed, the agent told to stop a command reading the remote pipe and cancel; the local pipe
-// deleted, and its command accounted for: getting a broken pipe while it writes, or none having
-// opened the pipe.
+// TestPipeToPipeCut guards the link cut once ready (Broken, P5, P6, P9, P11): told cut, with what
+// rat does not know of the machine of the terminals and of a command reading the remote pipe there,
+// the bytes rat sent to compare it with; the local pipe deleted, and its command accounted for:
+// getting a broken pipe while it writes, or none having opened the pipe.
+//
+// The sentence of the cut ends in those bytes, which only the second case knows in advance: the
+// first reads the sentence whole with the figure of its own lead, which counts the same bytes, and
+// the second with the figure written out.
 func TestPipeToPipeCut(t *testing.T) {
-	cut := "The portal is not closed on the machine of the terminals, which sees the cut only as a command reads " +
-		"its pipe. If a command was reading /remote/out.pipe it still waits, it has seen no end: stop it in its " +
-		"terminal, then call upload_file again with cancel to close the portal."
+	cut := "From here rat sees nothing of the machine of the terminals: whether it is still running, and what a " +
+		"command reading /remote/out.pipe was handed, are beyond rat. If one was reading, it may be waiting for " +
+		"more, it may have been handed the end of its input and taken a stream cut short for a whole one, or it may " +
+		"have gone with its terminal: read its terminal, which that machine alone serves, to see which, and what it " +
+		"took of the 0 B rat sent."
 	t.Run("while a command writes", func(t *testing.T) {
 		release := make(chan struct{})
 		close(release)
@@ -504,9 +512,13 @@ func TestPipeToPipeCut(t *testing.T) {
 		ended, _ := startWriting(t, filepath.Join(tr.dir, "in.pipe"), make([]byte, 64<<20), 64<<20, nil)
 		expectBrokenPipe(t, ended)
 		text, isError := soonTold(t, tr, pipeToPipeArgs("/remote/out.pipe", nil))
-		if !isError || !strings.HasPrefix(text, "The portal from in.pipe to /remote/out.pipe was cut after ") ||
-			!strings.Contains(text, cut+" The local pipe in.pipe is deleted. The command writing into it gets a broken "+
-				"pipe at its next write, after ") {
+		// the bytes a command wrote before the cut, which vary: the lead tells how many rat sent,
+		// and the sentence is read whole with that figure, the bytes it tells being the same ones
+		lead := "The portal from in.pipe to /remote/out.pipe was cut after "
+		sent, _, _ := strings.Cut(strings.TrimPrefix(text, lead), " sent: ")
+		if !isError || !strings.HasPrefix(text, lead) ||
+			!strings.Contains(text, strings.Replace(cut, "0 B", sent, 1)+" The local pipe in.pipe is deleted. "+
+				"The command writing into it gets a broken pipe at its next write, after ") {
 			t.Errorf("expected the cut told, the writer getting a broken pipe, got %v: %q", isError, text)
 		}
 		expectNothingLeft(t, tr.dir)

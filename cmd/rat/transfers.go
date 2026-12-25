@@ -662,8 +662,9 @@ func portalHeldText(local string, j *job, also string) string {
 // for as long as the system keeps a connection nobody answers (minutes), a cancel waiting for the
 // opening to settle before it asks ratd to close (see closeOnCancel). Not a time limit of a portal:
 // without a cancel asked, an opening waits as long as it takes. What ratd holds, if the opening
-// reached it, is closed by the cancel the outcome tells to make, which asks ratd whatever rat
-// remembers (see cancel). wait is transferWait, read as the job starts.
+// reached it, is closed by a later cancel at that path, which asks ratd whatever rat remembers (see
+// cancel); the outcome prescribes none, rat not knowing whether one would reach ratd (see
+// notToldText). wait is transferWait, read as the job starts.
 func (t *transfers) giveUpOpening(j *job, wait time.Duration) {
 	select {
 	case <-j.closeAsked:
@@ -994,8 +995,9 @@ func (t *transfers) cancel(ctx context.Context, q transferRequest, called time.T
 	case j.canceled, j.refused, j.request.portal() && (!isReady(j) || j.isError):
 		// stopped; refused by its local side before any request; a portal that never opened,
 		// refused or failing: nothing ran for the cancel to come too late for; or a portal that
-		// failed before the cancel, a cut not told yet among them, whose text tells to cancel again
-		// (Q20), which "too late" would contradict
+		// failed before the cancel, a cut not told yet among them, whose text is the whole account
+		// of what that failure left (Q20), where "too late" would read as a cancel that missed a
+		// transfer still to be stopped
 		return j.text + ago, j.isError, told
 	case j.isError:
 		// a failure, or an answer lost: told first, rather than behind "too late to cancel", which
@@ -1349,7 +1351,8 @@ func (t *transfers) failureText(j *job, err error) (string, bool, bool) {
 		return fmt.Sprintf("The copy of %s to %s was cut: %s. %s.", j.request.source(), j.request.destination(),
 			sentence(failed.Reason), destinationText(j)), true, false
 	case j.request.remotePipe && isReady(j):
-		// ratd lost once the portal was ready: the link is cut, ratd packs up as it sees it
+		// the link to ratd lost once the portal was ready: the link alone, or ratd stopped with it,
+		// which rat cannot tell apart, so the text tells neither (see portalCutText)
 		return at.reachText(err) + " " + portalCutText(j), true, false
 	default:
 		return at.reachText(err), true, false
@@ -1380,14 +1383,24 @@ const remoteRemovalRefusedText = "and a removal the system refuses leaves the pi
 // pipe on the machine of the terminals left to ratd as remoteCutText leaves it, rat seeing nothing
 // of what the cut leaves of it (remoteRemovalRefusedText), the command writing into it getting a
 // broken pipe, and that the agent opens the portal again once the cause is fixed. Its destination a
-// pipe, broken: ratd keeps the end of the command reading open, which sees no end (P5), until the
-// portal is closed; rat does not know whether a command was reading, and ratd sees the cut only as
-// one reads (Q15), its pipe there until then: the agent is told the portal is not closed.
+// pipe: what a command reading there met, and whether that machine still runs at all, rat does not
+// observe, so the text asserts neither. A cut is a link gone, and the same string serves a ratd
+// alive behind a dropped link, where such a command waits for more (P5), and a ratd stopped, where
+// it is killed with its terminal or handed the end of its input first (Q5): two worlds rat cannot
+// tell apart, and that nothing in j.request tells apart either. So the sentence names rat's own
+// ignorance, holds the three outcomes together without choosing one, and sends the agent to the one
+// place the answer is, the terminal of that command, saying that only that machine can serve it.
+// The bytes rat sent go with it: they are what the agent compares with what its command took, the
+// one check it can make without rat. It prescribes no cancel: rat does not know whether one would
+// reach ratd, and what a cancel does is in the description of the tool, where the agent met it
+// before the cut.
 func portalCutText(j *job) string {
 	if j.request.upload() {
-		return fmt.Sprintf("The portal is not closed on the machine of the terminals, which sees the cut only as a "+
-			"command reads its pipe. If a command was reading %s it still waits, it has seen no end: stop it in its terminal, "+
-			"then call %s again with cancel to close the portal.", j.request.remote, j.request.tool)
+		return fmt.Sprintf("From here rat sees nothing of the machine of the terminals: whether it is still running, "+
+			"and what a command reading %s was handed, are beyond rat. If one was reading, it may be waiting for more, "+
+			"it may have been handed the end of its input and taken a stream cut short for a whole one, or it may have "+
+			"gone with its terminal: read its terminal, which that machine alone serves, to see which, and what it took "+
+			"of the %s rat sent.", j.request.remote, sentText(j))
 	}
 	return fmt.Sprintf("%s is as it was. ratd alone sees what the cut leaves of the pipe on the machine of the "+
 		"terminals, the command writing into it getting a broken pipe, "+remoteRemovalRefusedText+": open the portal "+
@@ -1403,7 +1416,8 @@ func noPortalsText(server string) string {
 // closeUnknown asks ratd to close the portal it may hold at the remote path of q, a cancel finding
 // no job of rat there, and tells what it closed; holding none, older than the portals, or refusing
 // the path itself (it then holds nothing there, and its sentence is told), that nothing is under
-// way; not reached, or failing otherwise, that its side could not be asked.
+// way; refusing the close otherwise, or not answering it, that nothing told rat what is left there
+// (notToldText).
 func (t *transfers) closeUnknown(ctx context.Context, q transferRequest) (text string, isError bool) {
 	endpoint := connect.DownloadPath
 	if q.upload() {
@@ -1435,7 +1449,8 @@ func (t *transfers) closeUnknown(ctx context.Context, q transferRequest) (text s
 
 // closeRemote asks ratd to close the portal of q it holds at its remote path, and tells its answer,
 // whether it closed one or held none: what the command at its pipe saw (see connect.ClosePortal).
-// ratd not reached, it tells so, and to cancel again, its side not told to close.
+// ratd refusing the close, or not answering it, it tells so, and that rat was not told what is left
+// at that path (notToldText).
 func (t *transfers) closeRemote(ctx context.Context, q transferRequest) (string, bool) {
 	endpoint := connect.DownloadPath
 	if q.upload() {
@@ -1460,14 +1475,24 @@ func (t *transfers) closeRemote(ctx context.Context, q transferRequest) (string,
 	}
 }
 
-// notToldText tells ratd not told to close the portal of q.
+// notToldText tells what rat was not told of the remote path of q, a close of it having failed or
+// never been asked. One sentence serves every site: ratd answered a refusal at two of them; at the
+// two default cases of a close the error is anything but a refusal, ratd not reached or reached
+// and failing to answer, which neither case tells apart; and at the last the opening was given up
+// unanswered, whether it reached ratd unknown. So it says what holds at all five, that nothing
+// told rat what is left there, and names no portal. A portal is what the call asked for, not what
+// the other machine has: a cancel is asked at a path whatever the call says of a pipe (see
+// closeUnknown), and the remote end of an upload from a local pipe is a plain file, which ratd
+// serves with no portal at all. It prescribes no cancel either (see portalCutText): rat cannot
+// tell whether one would be answered.
 func notToldText(q transferRequest) string {
-	return fmt.Sprintf("Its side of the portal at %s could not be told to close, and may still be open: call %s again "+
-		"with cancel.", q.remote, q.tool)
+	return fmt.Sprintf("Nothing told rat what is left at %s on the machine of the terminals, if anything: only that "+
+		"machine can show it.", q.remote)
 }
 
 // closeAnswer is how the job of a portal closed it, a cancel asked (see closeOnCancel): asked tells
-// it asked ratd; text is what ratd answered of its pipe, or why it could not be told, failed then.
+// it asked ratd; text is what ratd answered of its pipe, or why the close failed, ratd refusing it
+// or not answering it, failed then.
 type closeAnswer struct {
 	asked, failed bool
 	text          string
@@ -1508,8 +1533,9 @@ func (t *transfers) closeOnCancel(j *job, cut context.CancelFunc) func() closeAn
 }
 
 // closedText tells j, a portal, closed as a cancel asked, its outcome: its local side as
-// canceledText tells it, then what ratd answered of its pipe (P11). ratd not told, it is an error,
-// its side possibly still open, the agent to cancel again.
+// canceledText tells it, then what ratd answered of its pipe (P11). ratd refusing the close, or not
+// answering it, it is an error, and what is left on its machine is what rat was not told
+// (notToldText).
 func closedText(j *job, answer closeAnswer) (string, bool, bool) {
 	if !answer.failed {
 		return canceledText(j) + " " + answer.text, false, true

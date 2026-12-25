@@ -182,9 +182,10 @@ func TestPortalCancelWaitsBounded(t *testing.T) {
 	expectNoTemporary(t, tt.local)
 }
 
-// TestPortalCancelNotTold guards a cancel of a portal ready that ratd could not be told to close
-// (the request of the close failing): the outcome is an error, telling rat's side cut, the local
-// file as it was, and ratd's side possibly still open, to cancel again; the job told, that cancel
+// TestPortalCancelNotTold guards a cancel of a portal ready whose close ratd never answered, the
+// request reaching it and its handler aborting: the outcome is an error, telling rat's side cut,
+// the local file as it was, and that nothing told rat what is left at the remote path — which is
+// all rat knows here, the close having been asked and possibly done; the job told, that cancel
 // asks ratd again, rat holding no job of the path.
 func TestPortalCancelNotTold(t *testing.T) {
 	local, err := filepath.EvalSymlinks(t.TempDir())
@@ -216,10 +217,10 @@ func TestPortalCancelNotTold(t *testing.T) {
 	args["cancel"] = true
 	text := tt.expect(t, downloadTool, args, true, "Cut the portal from /remote/out.pipe to out.tar on this side "+
 		"after 0 B: out.tar is as it was. ")
-	notTold := "Its side of the portal at /remote/out.pipe could not be told to close, and may still be open: call " +
-		"download_file again with cancel."
+	notTold := "Nothing told rat what is left at /remote/out.pipe on the machine of the terminals, if anything: only " +
+		"that machine can show it."
 	if !strings.HasSuffix(text, notTold) {
-		t.Errorf("expected ratd's side told possibly open, got %q", text)
+		t.Errorf("expected rat told nothing of what is left there, got %q", text)
 	}
 	before := deletes.Load()
 	if text := tt.expect(t, downloadTool, args, true, ""); !strings.HasSuffix(text, notTold) ||

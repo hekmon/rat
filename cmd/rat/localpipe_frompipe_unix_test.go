@@ -383,7 +383,7 @@ func TestRealRatdPipeFromPipeClosedByOther(t *testing.T) {
 
 // TestRealRatdPipeFromPipeRatdStops guards ratd stopping while a command reads the local pipe (P5):
 // broken, the command still waiting; the cancel then closes rat's side, the command seeing the end
-// of its input, and tells that ratd could not be told, an error, to cancel again.
+// of its input, and tells, an error, that nothing told rat what is left at the remote path.
 func TestRealRatdPipeFromPipeRatdStops(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipefrompiperatd")
 	tr := inProcess(t, tt, tt.local)
@@ -405,10 +405,10 @@ func TestRealRatdPipeFromPipeRatdStops(t *testing.T) {
 	}
 	text, isError = soonDownload(t, tr, pipeFromPipeArgs(remote, map[string]any{"cancel": true}))
 	if !isError || !strings.Contains(text, " Closed it on this side, as asked. ratd not reached: ") ||
-		!strings.Contains(text, "Its side of the portal at "+remote+" could not be told to close, and may still be "+
-			"open: call download_file again with cancel. The local pipe out.pipe is deleted. A command still reading it "+
+		!strings.Contains(text, "Nothing told rat what is left at "+remote+" on the machine of the terminals, if "+
+			"anything: only that machine can show it. The local pipe out.pipe is deleted. A command still reading it "+
 			"saw the end of its input after 0 B, before the end of the stream came") {
-		t.Errorf("expected rat's side closed, ratd not told, got %v: %q", isError, text)
+		t.Errorf("expected rat's side closed, nothing told rat what is left there, got %v: %q", isError, text)
 	}
 	waitUntil(t, "the end of the input of the command reading", func() bool { return c.state() == "end" })
 	expectNothingLeft(t, tt.local)
@@ -416,8 +416,8 @@ func TestRealRatdPipeFromPipeRatdStops(t *testing.T) {
 
 // TestRealRatdPipeFromPipeRatdStopsUnread guards ratd stopping while no command reads the local pipe
 // (Q22): rat, reading nothing of the download, is told nothing of it, the portal still told open; a
-// cancel then closes rat's side, its pipe deleted, no command having opened it, and tells that ratd
-// could not be told, an error, to cancel again.
+// cancel then closes rat's side, its pipe deleted, no command having opened it, and tells, an error,
+// that nothing told rat what is left at the remote path.
 func TestRealRatdPipeFromPipeRatdStopsUnread(t *testing.T) {
 	tt := startRatdTransfers(t, "test-rat-pipefrompiperatdu")
 	tr := inProcess(t, tt, tt.local)
@@ -433,9 +433,9 @@ func TestRealRatdPipeFromPipeRatdStopsUnread(t *testing.T) {
 	expectFIFO(t, filepath.Join(tt.local, "out.pipe"))
 	text, isError := soonDownload(t, tr, pipeFromPipeArgs(remote, map[string]any{"cancel": true}))
 	if !isError || !strings.HasPrefix(text, "Cut the portal from "+remote+" to out.pipe on this side. ratd not reached: ") ||
-		!strings.HasSuffix(text, " Its side of the portal at "+remote+" could not be told to close, and may still be "+
-			"open: call download_file again with cancel. The local pipe out.pipe is deleted. No command had opened it.") {
-		t.Errorf("expected rat's side closed, ratd not told, got %v: %q", isError, text)
+		!strings.HasSuffix(text, " Nothing told rat what is left at "+remote+" on the machine of the terminals, if "+
+			"anything: only that machine can show it. The local pipe out.pipe is deleted. No command had opened it.") {
+		t.Errorf("expected rat's side closed, nothing told rat what is left there, got %v: %q", isError, text)
 	}
 	expectNothingLeft(t, tt.local)
 }
@@ -793,7 +793,8 @@ func TestPipeFromPipeCancelAsReaderLeaves(t *testing.T) {
 
 // TestPipeFromPipeCancelGivesUpOpening guards a cancel asked while ratd does not answer the opening
 // (Q17): the job waits for the opening transferWait, then cuts its request, the opening told cut on
-// this side and ratd's side not known, the local pipe deleted, and not that nothing is left.
+// this side and nothing telling rat what is left at the remote path, the local pipe deleted, and
+// not that nothing is left.
 func TestPipeFromPipeCancelGivesUpOpening(t *testing.T) {
 	shortWait(t, 300*time.Millisecond)
 	open, answer, cut := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -817,8 +818,8 @@ func TestPipeFromPipeCancelGivesUpOpening(t *testing.T) {
 		}
 	}
 	if want := "The opening of the portal from /remote/out.pipe to out.pipe was not answered by ratd, and is cut on " +
-		"this side, as asked. Its side of the portal at /remote/out.pipe could not be told to close, and may still be " +
-		"open: call download_file again with cancel. The pipe made at out.pipe is deleted."; !isError ||
+		"this side, as asked. Nothing told rat what is left at /remote/out.pipe on the machine of the terminals, if " +
+		"anything: only that machine can show it. The pipe made at out.pipe is deleted."; !isError ||
 		!strings.HasPrefix(text, want) || strings.Contains(text, "nothing is left") {
 		t.Errorf("expected the opening told given up, got %v: %q, expected %q", isError, text, want)
 	}

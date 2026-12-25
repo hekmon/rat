@@ -346,7 +346,7 @@ func (t *transfers) pipeFromPipeText(j *job, p *pipe.Pipe, end pipe.End, cause s
 	}
 	switch {
 	case answer.failed:
-		// ratd's side may still be open: answer tells to cancel again
+		// what is left at the remote path is what rat was not told: answer says so (notToldText)
 		return fmt.Sprintf("Cut the portal from %s to %s on this side. %s", q.remote, q.local, answer.text) + local(),
 			true, true
 	case answer.asked:

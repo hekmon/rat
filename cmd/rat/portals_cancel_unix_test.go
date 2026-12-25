@@ -117,9 +117,9 @@ func TestPortalNotToldReadyOnceCancelAsked(t *testing.T) {
 
 // TestPortalCancelGivesUpOpening checks a cancel asked while ratd does not answer the opening of a
 // portal: the job waits for the opening transferWait, then cuts its request and ends, telling the
-// opening was not answered, cut on this side, and to cancel again for what ratd may hold, rather
-// than "still ending" for as long as the connection lasts; that cancel, the job told and forgotten,
-// asks ratd. Without a cancel, the opening is not cut.
+// opening was not answered, cut on this side, and that nothing told rat what is left at the remote
+// path, rather than "still ending" for as long as the connection lasts; that cancel, the job told
+// and forgotten, asks ratd. Without a cancel, the opening is not cut.
 func TestPortalCancelGivesUpOpening(t *testing.T) {
 	shortWait(t, 300*time.Millisecond)
 	open, answer, cut := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -146,8 +146,8 @@ func TestPortalCancelGivesUpOpening(t *testing.T) {
 		}
 	}
 	if !isError || !strings.HasPrefix(text, "The opening of the portal from /remote/out.pipe to out.tar was not "+
-		"answered by ratd, and is cut on this side, as asked. Its side of the portal at /remote/out.pipe could not be "+
-		"told to close, and may still be open: call download_file again with cancel.") {
+		"answered by ratd, and is cut on this side, as asked. Nothing told rat what is left at /remote/out.pipe on the "+
+		"machine of the terminals, if anything: only that machine can show it.") {
 		t.Errorf("expected the opening told given up, got %v: %q", isError, text)
 	}
 	select {
@@ -274,8 +274,8 @@ func TestPortalCloseAskedAsStreamEnds(t *testing.T) {
 }
 
 // TestCancelWithoutJobBounded guards a cancel finding no job of rat at its paths while ratd does not
-// answer the close it asks (P12): the call returns once transferWait passed, told that ratd's side
-// could not be told to close and to cancel again, rather than waiting for ratd's answer.
+// answer the close it asks (P12): the call returns once transferWait passed, told that rat was not
+// told what is left at the remote path, rather than waiting for ratd's answer.
 func TestCancelWithoutJobBounded(t *testing.T) {
 	shortWait(t, 500*time.Millisecond)
 	open, answer, cut := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -294,9 +294,9 @@ func TestCancelWithoutJobBounded(t *testing.T) {
 	select {
 	case c := <-got:
 		if !c.isError || !strings.HasPrefix(c.text, "No transfer to out.tar is under way on this side. ratd not "+
-			"reached: ") || !strings.HasSuffix(c.text, "Its side of the portal at /remote/out.pipe could not be told "+
-			"to close, and may still be open: call download_file again with cancel.") {
-			t.Errorf("expected ratd's side told possibly open, got %v: %q", c.isError, c.text)
+			"reached: ") || !strings.HasSuffix(c.text, "Nothing told rat what is left at /remote/out.pipe on the "+
+			"machine of the terminals, if anything: only that machine can show it.") {
+			t.Errorf("expected rat told nothing of what is left there, got %v: %q", c.isError, c.text)
 		}
 	case <-time.After(30 * time.Second):
 		// released, for the call and the test to end
