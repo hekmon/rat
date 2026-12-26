@@ -92,6 +92,7 @@ func runRatd(t *testing.T, bundle string) (addr string, logs *logBuffer, stop fu
 // stopping the terminals, leaving no tmux server behind.
 func TestRun(t *testing.T) {
 	requireTmux(t)
+	testHome(t)
 	const tenant = "test-ratd-run"
 	bundle := newBundle(t, tenant)
 	addr, logs, stop := runRatd(t, bundle)
@@ -134,6 +135,7 @@ func TestRun(t *testing.T) {
 // end it as soon as it resumes, failing the call.
 func TestRunCallInFlight(t *testing.T) {
 	requireTmux(t)
+	testHome(t)
 	const tenant = "test-ratd-inflight"
 	bundle := newBundle(t, tenant)
 	addr, logs, stop := runRatd(t, bundle)
@@ -205,6 +207,7 @@ func TestRunCallInFlight(t *testing.T) {
 // status tells each death meanwhile.
 func TestRunGivesUp(t *testing.T) {
 	requireTmux(t)
+	testHome(t)
 	next := listenNotify(t)
 	policy := defaultRestartPolicy
 	defaultRestartPolicy = restartPolicy{delay: 10 * time.Millisecond, deaths: 2, window: time.Minute}
@@ -324,10 +327,12 @@ func startSupervised(t *testing.T, tenant string, policy restartPolicy) (*tmux.C
 	if err != nil {
 		t.Fatal(err)
 	}
+	// the stop registered before the home is taken, and the home before the server reads it
+	t.Cleanup(func() { _ = c.StopServer(context.Background()) })
+	testHome(t)
 	if err = c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = c.StopServer(context.Background()) })
 	logs := &logBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	supervised := make(chan error, 1)

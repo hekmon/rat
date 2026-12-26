@@ -22,6 +22,27 @@ func requireTmux(t *testing.T) {
 
 // newTestController returns a controller on its own socket.
 // The server is stopped (if still running) when the test ends.
+//
+// Every test that starts the server sets HOME to a directory of its own, and where it sets it
+// decides two things. TestEveryTestStartingAServerSetsAHomeOfItsOwn sweeps the test files of the
+// module for a test that sets none, a server no terminal is opened from included.
+//
+// Before StartServer: the server reads HOME once, there, and carries it into every terminal it
+// opens, whose bash reads the startup files it finds under that home and writes the commands it
+// read back into it as it exits. A test left at the home of whoever runs it is not the same test
+// on two machines, and it rewrites that machine's own history file.
+//
+// Before or after this call: that decides when testing removes the directory, cleanups running in
+// reverse order of registration. Taken before, it is removed at the stop, racing what the
+// terminals write as they are hung up — nothing of rat waits for a terminal's shell, so the stop
+// returning orders nothing, and a write landing between the last read of that directory and the
+// removal of the directory itself makes testing report a cleanup it could not finish. Taken after
+// this call, it is removed before the stop and those writes land nowhere instead — as long as it
+// is the first temporary directory of the test: testing makes one directory per test and
+// registers its removal at that first call, every later call being a subdirectory of it, so a
+// test that took one before this call takes the race whichever way it takes its home. A shell's
+// own history loses that race rarely; a second writer behind it loses it often, which is why
+// TestCaptureFullScreen, where less writes after the shell, takes its home the second way.
 func newTestController(t *testing.T, tenant string) *Controller {
 	t.Helper()
 	requireTmux(t)
@@ -64,6 +85,7 @@ func TestTmuxArg(t *testing.T) {
 // SIGSTOP) returns once its context ends: the tmux client hands its stdout to the server, which
 // keeps it open after the client is killed, until it reads its socket.
 func TestCommandStuckServer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "stuck")
 	pid := c.server.cmd.Process.Pid
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
@@ -93,6 +115,7 @@ func TestCommandStuckServer(t *testing.T) {
 // failed paste is deleted by a command of its own, which a stuck server would hold forever, and
 // with it the server lock, which StopServer waits for.
 func TestSendTextStuckServer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "stuck-paste")
 	if err := c.NewSession(context.Background(), "s"); err != nil {
 		t.Fatal(err)
@@ -127,6 +150,7 @@ func TestSendTextStuckServer(t *testing.T) {
 func TestCommandServerShuttingDown(t *testing.T) {
 	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		t.Run(signal.String(), func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
 			c := startTestServer(t, "goingaway")
 			ctx := context.Background()
 			if err := c.NewSession(ctx, "s"); err != nil {

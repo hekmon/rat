@@ -38,21 +38,42 @@ func connectToolsWith(t *testing.T, tenant string, terminals tmux.TerminalsCheck
 	*logBuffer, string) {
 	t.Helper()
 	requireTmux(t)
-	home := testHome(t)
 	controller, err := tmux.New(tenant)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// the stop registered before the home is taken, and the home before the server reads it
+	t.Cleanup(func() { _ = controller.StopServer(context.Background()) })
+	home := testHome(t)
 	if err = controller.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = controller.StopServer(context.Background()) })
 	session, logs := connectDaemon(t, controller, terminals)
 	return session, controller, logs, home
 }
 
 // testHome sets HOME to a fresh directory until the test ends, and returns it, symbolic links
 // resolved (the temporary directory of macOS is behind one).
+//
+// A test from which a tmux server starts sets HOME to a directory of its own, by this call or with
+// a t.Setenv of its own, and when it is set decides two things.
+//
+// Before the start: the server reads HOME once, there, and carries it into every terminal it
+// opens, whose bash reads the startup files it finds under that home and writes the commands it
+// read back into it as it exits. A test left at the home of whoever runs it is not the same test
+// on two machines, and it rewrites that machine's own history file.
+//
+// After the stop of that server is registered: cleanups run in reverse order of registration, so
+// the directory is then removed before the stop, and the writes the terminals make as they are
+// hung up land nowhere — as long as this call makes the first temporary directory of the test,
+// testing making one directory per test and registering its removal at that first call, every
+// later call being a subdirectory of it. Called the other way round, or after a temporary
+// directory the test made before the stop was registered, it is removed at the stop instead,
+// racing those writes, which nothing orders against it: no level of rat waits for a terminal's
+// shell, and a write landing between the last read of the directory and the removal of the
+// directory itself makes testing report a cleanup it could not finish. A test whose tmux server
+// is started for it, by run or by ratd as a process, has only the first of the two and takes that
+// race.
 func testHome(t *testing.T) string {
 	t.Helper()
 	home, err := filepath.EvalSymlinks(t.TempDir())
@@ -304,18 +325,18 @@ func TestCreateWindowExited(t *testing.T) {
 // agents wait for never delays the stop.
 func TestCreateWindowStopping(t *testing.T) {
 	requireTmux(t)
-	home := testHome(t)
-	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("sleep 3\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	controller, err := tmux.New("test-ratd-createstop")
 	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = controller.StopServer(context.Background()) })
+	home := testHome(t)
+	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("sleep 3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err = controller.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = controller.StopServer(context.Background()) })
 	d, err := newDaemon(slog.New(slog.DiscardHandler), &mtls.Side{Tenant: "t"}, controller, terminalsHold, defaultReadBudget)
 	if err != nil {
 		t.Fatal(err)

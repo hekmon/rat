@@ -33,6 +33,7 @@ func typeCommand(t *testing.T, c *Controller, session, window, command string) {
 // blanks nor cursor by default, and the scrollback above it on demand, bounded by what exists and
 // reported in the snapshot.
 func TestCapture(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "capture")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -90,8 +91,19 @@ func TestCapture(t *testing.T) {
 // TestCaptureFullScreen guards that the scrollback is never included under a full-screen program:
 // it belongs to the terminal before the program started, and would be mistaken for its output.
 // It needs the real less: BusyBox's does not use the alternate screen (TestMinimumTmux installs it).
+//
+// Its home is taken after the controller, not before it as its neighbours do: less writes a
+// history file of its own under that home as its terminal is hung up, after the shell wrote the
+// command line there, and a removal starting at the stop loses the race with that second write
+// often rather than rarely, leaving .lesshst in a directory testing then reports it could not
+// remove. Taken after the controller, the home is removed before the stop instead, and both
+// writes land nowhere.
 func TestCaptureFullScreen(t *testing.T) {
-	c := startTestServer(t, "capturefullscreen")
+	c := newTestController(t, "capturefullscreen")
+	t.Setenv("HOME", t.TempDir())
+	if err := c.StartServer(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
 		t.Fatal(err)
@@ -120,6 +132,7 @@ func TestCaptureFullScreen(t *testing.T) {
 // screen exactly: the alternate screen, rows 1 and 2 left empty, a line of 250 characters wrapped
 // by the 200 columns terminal, trailing spaces, and the cursor moved below the text.
 func TestCaptureFullScreenAsDisplayed(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "capturedisplayed")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -174,6 +187,7 @@ func TestCaptureFullScreenAsDisplayed(t *testing.T) {
 // scrollback included, and its size counts its rows as displayed: the joined screen differs by the
 // new lines of the rows joined.
 func TestCaptureScreenBytes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "capturescreenbytes")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {

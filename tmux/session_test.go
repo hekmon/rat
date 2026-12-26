@@ -12,7 +12,8 @@ import (
 	"github.com/hekmon/rat/tmux/names"
 )
 
-// startTestServer returns a controller whose server is started.
+// startTestServer returns a controller whose server is started, at the home its caller set before
+// calling it, which newTestController says why.
 func startTestServer(t *testing.T, tenant string) *Controller {
 	t.Helper()
 	c := newTestController(t, tenant)
@@ -25,6 +26,7 @@ func startTestServer(t *testing.T, tenant string) *Controller {
 // TestSessions guards the sessions lifecycle and its errors, including a missing session once
 // no session is left, which tmux reports differently.
 func TestSessions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sessions")
 	ctx := context.Background()
 	sessions, err := c.ListSessions(ctx)
@@ -59,6 +61,7 @@ func TestSessions(t *testing.T) {
 // input a pipe) is named client-<pid>, and attached to session alice, its name reaches alice: the
 // controller refuses it, before tmux.
 func TestSessionsClientNames(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sessionsclient")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "alice"); err != nil {
@@ -93,6 +96,7 @@ func TestSessionsClientNames(t *testing.T) {
 // TestSessionsNames guards that session names are validated before reaching tmux, where ':' and
 // '.' are target separators.
 func TestSessionsNames(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sessionsnames")
 	ctx := context.Background()
 	for _, session := range []string{"a:b", "s.1", "", "=s"} {
@@ -107,6 +111,7 @@ func TestSessionsNames(t *testing.T) {
 // sessions its words name: a missing session a is still told missing, rather than its command
 // failing as is.
 func TestSessionsForeignNames(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sessionsforeign")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {

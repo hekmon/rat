@@ -61,6 +61,7 @@ func listenNotify(t *testing.T) func(wait time.Duration, part string) string {
 // socket: systemd's own tools report their exit to it, which systemd drops with a warning each.
 func TestRunNotifiesSystemd(t *testing.T) {
 	requireTmux(t)
+	testHome(t)
 	next := listenNotify(t)
 	// the first run takes the socket out of the environment
 	socket := os.Getenv("NOTIFY_SOCKET")

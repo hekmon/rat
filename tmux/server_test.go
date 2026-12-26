@@ -18,6 +18,7 @@ import (
 )
 
 func TestServerLifecycle(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "lifecycle")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -44,6 +45,7 @@ func TestServerLifecycle(t *testing.T) {
 // rat serving the same tenant): right away, as ErrServerSocketInUse naming that server, and
 // leaving it untouched.
 func TestServerSocketInUse(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "inuse")
 	// another server already listening on our socket
 	foreign := c.cmd(context.Background(), []string{"-D"})
@@ -82,6 +84,7 @@ func TestServerSocketInUse(t *testing.T) {
 }
 
 func TestServerStartCanceled(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "canceled")
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(5*time.Millisecond, cancel)
@@ -94,6 +97,7 @@ func TestServerStartCanceled(t *testing.T) {
 }
 
 func TestServerExitedOnItsOwn(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "exited")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -116,6 +120,7 @@ func TestServerExitedOnItsOwn(t *testing.T) {
 // for a server exiting on its own (killed, or kill-server typed in a terminal as an agent could),
 // and that after StartServer replaces a dead server, the new one is the one waited for.
 func TestWaitServer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "wait")
 	ctx := context.Background()
 	if err := c.WaitServer(ctx); !errors.Is(err, ErrServerNotRunning) {
@@ -163,6 +168,7 @@ func TestWaitServer(t *testing.T) {
 }
 
 func TestServerStopTerminated(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "terminated")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -175,6 +181,7 @@ func TestServerStopTerminated(t *testing.T) {
 }
 
 func TestServerStopKilled(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "killed")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -192,6 +199,7 @@ func TestServerStopKilled(t *testing.T) {
 // a context without deadline: kill-server, which a stuck server does not answer, is bounded by the
 // grace period.
 func TestServerStopStuck(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "stuck-stop")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -214,6 +222,7 @@ func TestServerStopStuck(t *testing.T) {
 // as having exited on its own, not as terminated nor killed by StopServer. Here it is killed while
 // kill-server waits for it, stopped.
 func TestServerStopExitingOnItsOwn(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "exiting-stop")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -236,6 +245,7 @@ func TestServerStopExitingOnItsOwn(t *testing.T) {
 
 func TestServerStartFailureStderr(t *testing.T) {
 	requireTmux(t)
+	t.Setenv("HOME", t.TempDir())
 	// bypass New validation to make tmux fail creating its socket
 	c := &Controller{tenant: "test/no/such/dir"}
 	err := c.StartServer(context.Background())
@@ -262,6 +272,7 @@ func TestServerStartExitStatusZero(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "startexitzero")
 	err = c.StartServer(context.Background())
 	if err == nil || !strings.HasSuffix(err.Error(), "server exited during startup: exit status 0") {
@@ -288,6 +299,7 @@ func TestServerStartExitBeforeDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "exitbeforedeadline")
 	for range 16 {
 		if err = os.Remove(exited); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -354,6 +366,7 @@ func TestServerIgnoresUserConfig(t *testing.T) {
 // the tmux defaults. The environment is the one a terminal gets, rather than what show-environment
 // prints: tmux 3.4 escapes $ in it (\${…}).
 func TestServerOptions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "options")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -427,6 +440,7 @@ func TestServerUserBusHidden(t *testing.T) {
 		}
 		t.Setenv(name, values[name])
 	}
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "userbus")
 	if err := c.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
@@ -486,6 +500,7 @@ func TestServerUserBusHidden(t *testing.T) {
 // TestServerRequiresBash guards that a missing bash is reported by StartServer,
 // before any server is started, instead of failing on each new terminal.
 func TestServerRequiresBash(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "nobash")
 	t.Setenv("PATH", t.TempDir())
 	err := c.StartServer(context.Background())
@@ -501,6 +516,7 @@ func TestServerRequiresBash(t *testing.T) {
 // macOS) is reported by StartServer, before any server is started: pasted text would run line by
 // line in its terminals.
 func TestServerRequiresRecentBash(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := newTestController(t, "oldbash")
 	t.Setenv("PATH", fakeBash(t, "3.2.57(1)-release (arm64-apple-darwin25)"))
 	err := c.StartServer(context.Background())
@@ -538,6 +554,7 @@ func fakeBash(t *testing.T, version string) string {
 // created while the client is attached, to any session, which tmux creates at the size of that
 // client.
 func TestServerWindowSizeFixed(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "windowsize")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -598,6 +615,7 @@ func TestServerWindowSizeFixed(t *testing.T) {
 // but those bound to switch-client or detach-client (see windowKeys). What the human types still
 // reaches no terminal.
 func TestServerReadOnlyWindowKeys(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "readonly")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {

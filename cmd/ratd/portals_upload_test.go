@@ -651,6 +651,7 @@ func TestPortalUploadStop(t *testing.T) {
 // is not the order's to decide, and this test does not exercise it.
 func TestPortalUploadRun(t *testing.T) {
 	requireTmux(t)
+	testHome(t)
 	bundle := newBundle(t, "test-ratd-portalrun")
 	addr, logs, stop := runRatd(t, bundle)
 	client := httpClient(t, bundle, "alice")

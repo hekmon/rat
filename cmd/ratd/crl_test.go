@@ -24,6 +24,7 @@ import (
 // a CRL that can not be had (starting would let in the certificates it revokes), or that revokes
 // it, and goes on with a valid CRL not revoking it.
 func TestRunCRL(t *testing.T) {
+	testHome(t)
 	var body []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
@@ -171,6 +172,7 @@ func uncheckingClient(t *testing.T, dir string) *http.Client {
 // TestRunRenewal guards that ratd, as run starts it, presents its certificate renewed while it
 // serves at the next handshake, without a restart, a new key logged as a warning.
 func TestRunRenewal(t *testing.T) {
+	testHome(t)
 	pki := testpki.NewSubCA(t, "test-ratd-renew", "")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -220,15 +220,15 @@ func TestStatusTell(t *testing.T) {
 // call of wait_window while it waits.
 func TestStatusCalls(t *testing.T) {
 	requireTmux(t)
-	testHome(t)
 	controller, err := tmux.New("test-ratd-status")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = controller.StopServer(context.Background()) })
+	testHome(t)
 	if err = controller.StartServer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = controller.StopServer(context.Background()) })
 	d, err := newDaemon(slog.New(slog.DiscardHandler), &mtls.Side{Tenant: "t"}, controller, terminalsHold, defaultReadBudget)
 	if err != nil {
 		t.Fatal(err)

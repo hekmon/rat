@@ -18,6 +18,7 @@ import (
 // TestSendText guards that text is sent literally (key names and a leading '-' included), and
 // that Enter is only pressed when asked.
 func TestSendText(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendtext")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -53,6 +54,7 @@ func TestSendText(t *testing.T) {
 // paste, inserts a multi-line text into its command line and runs nothing until Enter, which then
 // runs every line.
 func TestSendTextPasted(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendpasted")
 	checkPasted(t, c)
 }
@@ -65,6 +67,7 @@ func TestSendTextPastedInputrcOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("INPUTRC", inputrc)
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendpastedoff")
 	checkPasted(t, c)
 }
@@ -73,6 +76,7 @@ func TestSendTextPastedInputrcOff(t *testing.T) {
 // nothing sent: ESC[201~ in a text would end the bracketed paste early (tmux 3.6 and older), and
 // the lines after it run without Enter.
 func TestSendTextControlCharacter(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendcontrol")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -166,10 +170,13 @@ func checkPasted(t *testing.T, c *Controller) {
 		t.Fatal(err)
 	}
 	if slices.Contains(strings.Split(snapshot.Content, "\n"), "one") {
-		// rat enforces bracketed paste with PROMPT_COMMAND, which a startup file of the machine
-		// running the tests can replace: terminals read the real ones (~/.bash_profile…)
+		// rat enforces bracketed paste with PROMPT_COMMAND, which a startup file can replace. The
+		// home of these terminals is the test's own and holds none, so what is left to replace it
+		// is the system-wide files a login shell reads, outside any home: /etc/profile and the file
+		// it sources, named /etc/bash.bashrc on Debian and /etc/bashrc on Fedora and on macOS.
 		t.Fatalf("pasted text ran without Enter: bash did not ask for bracketed paste. Does a bash "+
-			"startup file assign PROMPT_COMMAND (rather than adding to it)? Current screen:\n%s", snapshot.Content)
+			"startup file outside the home (/etc/profile and what it sources) assign PROMPT_COMMAND "+
+			"(rather than adding to it)? Current screen:\n%s", snapshot.Content)
 	}
 	if err := c.SendText(ctx, "s", FirstWindow, "", true); err != nil {
 		t.Fatal(err)
@@ -181,6 +188,7 @@ func checkPasted(t *testing.T, c *Controller) {
 // the terminal left the window in: copy mode (scrolling back), where tmux would paste text without
 // marking it and take keys for itself, and clock mode, where it would drop keys, reporting success.
 func TestInputLeavesModes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "inputmodes")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -225,6 +233,7 @@ func TestInputLeavesModes(t *testing.T) {
 // TestSendKeys guards that keys act as keys (C-c interrupts the foreground command), that an
 // unknown key name is refused rather than typed as text, and that missing targets are reported.
 func TestSendKeys(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendkeys")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -265,6 +274,7 @@ func TestUTF8(t *testing.T) {
 	t.Setenv("LANG", "")
 	t.Setenv("LC_CTYPE", "")
 	t.Setenv("LC_ALL", "C")
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "utf8")
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "café ✓")
@@ -294,6 +304,7 @@ func TestUTF8(t *testing.T) {
 // TestSendSemicolon guards that a text or key ending with ';' is sent as is: tmux would read that
 // ';' as the end of its command and drop it.
 func TestSendSemicolon(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "semicolon")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -332,6 +343,7 @@ func promptEndsWith(c *Controller, session, window, text string) func() (bool, s
 // (16 KiB, "command too long") reaches the terminal whole and byte for byte, key names, leading
 // '-', trailing ';', tabs and UTF-8 included.
 func TestSendLargeText(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "largetext")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -366,6 +378,7 @@ func TestSendLargeText(t *testing.T) {
 // TestSendTextMissingTarget guards that input to a missing window or session reports it, with
 // or without text and Enter, and that a failed paste leaves no buffer holding the text in tmux.
 func TestSendTextMissingTarget(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendmissing")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
@@ -515,6 +528,7 @@ func (r *stallingReader) Read(p []byte) (int, error) {
 // gone: until then, the command waits for the goroutine copying it (os/exec), which WaitDelay
 // only frees from a pipe, not from a reader blocking by itself.
 func TestSendTextAllOrNothing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	c := startTestServer(t, "sendtextcut")
 	ctx := context.Background()
 	if err := c.NewSession(ctx, "s"); err != nil {
